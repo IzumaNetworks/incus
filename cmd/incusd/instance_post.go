@@ -233,6 +233,12 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 				return response.BadRequest(errors.New("Instance must be stopped to be moved statelessly"))
 			}
 
+			// Live migrations need a driver that saves runtime state.
+			err = instanceCheckCapability(inst, instance.CapabilityStatefulState)
+			if err != nil {
+				return response.SmartError(err)
+			}
+
 			// Storage pool changes require a target flag.
 			if req.Pool != "" {
 				if inst.Type() != instancetype.VM {
@@ -323,6 +329,12 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		})
 		if err != nil {
 			return response.SmartError(err)
+		}
+
+		// Keep only the candidate members that have the instance's driver.
+		requiredDriver := instanceRequiredDriver(inst.LocalConfig())
+		if targetMemberInfo == nil {
+			targetCandidates = filterMembersByInstanceDriver(s, targetCandidates, requiredDriver)
 		}
 
 		// Run instance placement scriptlet if enabled.
@@ -438,6 +450,10 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 			}
 
 			if len(filteredCandidateMembers) == 0 {
+				if requiredDriver != "" {
+					return response.SmartError(errNoCapableMember(requiredDriver))
+				}
+
 				return response.InternalError(errors.New("Couldn't find a cluster member for the instance"))
 			}
 
@@ -446,6 +462,14 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 
 		if targetMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) {
 			return response.BadRequest(errors.New("Target cluster member is offline"))
+		}
+
+		// Refuse a member without the instance's driver before anything is transferred.
+		if targetMemberInfo.Name != inst.Location() {
+			err = memberCheckInstanceDriver(s, *targetMemberInfo, requiredDriver)
+			if err != nil {
+				return response.SmartError(err)
+			}
 		}
 	}
 

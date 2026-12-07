@@ -92,6 +92,11 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 		return err
 	}
 
+	err = checkProfileUpdateRemoteInstances(ctx, s, p.Name, profileName, insts, req)
+	if err != nil {
+		return err
+	}
+
 	// Update the database.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		devices, err := cluster.APIToDevices(req.Devices)

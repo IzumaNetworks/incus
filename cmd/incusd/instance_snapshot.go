@@ -295,6 +295,13 @@ func instanceSnapshotsPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	if req.Stateful {
+		err = instanceCheckCapability(inst, instance.CapabilityStatefulState)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	if req.Name == "" {
 		req.Name, err = instance.NextSnapshotName(s, inst, "snap%d")
 		if err != nil {

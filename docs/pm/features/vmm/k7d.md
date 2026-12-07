@@ -116,6 +116,38 @@ grep -rn --include='*.go' '\.(instance\.VM)' . | grep -v 'internal/server/instan
 - `internal/server/storage/backend.go:1746` `CreateInstanceFromImage` unpacks VM images through `internal/server/storage/utils.go:575` `ImageUnpack` into the root block volume. Snapshots, copies, backups and migration go through `backend.go:3009` `CreateInstanceSnapshot`, `:3229` `RestoreInstanceSnapshot`, `:999` `CreateInstanceFromCopy`, `:2665` `BackupInstance` and `:2503` `MigrateInstance`.
 - Config validation: `internal/server/instance/instance_utils.go:80` `ValidConfig` for instances, and `cmd/incusd/profiles.go:352` and `cmd/incusd/profiles_utils.go:29` for profiles, which is where `vm.driver` is rejected.
 
+### Portable storage contract
+
+A k7d instance is whole in its Incus storage volume and its Incus config. The volume holds the root disk (`root.img`), the boot files (`boot/vmlinuz`, `boot/cmdline`), `metadata.yaml`, the image templates, the agent certificates and the agent config disk (`k7d-config.img`). k7d keeps no state for a stopped VM: every start hands it these paths. Each storage path copies the volume's file system part and its block part together, so each path carries the boot files:
+
+| Path | How the boot files travel | Identity |
+| --- | --- | --- |
+| `incus snapshot create`, `restore`, `rename`, `delete` | The snapshot volume copies the file system part and `root.img`. A running guest syncs its file systems through the agent and k7d pauses its vCPUs during the copy. A restore stops a running VM, restores the volume, takes the snapshot's config and starts the VM again. | Restore keeps `volatile.uuid` and the sandbox ID. |
+| `incus copy` | `CreateInstanceFromCopy` copies the volume. A running source pauses during the copy. | The copy drops `volatile.*`, so it gets its own UUID, sandbox ID and private bridge, and its own `vm.driver`. Copies run side by side, each reaching its own gateway. |
+| `incus publish` | `Export` writes `metadata.yaml` with `requirements.vm_driver=k7d`, `boot/`, the templates and the root disk as qcow2. | A launch from the published image selects k7d. |
+| `incus rebuild` | Rebuild replaces the root disk and boot files from an image whose `requirements.vm_driver` is `k7d`. It refuses other images and `--empty`. | Rebuild keeps the UUID, sandbox ID and `vm.driver`. |
+| `incus export`, `incus import` | The backup tarball holds the volume's file system part (with `boot/`) and `virtual-machine.img`, and `backup.yaml` holds the config with `vm.driver`. An import needs no image on the target. | Import keeps the UUID. When the original still exists on the same server, the import gets a fresh sandbox ID. |
+| `incus move --target` (stopped) | Migration sends the file system part and the block part to the target member's own pool. | The instance keeps its UUID, sandbox ID and `vm.driver`. |
+
+Incoming transfers are retry-safe. `CreateInstanceFromBackup` and `CreateInstanceFromMigration` mark an instance volume under `/var/lib/incus/storage-incoming` until the transfer completes. When incusd dies mid-transfer, the next import or receive of the same instance into the same pool deletes the partial volume (and, for a receive, this member's volume records) and logs `Reclaimed the volume of an interrupted instance transfer`. A move interrupted this way leaves the source instance authoritative and healthy on its member. A volume with a database record and no marker stays untouched.
+
+### Saved runtime state
+
+k7d doesn't save or restore runtime state. `CheckCapability(stateful-state)` refuses it, so incusd refuses stateful snapshots (`incus snapshot create --stateful`), stateful stops and starts, and live moves of a running k7d VM before it creates an operation. A copy or move of a running k7d VM to another member is refused the same way, because the CLI requests live transfer for running instances: stop the VM first. Snapshot restore of a stateful snapshot and live migration receive are refused in the driver as well.
+
+### Cluster placement
+
+Each member advertises the instance drivers it has operational in `GET /1.0` `environment.driver`, probed when incusd starts. A member whose k7d service stops keeps advertising k7d until its incusd restarts. Placement asks each candidate member over the cluster API:
+
+- Create, copy and untargeted move keep only candidates that advertise the instance's `vm.driver`. A copy uses its source's driver. When no candidate has the driver, the request fails with `No eligible cluster member has an operational "k7d" instance driver`.
+- `--target` to a member without the driver fails with `Cluster member "<name>" has no operational "k7d" instance driver` before any instance, volume or transfer exists.
+- Evacuation places k7d instances only on members that advertise k7d.
+- A VM that names no driver keeps upstream placement. An unknown `vm.driver` value skips the filter and instance validation refuses it.
+
+Project limits apply to k7d instances as to any instance, targeted or not.
+
+A profile change is checked against every instance using the profile before it is saved. Each member checks its own instances through `POST /internal/profile-check` (`cmd/incusd/profiles_check.go`), because a driver's check depends on the instance's running state on that member. A change a running k7d VM on another member refuses, such as `limits.memory`, fails without changing the profile.
+
 ### Command matrix mapping
 
 | Command | Phase | Instance methods | API handler | CLI |

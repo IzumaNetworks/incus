@@ -771,6 +771,15 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 	importRevert := revert.New()
 	defer importRevert.Fail()
 
+	// Reclaim what an interrupted import of the same instance left behind, then mark this import
+	// until its volume has a database record.
+	marker, err := b.markIncomingInstance(vol, instanceType, srcBackup.Project, srcBackup.Name, volType, false, op)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	importRevert.Add(func() { _ = os.Remove(marker) })
+
 	// Unpack the backup into the new storage volume(s).
 	volPostHook, revertHook, err := b.driver.CreateVolumeFromBackup(vol, srcBackup, srcData, op)
 	if err != nil {
@@ -986,6 +995,9 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 				}
 			}
 		}
+
+		// The volume has its database record now.
+		_ = os.Remove(marker)
 
 		postHookRevert.Success()
 		return nil
@@ -1907,6 +1919,22 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 
 	contentType := InstanceContentType(inst)
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Reclaim what an interrupted receive of the same instance left behind on this member, then
+	// mark this receive until it completes. A refresh or a move on shared storage keeps the volume.
+	marker := ""
+	if !args.Refresh && (args.ClusterMoveSourceName == "" || !b.driver.Info().Remote) {
+		markerVol := b.GetVolume(volType, contentType, project.Instance(inst.Project().Name, inst.Name()), nil)
+		marker, err = b.markIncomingInstance(markerVol, inst.Type(), inst.Project().Name, inst.Name(), volType, true, op)
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() { _ = os.Remove(marker) })
+	}
+
 	// Receive index header from source if applicable and respond confirming receipt.
 	// This will also communicate the args.Refresh setting back to the source (in case it was changed by the
 	// caller if the instance DB record already exists).
@@ -1991,9 +2019,6 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 	if args.Refresh && !volExists {
 		return errors.New("Cannot refresh volume, doesn't exist on migration target storage")
 	}
-
-	reverter := revert.New()
-	defer reverter.Fail()
 
 	isRemoteClusterMove := args.ClusterMoveSourceName != "" && b.driver.Info().Remote
 
@@ -2160,6 +2185,11 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 	}
 
 	reverter.Success()
+
+	if marker != "" {
+		_ = os.Remove(marker)
+	}
+
 	return nil
 }
 

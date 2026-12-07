@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -39,7 +38,6 @@ import (
 	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
 	internalUtil "github.com/lxc/incus/v6/internal/util"
 	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
 	"github.com/lxc/incus/v6/shared/logger"
 	"github.com/lxc/incus/v6/shared/osarch"
 	"github.com/lxc/incus/v6/shared/revert"
@@ -204,6 +202,35 @@ func k7dCreate(s *state.State, args db.InstanceArgs, p api.Project, op *operatio
 	}
 
 	if !d.IsSnapshot() {
+		// A new record has no VM yet, but an imported or received configuration may still
+		// name the VM of a boot elsewhere.
+		stale := map[string]string{}
+		for _, key := range k7dBootKeys {
+			if d.localConfig[key] != "" {
+				stale[key] = ""
+			}
+		}
+
+		// An imported instance keeps its k7d identity unless another instance already has it.
+		sandboxID := d.localConfig[k7dKeySandboxID]
+		if sandboxID != "" {
+			inUse, err := k7dSandboxInUse(d.state, sandboxID, d.id)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if inUse {
+				stale[k7dKeySandboxID] = fmt.Sprintf("i%s_%s", strings.ReplaceAll(uuid.New().String(), "-", ""), d.project.Name)
+			}
+		}
+
+		if len(stale) > 0 {
+			err = d.VolatileSet(stale)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+
 		cleanup, err := d.devicesAdd(d, false)
 		if err != nil {
 			return nil, nil, err
@@ -293,14 +320,14 @@ func (d *k7d) sandboxID() (string, error) {
 	return id, nil
 }
 
-// clusterID names the instance's private k7d bridge (k7d uses the first 10 characters).
+// clusterID names the instance's private k7d bridge (k7d uses the first 10 characters), taken from
+// the start of its sandbox identity.
 func (d *k7d) clusterID(sandboxID string) string {
-	instUUID := strings.ReplaceAll(d.localConfig["volatile.uuid"], "-", "")
-	if len(instUUID) < 9 {
-		instUUID = strings.ReplaceAll(uuid.New().String(), "-", "")
+	if len(sandboxID) >= 10 {
+		return sandboxID[:10]
 	}
 
-	return "i" + instUUID[:9]
+	return "i" + strings.ReplaceAll(uuid.New().String(), "-", "")[:9]
 }
 
 // vmID returns the k7d VM identifier of the current boot, reconciling it with k7d.
@@ -311,13 +338,19 @@ func (d *k7d) vmID() (string, error) {
 		return "", nil
 	}
 
-	_, err := d.client().VMStatus(vmID)
+	vm, err := d.client().VMStatus(vmID)
 	if err != nil {
 		if errors.Is(err, k7dctl.ErrNoSuchVM) {
 			return "", nil
 		}
 
 		return "", err
+	}
+
+	// A VM identifier recorded elsewhere (a snapshot, a backup, another member) can name a
+	// different instance's VM on this k7d; k7d reuses identifiers across restarts.
+	if vm.SandboxID != "" && vm.SandboxID != d.localConfig[k7dKeySandboxID] {
+		return "", nil
 	}
 
 	return vmID, nil
@@ -830,11 +863,6 @@ func (d *k7d) Unfreeze() error {
 	return nil
 }
 
-// Rebuild isn't provided by the k7d driver.
-func (d *k7d) Rebuild(img *api.Image, op *operations.Operation) error {
-	return errK7dUnsupported("Rebuild")
-}
-
 // ReloadDevice isn't provided by the k7d driver.
 func (d *k7d) ReloadDevice(devName string) error {
 	return errK7dUnsupported("Device reload")
@@ -843,16 +871,6 @@ func (d *k7d) ReloadDevice(devName string) error {
 // RegisterDevices calls the Register() function on all of the instance's devices.
 func (d *k7d) RegisterDevices() {
 	d.devicesRegister(d)
-}
-
-// Restore isn't provided by the k7d driver.
-func (d *k7d) Restore(source instance.Instance, stateful bool) error {
-	return errK7dUnsupported("Snapshot restore")
-}
-
-// Snapshot isn't provided by the k7d driver.
-func (d *k7d) Snapshot(name string, expiry time.Time, stateful bool) error {
-	return errK7dUnsupported("Snapshots")
 }
 
 // UpdateBackupFile writes the instance's backup.yaml into its volume.
@@ -882,33 +900,20 @@ func (d *k7d) CanMigrate() string {
 	return "stop"
 }
 
-// MigrateSend isn't provided by the k7d driver.
-func (d *k7d) MigrateSend(args instance.MigrateSendArgs) error {
-	return errK7dUnsupported("Migration")
-}
-
-// MigrateReceive isn't provided by the k7d driver.
-func (d *k7d) MigrateReceive(args instance.MigrateReceiveArgs) error {
-	return errK7dUnsupported("Migration")
-}
-
-// Export isn't provided by the k7d driver.
-func (d *k7d) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties map[string]string, expiration time.Time, tracker *ioprogress.ProgressTracker) (*api.ImageMetadata, error) {
-	return nil, errK7dUnsupported("Publishing and export")
-}
-
 // CGroup isn't provided for VMs.
 func (d *k7d) CGroup() (*cgroup.CGroup, error) {
 	return nil, instance.ErrNotImplemented
 }
 
-// CheckCapability reports what k7d lacks: a VGA console and guest memory dumps.
+// CheckCapability reports what k7d lacks: a VGA console, guest memory dumps and saved runtime state.
 func (d *k7d) CheckCapability(name string) error {
 	switch name {
 	case instance.CapabilityConsoleVGA:
 		return errK7dUnsupported("A VGA console")
 	case instance.CapabilityMemoryDump:
 		return errK7dUnsupported("Guest memory dumps")
+	case instance.CapabilityStatefulState:
+		return errK7dUnsupported("Saved runtime state (stateful snapshots, stops and starts, and live migration)")
 	}
 
 	return nil
@@ -1176,7 +1181,7 @@ func (d *k7d) Rename(newName string, applyTemplateTrigger bool) error {
 	}
 
 	if d.IsSnapshot() {
-		return errK7dUnsupported("Snapshots")
+		return d.renameSnapshot(pool, newName)
 	}
 
 	err = pool.RenameInstance(d, newName, nil)

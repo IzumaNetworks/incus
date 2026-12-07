@@ -572,6 +572,9 @@ func evacuateClusterSelectTarget(ctx context.Context, s *state.State, inst insta
 		return nil, nil, err
 	}
 
+	// Keep only the members that have the instance's driver.
+	candidateMembers = filterMembersByInstanceDriver(s, candidateMembers, instanceRequiredDriver(inst.LocalConfig()))
+
 	// Run instance placement scriptlet if enabled.
 	if s.GlobalConfig.InstancesPlacementScriptlet() != "" {
 		leaderAddress, err := s.Cluster.LeaderAddress()

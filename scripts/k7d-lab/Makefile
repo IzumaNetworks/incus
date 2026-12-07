@@ -55,11 +55,12 @@ build:  ## Compile incusd, incus and the touched packages in the build guest
 ##@ Test
 
 .PHONY: test
-test: test-unit test-acceptance test-acceptance-phase2  ## Run unit tests, then the phase 1 and phase 2 acceptance suites in A
+test: test-unit test-acceptance test-acceptance-phase2 test-acceptance-phase2-storage test-acceptance-cluster  ## Run unit tests, then the phase 1, phase 2 and cluster acceptance suites in A
 
 .PHONY: test-unit
-test-unit:  ## Run the driver registry and k7d unit tests in the build guest
-	@cd $(ROOT) && $(GO) test -count=1 ./internal/server/instance/drivers/ ./internal/server/instance/drivers/k7d/ ./internal/instance/
+test-unit:  ## Run the driver registry, k7d, placement and incoming-volume unit tests in the build guest
+	@cd $(ROOT) && $(GO) test -count=1 ./internal/server/instance/drivers/ ./internal/server/instance/drivers/k7d/ ./internal/instance/ ./internal/server/storage/
+	@cd $(ROOT) && $(GO) test -count=1 -run 'TestInstanceRequiredDriver|TestFilterMembersWithoutDriver' ./cmd/incusd/
 
 .PHONY: test-baseline
 test-baseline:  ## Rerun the QEMU and LXC lifecycle baseline in A (expect 27 PASS)
@@ -72,6 +73,14 @@ test-acceptance:  ## Run the phase 1 k7d acceptance suite in A (CASES="case-id .
 .PHONY: test-acceptance-phase2
 test-acceptance-phase2:  ## Run the phase 2 k7d acceptance suite (streams, files, devices) in A (CASES="case-id ..." to select)
 	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase2.sh $(CASES)
+
+.PHONY: test-acceptance-phase2-storage
+test-acceptance-phase2-storage:  ## Run the phase 2 k7d storage suite (snapshots, copies, images, backups) in A (CASES="case-id ..." to select)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase2-storage.sh $(CASES)
+
+.PHONY: test-acceptance-cluster
+test-acceptance-cluster:  ## Run the k7d cluster suite (placement, stopped moves, profile checks) in A; needs make cluster (CASES="case-id ..." to select)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-cluster.sh $(CASES)
 
 ##@ Quality
 
@@ -97,6 +106,10 @@ install-dev: build  ## Sync this working tree to A, build it there, run it as in
 
 .PHONY: install-production
 install-production: install-dev  ## Same as install-dev: the lab has one install mode
+
+.PHONY: cluster
+cluster:  ## Form the inner Incus cluster: A bootstraps, B joins (wipes B's Incus state); both must run the branch build
+	@cd $(ROOT) && $(MAKEHELP) cluster
 
 .PHONY: uninstall
 uninstall:  ## Print the rollback for the lab install (does not run it)

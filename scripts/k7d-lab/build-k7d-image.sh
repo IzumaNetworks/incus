@@ -15,7 +15,9 @@
 #                     systemd unit, which loads the agent from the
 #                     read-only disk labelled incus-agent that the k7d
 #                     driver attaches at each start
-# The image is imported with alias ${ALIAS:-ubuntu-24.04-k7d}. Image
+# The image is imported with alias ${ALIAS:-ubuntu-24.04-k7d}. ROOT_FS_SIZE
+# (resize2fs size, such as 4G) shrinks the root file system and its disk, for
+# images whose instances are copied, exported and moved in tests. Image
 # preparation time is printed separately from any test timing.
 set -euo pipefail
 
@@ -71,6 +73,12 @@ EOF
 ln -sf /etc/systemd/system/incus-agent.service "${MNT}/etc/systemd/system/multi-user.target.wants/incus-agent.service"
 . "${MNT}/etc/os-release"
 umount "${MNT}"
+
+if [ -n "${ROOT_FS_SIZE:-}" ]; then
+	e2fsck -fy "${WORK}/root.img" >/dev/null
+	resize2fs "${WORK}/root.img" "${ROOT_FS_SIZE}"
+	truncate -s "$(($(dumpe2fs -h "${WORK}/root.img" 2>/dev/null | awk -F: '/^Block count/ {print $2}') * 4096))" "${WORK}/root.img"
+fi
 
 progress 2 "partition and convert root disk to qcow2"
 # Incus treats a VM root volume as a partitioned disk (it rewrites the GPT

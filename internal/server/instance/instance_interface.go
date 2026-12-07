@@ -265,6 +265,10 @@ const (
 	CapabilityConsole    = "console"
 	CapabilityConsoleVGA = "console-vga"
 	CapabilityMemoryDump = "memory-dump"
+
+	// CapabilityStatefulState is saving and restoring runtime state: stateful snapshots, stops
+	// and starts, and live migration.
+	CapabilityStatefulState = "stateful-state"
 )
 
 // CapabilityChecker is implemented by instance drivers that lack some capabilities. Handlers
