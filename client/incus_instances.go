@@ -3141,3 +3141,16 @@ func (r *ProtocolIncus) ForkInstance(instanceName string, req api.InstanceForkPo
 
 	return op, nil
 }
+
+// ApplyInstanceGroup prepares, forks or deletes a group of VMs on one cluster member.
+//
+// API extension: instance_group_fork.
+func (r *ProtocolIncus) ApplyInstanceGroup(req api.InstanceGroupPost) (Operation, error) {
+	err := r.CheckExtension("instance_group_fork")
+	if err != nil {
+		return nil, err
+	}
+
+	op, _, err := r.queryOperation("POST", "/instance-groups", req, "")
+	return op, err
+}

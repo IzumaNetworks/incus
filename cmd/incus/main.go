@@ -251,6 +251,9 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 	forkCmd := cmdFork{global: &globalCmd}
 	app.AddCommand(forkCmd.Command())
 
+	forkGroupCmd := cmdForkGroup{global: &globalCmd}
+	app.AddCommand(forkGroupCmd.Command())
+
 	// rename sub-command
 	renameCmd := cmdRename{global: &globalCmd}
 	app.AddCommand(renameCmd.Command())
