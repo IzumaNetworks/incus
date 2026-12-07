@@ -36,7 +36,7 @@ ROOT := $(shell git rev-parse --show-toplevel)
 .PHONY: help
 help:  ## Display this help message
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make -C scripts/k7d-lab \033[36m<target>\033[0m\n"} \
-		/^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } \
+		/^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-32s\033[0m %s\n", $$1, $$2 } \
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 
 .PHONY: prereqs
@@ -107,6 +107,10 @@ install-dev: build  ## Sync this working tree to A, build it there, run it as in
 .PHONY: install-production
 install-production: install-dev  ## Same as install-dev: the lab has one install mode
 
+.PHONY: fixtures
+fixtures:  ## Build and import the k7d test images in A if missing (ubuntu-24.04-k7d, ubuntu-24.04-k7d-s); needs install-dev
+	@cd $(ROOT) && $(MAKEHELP) fixtures
+
 .PHONY: cluster
 cluster:  ## Form the inner Incus cluster: A bootstraps, B joins (wipes B's Incus state); both must run the branch build
 	@cd $(ROOT) && $(MAKEHELP) cluster
@@ -128,6 +132,10 @@ run: build  ## List instances and drivers on A's inner Incus with the branch cli
 	@cd $(ROOT) && $(MAKEHELP) run $(ARGS)
 
 ##@ Cleanup
+
+.PHONY: clean-fixtures
+clean-fixtures:  ## Remove instances, profiles, projects, images and trust entries named k7d-acc-* from A (IMAGES=1 also drops the fixture images)
+	@cd $(ROOT) && IMAGES=$(IMAGES) $(MAKEHELP) clean-fixtures
 
 .PHONY: clean
 clean:  ## Remove the build guest's copy of the tree

@@ -132,6 +132,45 @@ cmd_cluster() {
     labvm "${a}" "incus cluster list -f csv -c nusr; for m in ${a} ${b}; do echo \"\$m drivers: \$(incus query \"/1.0?target=\$m\" | jq -r .environment.driver)\"; done" </dev/null
 }
 
+# cmd_fixtures prepares the images the acceptance suites launch from, in A's inner Incus:
+# ubuntu-24.04-k7d (full root disk) and ubuntu-24.04-k7d-s (4 GiB root file system, for the
+# storage and cluster suites). An image whose alias exists is kept, so a rerun creates nothing.
+# Needs a deployed tree (make install-dev) and k7d's Ubuntu 24.04 node base image in A.
+cmd_fixtures() {
+    lab "[ \$(hostname) = ${LAB_VM} ] || { echo 'Error: not in ${LAB_VM}' >&2; exit 1; }
+ls /var/lib/k7d/disks/base-images/ubuntu-24.04-*.img >/dev/null 2>&1 || { echo 'Error: no k7d base image in /var/lib/k7d/disks/base-images; build it with k7d guest/ubuntu/build-node-image.sh' >&2; exit 1; }
+[ -x ${SRC}/scripts/k7d-lab/build-k7d-image.sh ] || [ -f ${SRC}/scripts/k7d-lab/build-k7d-image.sh ] || { echo 'Error: no deployed tree in ${SRC}; run make install-dev' >&2; exit 1; }
+for spec in ubuntu-24.04-k7d: ubuntu-24.04-k7d-s:4G; do
+    alias=\${spec%%:*}; size=\${spec#*:}
+    if incus image info \"\${alias}\" >/dev/null 2>&1; then
+        echo \"fixture \${alias}: present \$(incus image info \"\${alias}\" | awk '/^Fingerprint/ {print substr(\$2,1,12)}')\"
+    else
+        echo \"fixture \${alias}: building\"
+        ALIAS=\"\${alias}\" ROOT_FS_SIZE=\"\${size}\" bash ${SRC}/scripts/k7d-lab/build-k7d-image.sh | grep -v '^##ITERATE-PROGRESS##'
+    fi
+done
+echo \"images: \$(incus image list -f csv -c l | grep -c .) aliases: \$(incus image alias list -f csv | cut -d, -f1 | sort | paste -sd' ' -)\"" </dev/null
+}
+
+# cmd_clean_fixtures removes what the acceptance suites leave behind in A's inner Incus: every
+# instance, project, profile, image and trust entry named k7d-acc-*. IMAGES=1 also deletes the
+# fixture images, which make fixtures rebuilds under the same aliases.
+cmd_clean_fixtures() {
+    lab "[ \$(hostname) = ${LAB_VM} ] || { echo 'Error: not in ${LAB_VM}' >&2; exit 1; }
+n=0
+for p in \$(incus project list -f csv -c n | sed 's/ (current)//'); do
+    for i in \$(incus list --project \"\$p\" -f csv -c n | grep '^k7d-acc-' || true); do incus delete -f --project \"\$p\" \"\$i\" && echo \"  instance \$p/\$i\" && n=\$((n+1)); done
+done
+for a in \$(incus image alias list -f csv | cut -d, -f1 | grep '^k7d-acc-' || true); do incus image delete \"\$a\" && echo \"  image \$a\" && n=\$((n+1)); done
+for p in \$(incus profile list -f csv -c n | grep '^k7d-acc-' || true); do incus profile delete \"\$p\" && echo \"  profile \$p\" && n=\$((n+1)); done
+for p in \$(incus project list -f csv -c n | grep '^k7d-acc-' || true); do incus project delete \"\$p\" --force 2>/dev/null || incus project delete \"\$p\"; echo \"  project \$p\"; n=\$((n+1)); done
+for f in \$(incus config trust list -f csv -c nf | awk -F, '\$1 ~ /^k7d-acc-/ {print \$2}'); do incus config trust remove \"\$f\" && echo \"  trust \$f\" && n=\$((n+1)); done
+if [ '${IMAGES:-}' = 1 ]; then
+    for a in ubuntu-24.04-k7d ubuntu-24.04-k7d-s; do incus image info \"\$a\" >/dev/null 2>&1 && incus image delete \"\$a\" && echo \"  image \$a\" && n=\$((n+1)); done
+fi
+echo \"removed \${n}; left: instances \$(incus list --all-projects -f csv -c n | grep -c '^k7d-acc-' || true), k7d VMs \$(k7c '{\"op\":\"list_vms\"}' 2>/dev/null | jq -r '.vms | length' 2>/dev/null || echo ?), images \$(incus image list -f csv -c l | grep -c . || true)\"" </dev/null
+}
+
 cmd_fmt() {
     git diff --name-only --diff-filter=AM HEAD -- '*.go' | xargs -r gofmt -w
     git ls-files -o --exclude-standard -- '*.go' | xargs -r gofmt -w
@@ -167,12 +206,14 @@ case "${1:-}" in
     deploy)     cmd_deploy ;;
     lab-script) shift; cmd_lab_script "$@" ;;
     cluster)    cmd_cluster ;;
+    fixtures)   cmd_fixtures ;;
+    clean-fixtures) cmd_clean_fixtures ;;
     fmt)        cmd_fmt ;;
     run)        shift; cmd_run "$@" ;;
     uninstall)  cmd_uninstall ;;
     clean)      cmd_clean ;;
     *)
-        echo "Usage: $0 {prereqs|deploy|lab-script|cluster|fmt|run|uninstall|clean}" >&2
+        echo "Usage: $0 {prereqs|deploy|lab-script|cluster|fixtures|clean-fixtures|fmt|run|uninstall|clean}" >&2
         exit 1
         ;;
 esac
