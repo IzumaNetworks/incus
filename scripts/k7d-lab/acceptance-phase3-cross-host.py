@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Exercise Phase 3 cross-member operations inside member A of the retained nested lab."""
 
-# TESTMASTER: id=k7d-lab.phase3-live-move tier=? parallel=no
-# TESTMASTER: id=k7d-lab.phase3-evacuation tier=? parallel=no
-# TESTMASTER: id=k7d-lab.phase3-distributed tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-live-move tier=standard parallel=no
+# TESTMASTER: id=k7d-lab.phase3-evacuation tier=standard parallel=no
+# TESTMASTER: id=k7d-lab.phase3-distributed tier=standard parallel=no
 
 import argparse
 import json
