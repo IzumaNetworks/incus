@@ -1,0 +1,117 @@
+# ============================================================================
+# k7d lab Makefile
+# ============================================================================
+# 2-Layer System: This Makefile defines WHAT to do.
+# Complex logic (>10 lines, OS branching) goes in makehelp.sh (HOW to do it).
+#
+# Builds and tests this Incus tree for the k7d VM backend. incusd builds only
+# on Linux, so compiling and unit tests run in the build guest
+# (K7D_BUILD_GUEST, default dcevant:k7d-build) and deployment runs in lab VM A
+# (K7D_LAB_VM, default k7d-lab-a on K7D_LAB_HOST, default cypressLinux).
+# Run from the repository root: make -C scripts/k7d-lab <target>
+# ============================================================================
+
+.DEFAULT_GOAL := help
+
+# ---------------------------------------------------------------------------
+# Variables
+# ---------------------------------------------------------------------------
+
+# Tools
+GO := ./scripts/k7d-lab/guest-go.sh
+MAKEHELP := ./scripts/k7d-lab/makehelp.sh
+
+# Packages the k7d work touches.
+PKGS := ./cmd/incusd/ ./cmd/incus/ ./internal/server/instance/... ./internal/instance/ ./client/ ./shared/api/
+
+# Paths
+ROOT := $(shell git rev-parse --show-toplevel)
+
+# ---------------------------------------------------------------------------
+# Targets
+# ---------------------------------------------------------------------------
+
+##@ General
+
+.PHONY: help
+help:  ## Display this help message
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make -C scripts/k7d-lab \033[36m<target>\033[0m\n"} \
+		/^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } \
+		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
+
+.PHONY: prereqs
+prereqs:  ## Check the build guest, lab VM A and its k7d daemon are reachable
+	@cd $(ROOT) && $(MAKEHELP) prereqs
+
+##@ Build
+
+.PHONY: all
+all: build  ## Alias for build — builds everything
+
+.PHONY: build
+build:  ## Compile incusd, incus and the touched packages in the build guest
+	@cd $(ROOT) && $(GO) build $(PKGS)
+
+##@ Test
+
+.PHONY: test
+test: test-unit test-acceptance  ## Run unit tests, then the phase 1 acceptance suite in A
+
+.PHONY: test-unit
+test-unit:  ## Run the driver registry and k7d unit tests in the build guest
+	@cd $(ROOT) && $(GO) test -count=1 ./internal/server/instance/drivers/ ./internal/server/instance/drivers/k7d/ ./internal/instance/
+
+.PHONY: test-baseline
+test-baseline:  ## Rerun the QEMU and LXC lifecycle baseline in A (expect 27 PASS)
+	@cd $(ROOT) && $(MAKEHELP) lab-script baseline-lifecycle.sh
+
+.PHONY: test-acceptance
+test-acceptance:  ## Run the phase 1 k7d acceptance suite in A (CASES="case-id ..." to select)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase1.sh $(CASES)
+
+##@ Quality
+
+.PHONY: lint
+lint:  ## Run go vet on the touched packages in the build guest
+	@cd $(ROOT) && $(GO) vet $(PKGS)
+
+.PHONY: fmt
+fmt:  ## Format the Go files changed on this branch
+	@cd $(ROOT) && $(MAKEHELP) fmt
+
+.PHONY: check
+check: lint test-unit  ## Run vet and the unit tests together
+
+##@ Install
+
+.PHONY: install
+install: install-dev  ## Alias for install-dev
+
+.PHONY: install-dev
+install-dev: build  ## Sync this working tree to A, build it there, run it as incus-k7d.service and verify identity
+	@cd $(ROOT) && $(MAKEHELP) deploy
+
+.PHONY: install-production
+install-production: install-dev  ## Same as install-dev: the lab has one install mode
+
+.PHONY: uninstall
+uninstall:  ## Print the rollback for the lab install (does not run it)
+	@cd $(ROOT) && $(MAKEHELP) uninstall
+
+##@ Development
+
+.PHONY: dev
+dev: fmt check  ## Format, vet and unit test
+
+.PHONY: cycle
+cycle: build install  ## Build, then deploy to A
+
+.PHONY: run
+run: build  ## List instances and drivers on A's inner Incus with the branch client (ARGS="..." runs another incus command)
+	@cd $(ROOT) && $(MAKEHELP) run $(ARGS)
+
+##@ Cleanup
+
+.PHONY: clean
+clean:  ## Remove the build guest's copy of the tree
+	@cd $(ROOT) && $(MAKEHELP) clean
