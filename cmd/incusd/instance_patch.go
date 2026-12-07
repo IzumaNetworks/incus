@@ -217,6 +217,11 @@ func instancePatch(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	err = instance.ValidDriverConfigChange(c.LocalConfig(), req.Config)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
 	// Update container configuration
 	args := db.InstanceArgs{
 		Architecture: architecture,

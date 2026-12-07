@@ -18,7 +18,6 @@ import (
 	"github.com/lxc/incus/v6/internal/server/db"
 	"github.com/lxc/incus/v6/internal/server/instance/drivers/cfg"
 	"github.com/lxc/incus/v6/internal/server/instance/drivers/qmp"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v6/internal/server/state"
 	internalUtil "github.com/lxc/incus/v6/internal/util"
 	"github.com/lxc/incus/v6/shared/api"
@@ -74,7 +73,7 @@ func GetClusterCPUFlags(ctx context.Context, s *state.State, servers []string, a
 	}
 
 	// Get the host flags.
-	info := DriverStatuses()[instancetype.VM].Info
+	info := DriverStatuses()["qemu"].Info
 	hostFlags, ok := info.Features["flags"].(map[string]bool)
 	if !ok {
 		// No CPU flags found.

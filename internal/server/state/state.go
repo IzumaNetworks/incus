@@ -70,6 +70,9 @@ type State struct {
 	// Available instance types based on operational drivers.
 	InstanceTypes map[instancetype.Type]error
 
+	// Availability of each instance driver, keyed by driver name (nil when operational).
+	InstanceDrivers map[string]error
+
 	// Filesystem monitor
 	DevMonitor fsmonitor.FSMonitor
 

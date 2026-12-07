@@ -21,6 +21,9 @@ func IsUserConfig(key string) bool {
 // ConfigVolatilePrefix indicates the prefix used for volatile config keys.
 const ConfigVolatilePrefix = "volatile."
 
+// VMDriverConfigKey is the instance config key that selects the driver of a virtual machine.
+const VMDriverConfigKey = "vm.driver"
+
 // HugePageSizeKeys is a list of known hugepage size configuration keys.
 var HugePageSizeKeys = [...]string{"limits.hugepages.64KB", "limits.hugepages.1MB", "limits.hugepages.2MB", "limits.hugepages.1GB"}
 
@@ -1188,6 +1191,38 @@ var InstanceConfigKeysVM = map[string]func(value string) error{
 	//  type: string
 	//  shortdesc: Instance `vsock ID` used as of last start
 	"volatile.vsock_id": validate.Optional(validate.IsInt64),
+
+	// gendoc:generate(entity=instance, group=miscellaneous, key=vm.driver)
+	// The VM driver (VMM) that runs the virtual machine, for example `qemu` or `k7d`.
+	// Set it when creating the instance. It can't be changed afterwards and can't be set in a profile.
+	// ---
+	//  type: string
+	//  defaultdesc: `qemu`
+	//  liveupdate: no
+	//  condition: virtual machine
+	//  shortdesc: VM driver that runs the instance
+	VMDriverConfigKey: validate.Optional(validate.IsAny),
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.k7d.vm_id)
+	//
+	// ---
+	//  type: string
+	//  shortdesc: k7d VM identifier of the current boot
+	"volatile.k7d.vm_id": validate.IsAny,
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.k7d.sandbox_id)
+	// The project-scoped identity Incus gives k7d for the instance. It stays stable across renames.
+	// ---
+	//  type: string
+	//  shortdesc: k7d identity of the instance
+	"volatile.k7d.sandbox_id": validate.IsAny,
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.k7d.paused)
+	//
+	// ---
+	//  type: bool
+	//  shortdesc: Whether the k7d VM's vCPUs are paused
+	"volatile.k7d.paused": validate.Optional(validate.IsBool),
 }
 
 // ConfigKeyChecker returns a function that will check whether or not

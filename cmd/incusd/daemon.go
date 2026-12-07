@@ -579,12 +579,9 @@ func (d *Daemon) State() *state.State {
 	// This information will be available throughout the code, and can be used to prevent new
 	// operations from starting during shutdown.
 
-	// Build a list of instance types.
-	drivers := instanceDrivers.DriverStatuses()
-	instanceTypes := make(map[instancetype.Type]error, len(drivers))
-	for driverType, driver := range drivers {
-		instanceTypes[driverType] = driver.Info.Error
-	}
+	// Build a list of instance types and drivers.
+	instanceTypes := instanceDrivers.InstanceTypeStatuses()
+	instanceDriverStatuses := instanceDrivers.InstanceDriverStatuses()
 
 	d.globalConfigMu.Lock()
 	globalConfig := d.globalConfig
@@ -604,6 +601,7 @@ func (d *Daemon) State() *state.State {
 		Firewall:               d.firewall,
 		GlobalConfig:           globalConfig,
 		InstanceTypes:          instanceTypes,
+		InstanceDrivers:        instanceDriverStatuses,
 		LocalConfig:            localConfig,
 		OS:                     d.os,
 		OVN:                    d.getOVN,
@@ -1247,11 +1245,8 @@ func (d *Daemon) init() error {
 		VsockSupport:         false,
 	}
 
-	// Enable vsock server support if VM instances supported.
-	err, found := d.State().InstanceTypes[instancetype.VM]
-	if found && err == nil {
-		config.VsockSupport = true
-	}
+	// Enable vsock server support if an operational instance driver uses it.
+	config.VsockSupport = instanceDrivers.VsockSupported()
 
 	d.endpoints, err = endpoints.Up(config)
 	if err != nil {
@@ -1699,6 +1694,9 @@ func (d *Daemon) init() error {
 
 	// Start all background tasks
 	d.tasks.Start(d.shutdownCtx)
+
+	// Clean up after k7d forks that a restart interrupted.
+	instanceDrivers.K7dReconcileForks(d.State())
 
 	// Restore instances
 	instancesStart(d.State(), instances)

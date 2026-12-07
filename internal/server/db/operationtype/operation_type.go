@@ -79,6 +79,7 @@ const (
 	BucketBackupRemove
 	BucketBackupRename
 	BucketBackupRestore
+	InstanceFork
 )
 
 // Description return a human-readable description of the operation type.
@@ -122,6 +123,8 @@ func (t Type) Description() string {
 		return "Restarting instance"
 	case InstanceRebuild:
 		return "Rebuilding instance"
+	case InstanceFork:
+		return "Forking instance"
 	case CommandExec:
 		return "Executing command"
 	case SnapshotCreate:
@@ -264,6 +267,8 @@ func (t Type) Permission() (auth.ObjectType, auth.Entitlement) {
 	case InstanceDelete:
 		return auth.ObjectTypeInstance, auth.EntitlementCanEdit
 	case InstanceRebuild:
+		return auth.ObjectTypeInstance, auth.EntitlementCanEdit
+	case InstanceFork:
 		return auth.ObjectTypeInstance, auth.EntitlementCanEdit
 	case SnapshotRestore:
 		return auth.ObjectTypeInstance, auth.EntitlementCanEdit

@@ -512,6 +512,19 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(errors.New("VGA console is only supported by virtual machines"))
 	}
 
+	checker, ok := inst.(instance.CapabilityChecker)
+	if ok {
+		capability := instance.CapabilityConsole
+		if post.Type == instance.ConsoleTypeVGA {
+			capability = instance.CapabilityConsoleVGA
+		}
+
+		err = checker.CheckCapability(capability)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	if !inst.IsRunning() {
 		return response.BadRequest(errors.New("Instance is not running"))
 	}

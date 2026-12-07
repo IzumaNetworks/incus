@@ -148,6 +148,29 @@ func instanceCreateFromImage(ctx context.Context, s *state.State, img *api.Image
 		return fmt.Errorf("Requested image's type %q doesn't match instance type %q", imgType, args.Type)
 	}
 
+	// Check the image was built for the VM driver the instance uses.
+	if args.Type == instancetype.VM {
+		driverName, err := instance.DriverName(args.Type, args.Config)
+		if err != nil {
+			return err
+		}
+
+		// gendoc:generate(entity=image, group=requirements, key=requirements.vm_driver)
+		// Each VM driver boots a different image format, so an image only serves instances of its driver.
+		// ---
+		//  type: string
+		//  defaultdesc: `qemu`
+		//  shortdesc: VM driver the image is built for
+		imageDriver := img.Properties["requirements.vm_driver"]
+		if imageDriver == "" {
+			imageDriver = "qemu"
+		}
+
+		if imageDriver != driverName {
+			return api.StatusErrorf(http.StatusBadRequest, "Image %q is built for VM driver %q but the instance uses %q", img.Fingerprint, imageDriver, driverName)
+		}
+	}
+
 	// Set the "image.*" keys.
 	if img.Properties != nil {
 		for k, v := range img.Properties {

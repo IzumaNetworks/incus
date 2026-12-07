@@ -201,6 +201,14 @@ type VM interface {
 	DumpGuestMemory(w *os.File, format string) error
 }
 
+// Forker is implemented by instance drivers that can live-fork a running instance.
+type Forker interface {
+	// Fork creates a running copy of the instance, named childName, in the same project on the same member.
+	// The child keeps the source's memory and has its own root volume and network.
+	// Cancelling ctx before the child is registered leaves nothing behind.
+	Fork(ctx context.Context, childName string, op *operations.Operation) (Instance, error)
+}
+
 // CriuMigrationArgs arguments for CRIU migration.
 type CriuMigrationArgs struct {
 	Cmd          uint
@@ -250,4 +258,18 @@ type MigrateReceiveArgs struct {
 	InstanceOperation   *operationlock.InstanceOperation
 	Refresh             bool
 	RefreshExcludeOlder bool
+}
+
+// Capabilities a driver may lack, as checked through CapabilityChecker.
+const (
+	CapabilityConsole    = "console"
+	CapabilityConsoleVGA = "console-vga"
+	CapabilityMemoryDump = "memory-dump"
+)
+
+// CapabilityChecker is implemented by instance drivers that lack some capabilities. Handlers
+// call it before they start an operation or a streamed response.
+type CapabilityChecker interface {
+	// CheckCapability returns an error when the driver lacks the named capability.
+	CheckCapability(name string) error
 }

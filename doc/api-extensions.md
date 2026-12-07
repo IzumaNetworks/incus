@@ -2911,3 +2911,15 @@ This allows to backup ISO custom volumes by simply copying them. It enables expo
 ## `instance_systemd_credentials`
 
 This adds two categories of configuration options, `systemd.credential.*` and `systemd.credential-binary.*`, which allow passing systemd credentials through a bind-mounted directory for containers and `SMBIOS Type 11` for virtual machines.
+
+## `instance_vm_driver`
+
+This adds the `vm.driver` configuration key, which selects the virtual machine driver of an instance at creation: `qemu` (the default) or `k7d`.
+The key can't be changed after creation and can't be set in a profile.
+`GET /1.0` lists every operational driver in `environment.driver`, and an image built for one driver records it in the `requirements.vm_driver` property.
+
+## `instance_fork`
+
+This adds `POST /1.0/instances/<name>/fork`, which live-forks a running virtual machine into a new running instance on the same server.
+The child keeps the source's memory and gets its own root volume and private network.
+Only drivers that support live fork accept the request; others return `501 Not Implemented` and create nothing.

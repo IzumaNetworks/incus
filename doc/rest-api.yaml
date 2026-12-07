@@ -1746,6 +1746,16 @@ definitions:
         title: InstanceExecPost represents an instance exec request.
         type: object
         x-go-package: github.com/lxc/incus/v6/shared/api
+    InstanceForkPost:
+        properties:
+            name:
+                description: Name of the new instance
+                example: foo-fork
+                type: string
+                x-go-name: Name
+        title: InstanceForkPost names the instance a live fork creates.
+        type: object
+        x-go-package: github.com/lxc/incus/v6/shared/api
     InstanceFull:
         properties:
             architecture:
@@ -9854,6 +9864,47 @@ paths:
                 "500":
                     $ref: '#/responses/InternalServerError'
             summary: Create or replace a file
+            tags:
+                - instances
+    /1.0/instances/{name}/fork:
+        post:
+            consumes:
+                - application/json
+            description: |-
+                Creates a running copy of a running virtual machine on the same server.
+                The new instance keeps the source's memory and gets its own root volume and private network.
+                Only drivers that support live fork accept the request.
+            operationId: instance_fork_post
+            parameters:
+                - description: Project name
+                  example: default
+                  in: query
+                  name: project
+                  type: string
+                - description: InstanceForkPost request
+                  in: body
+                  name: fork
+                  required: true
+                  schema:
+                    $ref: '#/definitions/InstanceForkPost'
+            produces:
+                - application/json
+            responses:
+                "202":
+                    $ref: '#/responses/Operation'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "409":
+                    description: An instance with the new name already exists
+                "500":
+                    $ref: '#/responses/InternalServerError'
+                "501":
+                    description: The instance's driver doesn't support live fork
+            summary: Live-fork an instance
             tags:
                 - instances
     /1.0/instances/{name}/logs:

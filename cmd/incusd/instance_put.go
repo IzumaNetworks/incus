@@ -158,6 +158,11 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
+		err = instance.ValidDriverConfigChange(inst.LocalConfig(), configRaw.Config)
+		if err != nil {
+			return response.BadRequest(err)
+		}
+
 		// Update container configuration
 		do = func(op *operations.Operation) error {
 			inst.SetOperation(op)
