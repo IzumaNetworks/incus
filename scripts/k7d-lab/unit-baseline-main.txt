@@ -1,0 +1,28 @@
+commit f9d5bb51246ce05b01b7e3bfc8892ceb7d2df557  go-test-exit 0
+package                                                                result  pass  fail  skip
+internal/server/db                                                     pass      76     0     0
+internal/server/db/cluster                                             pass      48     0     0
+internal/server/db/node                                                pass       7     0     0
+internal/server/db/operationtype                                       skip       0     0     0
+internal/server/db/query                                               pass      37     0     0
+internal/server/db/schema                                              pass      21     0     0
+internal/server/db/warningtype                                         skip       0     0     0
+internal/server/instance                                               skip       0     0     0
+internal/server/instance/drivers                                       pass      89     0     0
+internal/server/instance/drivers/cfg                                   skip       0     0     0
+internal/server/instance/drivers/edk2                                  pass       2     0     0
+internal/server/instance/drivers/qemudefault                           skip       0     0     0
+internal/server/instance/drivers/qmp                                   pass      11     0     0
+internal/server/instance/instancetype                                  skip       0     0     0
+internal/server/instance/operationlock                                 skip       0     0     0
+internal/server/storage                                                skip       0     0     0
+internal/server/storage/drivers                                        pass      13     0     0
+internal/server/storage/linstor                                        skip       0     0     0
+internal/server/storage/memorypipe                                     pass       1     0     0
+internal/server/storage/quota                                          skip       0     0     0
+internal/server/storage/s3                                             skip       0     0     0
+internal/server/storage/s3/miniod                                      skip       0     0     0
+TOTAL tests pass=305 fail=0 skip=0; packages pass=10 fail=0 skip(no tests)=12
+
+Top-level tests: 165 passed, 0 failed, 0 skipped (the table counts subtests too).
+Run in dcevant:k7d-build (Ubuntu 24.04 amd64 container, Go 1.24.7, raft/cowsql from make deps) by scripts/k7d-lab/unit-baseline.sh.
