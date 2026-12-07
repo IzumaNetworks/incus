@@ -99,12 +99,14 @@ def preflight():
         "instance_group_fork" in info["api_extensions"],
         "Phase 3 API extension required",
     )
+    def both_online():
+        cluster = members()
+        require(set(cluster) == {A, B}, f"expected lab members {A} and {B}: {cluster}")
+        return all(member["status"].lower() == "online" for member in cluster.values())
+
+    # Daemon recovery completes before the next cluster heartbeat refreshes member status.
+    until("fresh online heartbeats from both lab members", both_online, limit=15)
     cluster = members()
-    require(
-        set(cluster) == {A, B}
-        and all(m["status"].lower() == "online" for m in cluster.values()),
-        f"both lab members must be online: {cluster}",
-    )
     require(on(B, "hostname").stdout.strip() == B, "SSH did not reach member B")
     for m in (A, B):
         identity = json.loads(inc("query", f"/1.0?target={m}").stdout)["environment"]
