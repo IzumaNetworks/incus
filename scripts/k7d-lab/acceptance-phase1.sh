@@ -282,11 +282,9 @@ case_k7d_lifecycle() {
 	ck "serial log" bash -c 'incus console k7d-acc-kl --show-log | grep -q "Linux version"' || return 1
 	fails "VGA console" timeout 10 incus console k7d-acc-kl --type vga || return 1
 	err_has "isn't supported by the k7d VM driver" || return 1
-	fails "interactive console" incus query -X POST /1.0/instances/k7d-acc-kl/console -d '{"type":"console","width":80,"height":25}' || return 1
-	err_has "isn't supported by the k7d VM driver" || return 1
 	fails "memory dump" timeout 10 incus debug dump-memory k7d-acc-kl "${TMP}/mem.elf" || return 1
 	err_has "isn't supported by the k7d VM driver" || return 1
-	detail "vga=unsupported console=unsupported dump=unsupported"
+	detail "vga=unsupported dump=unsupported"
 
 	ck "pause" incus pause k7d-acc-kl || return 1
 	ck "FROZEN" want_status k7d-acc-kl FROZEN || return 1

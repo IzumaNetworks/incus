@@ -86,6 +86,12 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 		}
 	}
 
+	// Let drivers that accept only some configurations refuse the change before it is saved.
+	err = checkProfileUpdateInstances(s, insts, projects, profileName, req)
+	if err != nil {
+		return err
+	}
+
 	// Update the database.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		devices, err := cluster.APIToDevices(req.Devices)
@@ -154,6 +160,53 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 		}
 
 		return fmt.Errorf("%s", msg)
+	}
+
+	return nil
+}
+
+// checkProfileUpdateInstances asks each local instance using the profile whose driver implements
+// instance.UpdateChecker whether it accepts the profile's new configuration.
+func checkProfileUpdateInstances(s *state.State, insts map[int]db.InstanceArgs, projects map[string]*api.Project, profileName string, req api.ProfilePut) error {
+	for _, args := range insts {
+		if args.Node != "" && args.Node != s.ServerName {
+			continue
+		}
+
+		inst, err := instance.Load(s, args, *projects[args.Project])
+		if err != nil {
+			return err
+		}
+
+		checker, ok := inst.(instance.UpdateChecker)
+		if !ok {
+			continue
+		}
+
+		profiles := make([]api.Profile, 0, len(args.Profiles))
+		for _, profile := range args.Profiles {
+			if profile.Name == profileName {
+				profile.Config = req.Config
+				profile.Devices = req.Devices
+			}
+
+			profiles = append(profiles, profile)
+		}
+
+		err = checker.CheckUpdate(db.InstanceArgs{
+			Architecture: inst.Architecture(),
+			Config:       inst.LocalConfig(),
+			Description:  inst.Description(),
+			Devices:      inst.LocalDevices(),
+			Ephemeral:    inst.IsEphemeral(),
+			Profiles:     profiles,
+			Project:      inst.Project().Name,
+			Type:         inst.Type(),
+			Snapshot:     inst.IsSnapshot(),
+		})
+		if err != nil {
+			return fmt.Errorf("Instance %q in project %q refuses the profile change: %w", args.Name, args.Project, err)
+		}
 	}
 
 	return nil

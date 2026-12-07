@@ -55,7 +55,7 @@ build:  ## Compile incusd, incus and the touched packages in the build guest
 ##@ Test
 
 .PHONY: test
-test: test-unit test-acceptance  ## Run unit tests, then the phase 1 acceptance suite in A
+test: test-unit test-acceptance test-acceptance-phase2  ## Run unit tests, then the phase 1 and phase 2 acceptance suites in A
 
 .PHONY: test-unit
 test-unit:  ## Run the driver registry and k7d unit tests in the build guest
@@ -68,6 +68,10 @@ test-baseline:  ## Rerun the QEMU and LXC lifecycle baseline in A (expect 27 PAS
 .PHONY: test-acceptance
 test-acceptance:  ## Run the phase 1 k7d acceptance suite in A (CASES="case-id ..." to select)
 	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase1.sh $(CASES)
+
+.PHONY: test-acceptance-phase2
+test-acceptance-phase2:  ## Run the phase 2 k7d acceptance suite (streams, files, devices) in A (CASES="case-id ..." to select)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase2.sh $(CASES)
 
 ##@ Quality
 

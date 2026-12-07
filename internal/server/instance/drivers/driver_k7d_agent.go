@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -280,6 +281,19 @@ func (d *k7d) fileSFTPConn() (net.Conn, error) {
 
 // exec runs a command in the guest through the agent.
 func (d *k7d) exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, stderr *os.File) (instance.Cmd, error) {
+	cmd, err := d.agentExec(req, stdin, stdout, stderr)
+	if err != nil {
+		return nil, err
+	}
+
+	d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceExec.Event(d, logger.Ctx{"command": req.Command}))
+
+	return cmd, nil
+}
+
+// agentExec starts a command in the guest through the agent, streaming its standard input and
+// output through the given reader and writers.
+func (d *k7d) agentExec(req api.InstanceExecPost, stdin io.Reader, stdout io.Writer, stderr io.Writer) (*qemuCmd, error) {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -338,8 +352,6 @@ func (d *k7d) exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		controlSendCh:    controlSendCh,
 		controlResCh:     controlResCh,
 	}
-
-	d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceExec.Event(d, logger.Ctx{"command": req.Command}))
 
 	reverter.Success()
 

@@ -23,6 +23,7 @@ import (
 	"github.com/lxc/incus/v6/internal/server/cgroup"
 	"github.com/lxc/incus/v6/internal/server/db"
 	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
+	"github.com/lxc/incus/v6/internal/server/device"
 	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
 	"github.com/lxc/incus/v6/internal/server/instance"
 	k7dctl "github.com/lxc/incus/v6/internal/server/instance/drivers/k7d"
@@ -43,7 +44,6 @@ import (
 	"github.com/lxc/incus/v6/shared/osarch"
 	"github.com/lxc/incus/v6/shared/revert"
 	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/units"
 	"github.com/lxc/incus/v6/shared/util"
 )
 
@@ -241,31 +241,6 @@ func k7dCreate(s *state.State, args db.InstanceArgs, p api.Project, op *operatio
 // client returns a k7d control socket client.
 func (d *k7d) client() *k7dctl.Client {
 	return k7dctl.NewClient(k7dSocketPath)
-}
-
-// checkDevices rejects devices the k7d driver can't provide.
-// The root disk is served from the instance's volume and NICs become the VM's k7d network.
-func (d *k7d) checkDevices() error {
-	rootName, _, err := d.getRootDiskDevice()
-	if err != nil {
-		return err
-	}
-
-	for _, entry := range d.expandedDevices.Sorted() {
-		switch entry.Config["type"] {
-		case "disk":
-			if entry.Name != rootName {
-				return errK7dUnsupported(fmt.Sprintf("Disk device %q", entry.Name))
-			}
-
-		case "nic":
-			continue
-		default:
-			return errK7dUnsupported(fmt.Sprintf("Device %q of type %q", entry.Name, entry.Config["type"]))
-		}
-	}
-
-	return nil
 }
 
 // Info returns the k7d driver's status: operational when the k7d control socket answers.
@@ -528,37 +503,6 @@ func (d *k7d) hasNIC() bool {
 	return false
 }
 
-// limits returns the VM's memory in MiB and vCPU count.
-func (d *k7d) limits() (uint64, uint32, error) {
-	memoryMB := uint64(1024)
-	memory := d.expandedConfig["limits.memory"]
-	if memory != "" {
-		if strings.HasSuffix(memory, "%") {
-			return 0, 0, errK7dUnsupported("A percentage limits.memory")
-		}
-
-		bytes, err := units.ParseByteSizeString(memory)
-		if err != nil {
-			return 0, 0, fmt.Errorf("Invalid limits.memory: %w", err)
-		}
-
-		memoryMB = uint64(bytes / 1024 / 1024)
-	}
-
-	vcpus := uint32(1)
-	cpu := d.expandedConfig["limits.cpu"]
-	if cpu != "" {
-		count, err := strconv.ParseUint(cpu, 10, 32)
-		if err != nil {
-			return 0, 0, errK7dUnsupported("A CPU set in limits.cpu")
-		}
-
-		vcpus = uint32(count)
-	}
-
-	return memoryMB, vcpus, nil
-}
-
 // Start starts the instance.
 func (d *k7d) Start(stateful bool) error {
 	if stateful {
@@ -634,7 +578,7 @@ func (d *k7d) start(op *operationlock.InstanceOperation) error {
 		return fmt.Errorf("Failed granting k7d access to the instance volume: %w", err)
 	}
 
-	memoryMB, vcpus, err := d.limits()
+	res, err := k7dParseResources(d.expandedConfig)
 	if err != nil {
 		return err
 	}
@@ -647,8 +591,8 @@ func (d *k7d) start(op *operationlock.InstanceOperation) error {
 	config := k7dctl.VMConfig{
 		Kernel:   kernel,
 		Cmdline:  cmdline,
-		MemoryMB: memoryMB,
-		VCPUs:    vcpus,
+		MemoryMB: res.MemoryMB,
+		VCPUs:    res.VCPUs,
 		Vsock:    true,
 		BlockDevices: []k7dctl.BlockDeviceConfig{
 			{HostPath: mountInfo.DiskPath},
@@ -657,10 +601,15 @@ func (d *k7d) start(op *operationlock.InstanceOperation) error {
 		SandboxID: sandboxID,
 	}
 
+	if res.CPUQuota > 0 {
+		config.CPUQuota = &res.CPUQuota
+		config.CPUPeriod = &res.CPUPeriod
+	}
+
 	if d.hasNIC() {
 		index := uint32(0)
 		config.Network = &k7dctl.NetConfig{ClusterID: d.clusterID(sandboxID), VMIndex: &index}
-		config.Cmdline += " k7d.ip=10.200.0.2/24,10.200.0.1,eth0"
+		config.Cmdline += " k7d.ip=10.200.0.2/24,10.200.0.1," + k7dGuestNIC
 	}
 
 	vm, err := d.client().CreateVM(config)
@@ -953,23 +902,11 @@ func (d *k7d) CGroup() (*cgroup.CGroup, error) {
 	return nil, instance.ErrNotImplemented
 }
 
-// Console isn't provided by the k7d driver; the serial log is available through ConsoleLog.
-func (d *k7d) Console(protocol string) (*os.File, chan error, error) {
-	if protocol == instance.ConsoleTypeVGA {
-		return nil, nil, d.CheckCapability(instance.CapabilityConsoleVGA)
-	}
-
-	return nil, nil, d.CheckCapability(instance.CapabilityConsole)
-}
-
-// CheckCapability reports what k7d lacks: an interactive console (the serial output is
-// readable through the console log), a VGA console and guest memory dumps.
+// CheckCapability reports what k7d lacks: a VGA console and guest memory dumps.
 func (d *k7d) CheckCapability(name string) error {
 	switch name {
 	case instance.CapabilityConsoleVGA:
 		return errK7dUnsupported("A VGA console")
-	case instance.CapabilityConsole:
-		return errK7dUnsupported("An interactive console")
 	case instance.CapabilityMemoryDump:
 		return errK7dUnsupported("Guest memory dumps")
 	}
@@ -1020,9 +957,15 @@ func (d *k7d) OnHook(hookName string, args map[string]string) error {
 	return nil
 }
 
-// FillNetworkDevice returns the device config unchanged; k7d assigns the guest's address and MAC.
+// FillNetworkDevice fills in the MAC address k7d gives the guest NIC, so device code that keys on
+// the MAC (such as lease cleanup on removal) sees the guest's real address.
 func (d *k7d) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfig.Device, error) {
-	return m.Clone(), nil
+	newDevice := m.Clone()
+	if newDevice["type"] == "nic" && newDevice["hwaddr"] == "" {
+		newDevice["hwaddr"] = k7dGuestMAC
+	}
+
+	return newDevice, nil
 }
 
 // LockExclusive attempts to get exclusive access to the instance's root volume.
@@ -1366,29 +1309,45 @@ func (d *k7d) Update(args db.InstanceArgs, userRequested bool) error {
 		return err
 	}
 
+	isRunning := d.IsRunning()
+
 	if !d.IsSnapshot() {
 		err = instance.ValidConfig(d.state.OS, d.expandedConfig, true, d.dbType)
 		if err != nil {
 			return fmt.Errorf("Invalid expanded config: %w", err)
 		}
 
-		err = d.checkDevices()
-		if err != nil {
-			return err
-		}
-	}
-
-	isRunning := d.IsRunning()
-	if isRunning && !d.IsSnapshot() {
-		for _, key := range []string{"limits.cpu", "limits.memory"} {
-			if oldExpandedConfig[key] != d.expandedConfig[key] {
-				return errK7dUnsupported(fmt.Sprintf("Changing %q on a running VM", key))
+		if userRequested {
+			err = instance.ValidDevices(d.state, d.project, d.Type(), d.localDevices, d.expandedDevices)
+			if err != nil {
+				return fmt.Errorf("Invalid expanded devices: %w", err)
 			}
 		}
 
-		removeDevices, addDevices, updateDevices, _ := oldExpandedDevices.Update(d.expandedDevices, nil)
-		if len(removeDevices)+len(addDevices)+len(updateDevices) > 0 {
-			return errK7dUnsupported("Changing devices of a running VM")
+		// Refuse what k7d can't provide before anything changes.
+		err = d.checkConfig(oldExpandedConfig, oldExpandedDevices, isRunning)
+		if err != nil {
+			return err
+		}
+
+		// Apply device changes to the stopped VM, such as a new root disk size.
+		removeDevices, addDevices, updateDevices, _ := oldExpandedDevices.Update(d.expandedDevices, func(oldDevice deviceConfig.Device, newDevice deviceConfig.Device) []string {
+			oldDevType, err := device.LoadByType(d.state, d.Project().Name, oldDevice)
+			if err != nil {
+				return []string{}
+			}
+
+			newDevType, err := device.LoadByType(d.state, d.Project().Name, newDevice)
+			if err != nil {
+				return []string{}
+			}
+
+			return newDevType.UpdatableFields(oldDevType)
+		})
+
+		err = d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -1545,6 +1504,16 @@ func (d *k7d) delete(force bool) error {
 	}
 
 	return nil
+}
+
+// deviceStart isn't used: k7d attaches devices only through create_vm at boot.
+func (d *k7d) deviceStart(dev device.Device, instanceRunning bool) (*deviceConfig.RunConfig, error) {
+	return nil, errK7dUnsupported("Starting a device on a running VM")
+}
+
+// deviceStop isn't used: k7d attaches devices only through create_vm at boot.
+func (d *k7d) deviceStop(dev device.Device, instanceRunning bool, stopHookNetnsPath string) error {
+	return errK7dUnsupported("Stopping a device on a running VM")
 }
 
 // qemuView returns a QEMU driver value over the same instance state. The k7d driver uses it only

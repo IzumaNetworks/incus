@@ -273,3 +273,12 @@ type CapabilityChecker interface {
 	// CheckCapability returns an error when the driver lacks the named capability.
 	CheckCapability(name string) error
 }
+
+// UpdateChecker is implemented by instance drivers that accept only some configurations. Profile
+// updates call it for every instance using the profile before they save the profile, so a
+// configuration a driver refuses leaves the profile unchanged.
+type UpdateChecker interface {
+	// CheckUpdate returns an error when the driver refuses the instance arguments. args.Profiles
+	// carries the full profiles, including the profile being changed in its new state.
+	CheckUpdate(args db.InstanceArgs) error
+}

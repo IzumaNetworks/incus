@@ -67,6 +67,8 @@ type VMConfig struct {
 	Cmdline      string              `json:"cmdline,omitempty"`
 	MemoryMB     uint64              `json:"memory_mb"`
 	VCPUs        uint32              `json:"vcpus"`
+	CPUQuota     *uint64             `json:"cpu_quota,omitempty"`
+	CPUPeriod    *uint64             `json:"cpu_period,omitempty"`
 	Vsock        bool                `json:"vsock"`
 	Virtiofs     []ShareConfig       `json:"virtiofs,omitempty"`
 	BlockDevices []BlockDeviceConfig `json:"block_devices,omitempty"`
