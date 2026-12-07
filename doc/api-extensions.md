@@ -194,7 +194,7 @@ Introduces a new `image` configuration key space. Read-only, includes the proper
 
 ## `migration_progress`
 
-Transfer progress is now exported as part of the operation, on both sending and receiving ends.
+Both the sender and the receiver report transfer progress in the operation.
 This shows up as a `fs_progress` attribute in the operation metadata.
 
 ## `id_map`
@@ -351,8 +351,7 @@ X-Incus-type can now be `symlink` with the request content being the target path
 
 ## `container_push_target`
 
-This adds the `target` field to `POST /1.0/containers/<name>` which can be
-used to have the source Incus host connect to the target during migration.
+The `target` field in `POST /1.0/containers/<name>` directs the source Incus host to connect to the target during migration.
 
 ## `network_vlan_physical`
 
@@ -565,7 +564,7 @@ Add support for both Unix sockets and abstract Unix sockets in proxy devices.
 They can be used by specifying the address as `unix:/path/to/unix.sock` (normal
 socket) or `unix:@/tmp/unix.sock` (abstract socket).
 
-Supported connections are now:
+The proxy supports the following connections.
 
 * `TCP <-> TCP`
 * `UNIX <-> UNIX`
@@ -576,7 +575,7 @@ Supported connections are now:
 
 Add support for UDP in proxy devices.
 
-Supported connections are now:
+The proxy supports the following connections.
 
 * `TCP <-> TCP`
 * `UNIX <-> UNIX`
@@ -591,7 +590,7 @@ Supported connections are now:
 This makes `GET /1.0/cluster` return information about which storage pools and
 networks are required to be created by joining nodes and which node-specific
 configuration keys they are required to use when creating them. Likewise the `PUT
-/1.0/cluster` endpoint now accepts the same format to pass information about
+/1.0/cluster` endpoint accepts the same format to pass information about
 storage pools and networks to be automatically created before attempting to join
 a cluster.
 
@@ -1146,9 +1145,7 @@ This adds USB and PCI devices to the output of `/1.0/resources`.
 
 ## `resources_cpu_threads_numa`
 
-This indicates that the `numa_node` field is now recorded per-thread
-rather than per core as some hardware apparently puts threads in
-different NUMA domains.
+The `numa_node` field identifies the NUMA domain of each thread. Threads on the same core can belong to different NUMA domains.
 
 ## `resources_cpu_core_die`
 
@@ -1173,7 +1170,7 @@ for the instance's IPs to a custom policy routing table by ID.
 ## `container_nic_ipvlan_mode`
 
 This introduces the `mode` NIC configuration key that can be used to switch the `ipvlan` mode into either `l2` or `l3s`.
-If not specified, the default value is `l3s` (which is the old behavior).
+The default mode is `l3s`.
 
 In `l2` mode the `ipv4.address` and `ipv6.address` keys will accept addresses in either CIDR or singular formats.
 If singular format is used, the default subnet size is taken to be /24 and /64 for IPv4 and IPv6 respectively.
@@ -1260,7 +1257,7 @@ which can be used to set the failure domain of a node.
 
 ## `container_syscall_filtering_allow_deny_syntax`
 
-A number of new syscalls related container configuration keys were updated.
+Containers support the following system call filtering keys.
 
 * `security.syscalls.deny_default`
 * `security.syscalls.deny_compat`
@@ -2081,20 +2078,9 @@ Hotplugging is disabled when using CPU pinning, because this would require hotpl
 
 ## `projects_networks_zones`
 
-This adds support for the `features.networks.zones` project feature, which changes which project network zones are
-associated with when they are created. Previously network zones were tied to the value of `features.networks`,
-meaning they were created in the same project as networks were.
+The `features.networks.zones` project setting controls ownership of DNS zones independently of `features.networks`. Projects that share a network in the default project (`features.networks=false`) can own forward DNS zones that contain only their instances' addresses.
 
-Now this has been decoupled from `features.networks` to allow projects that share a network in the default project
-(i.e those with `features.networks=false`) to have their own project level DNS zones that give a project oriented
-"view" of the addresses on that shared network (which only includes addresses from instances in their project).
-
-This also introduces a change to the network `dns.zone.forward` setting, which now accepts a comma-separated of
-DNS zone names (a maximum of one per project) in order to associate a shared network with multiple zones.
-
-No change to the `dns.zone.reverse.*` settings have been made, they still only allow a single DNS zone to be set.
-However the resulting zone content that is generated now includes `PTR` records covering addresses from all
-projects that are referencing that network via one of their forward zones.
+The `dns.zone.forward` network setting accepts a comma-separated list of zone names, with at most one per project. Each `dns.zone.reverse.*` setting accepts one zone. The reverse zone includes `PTR` records for addresses from every project that references the network through a forward zone.
 
 Existing projects that have `features.networks=true` will have `features.networks.zones=true` set automatically,
 but new projects will need to specify this explicitly.
@@ -2923,3 +2909,11 @@ The key can't be changed after creation and can't be set in a profile.
 This adds `POST /1.0/instances/<name>/fork`, which live-forks a running virtual machine into a new running instance on the same server.
 The child keeps the source's memory and gets its own root volume and private network.
 Only drivers that support live fork accept the request; others return `501 Not Implemented` and create nothing.
+
+## `instance_group_fork`
+
+`POST /1.0/instance-groups` manages a group of k7d VMs in one project.
+On a cluster, the `target` query parameter selects the member that owns the group.
+`prepare` starts the specified stopped VMs on a shared network.
+`fork` creates one named child per source VM at a coordinated checkpoint and connects the children to their own isolated network.
+`delete` removes a child group and its instances. For a source group, it stops the VMs and keeps their instances and disks. Delete child groups before deleting their source group.

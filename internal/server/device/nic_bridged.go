@@ -1162,6 +1162,10 @@ func (d *nicBridged) Remove() error {
 
 // rebuildDnsmasqEntry rebuilds the dnsmasq host entry if connected to a managed network and reloads dnsmasq.
 func (d *nicBridged) rebuildDnsmasqEntry() error {
+	if checker, ok := d.inst.(instance.CapabilityChecker); ok && checker.CheckCapability(instance.CapabilityManagedBridgeDHCP) != nil {
+		return nil
+	}
+
 	// Rebuild dnsmasq config if parent is a managed bridge network using dnsmasq.
 	bridgeNet, ok := d.network.(bridgeNetwork)
 	if !ok || !d.network.IsManaged() || !bridgeNet.UsesDNSMasq() {

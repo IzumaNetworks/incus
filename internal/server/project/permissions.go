@@ -52,15 +52,27 @@ func HiddenStoragePools(ctx context.Context, tx *db.ClusterTx, projectName strin
 // AllowInstanceCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new instance.
 func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.InstancesPost) error {
+	return AllowInstanceBatchCreation(tx, projectName, []api.InstancesPost{req})
+}
+
+// AllowInstanceBatchCreation checks every requested instance against the cumulative project limits.
+func AllowInstanceBatchCreation(tx *db.ClusterTx, projectName string, requests []api.InstancesPost) error {
 	info, err := fetchProject(tx, projectName, true)
-	if err != nil {
+	if err != nil || info == nil {
 		return err
 	}
 
-	if info == nil {
-		return nil
+	for _, req := range requests {
+		err = allowInstanceCreation(tx, info, req)
+		if err != nil {
+			return err
+		}
 	}
 
+	return nil
+}
+
+func allowInstanceCreation(tx *db.ClusterTx, info *projectInfo, req api.InstancesPost) error {
 	var instanceType instancetype.Type
 	switch req.Type {
 	case api.InstanceTypeContainer:
@@ -75,7 +87,7 @@ func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 		req.Profiles = []string{"default"}
 	}
 
-	err = checkInstanceCountLimit(info, instanceType)
+	err := checkInstanceCountLimit(info, instanceType)
 	if err != nil {
 		return err
 	}
@@ -88,7 +100,7 @@ func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 	// Add the instance being created.
 	info.Instances = append(info.Instances, api.Instance{
 		Name:        req.Name,
-		Project:     projectName,
+		Project:     info.Project.Name,
 		InstancePut: req.InstancePut,
 		Type:        string(req.Type),
 	})

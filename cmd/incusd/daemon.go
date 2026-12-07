@@ -1594,6 +1594,9 @@ func (d *Daemon) init() error {
 			return err
 		}
 
+		// Remove incomplete k7d group members before loading the instances used for device registration and autostart.
+		instanceDrivers.K7dReconcileGroups(d.State())
+
 		// Must occur after d.devmonitor has been initialized.
 		instances, err = instance.LoadNodeAll(d.State(), instancetype.Any)
 		if err != nil {

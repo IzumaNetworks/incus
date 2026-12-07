@@ -265,6 +265,8 @@ const (
 	CapabilityConsole    = "console"
 	CapabilityConsoleVGA = "console-vga"
 	CapabilityMemoryDump = "memory-dump"
+	// CapabilityManagedBridgeDHCP identifies NICs that use the Incus bridge DHCP service.
+	CapabilityManagedBridgeDHCP = "managed-bridge-dhcp"
 
 	// CapabilityStatefulState is saving and restoring runtime state: stateful snapshots, stops
 	// and starts, and live migration.

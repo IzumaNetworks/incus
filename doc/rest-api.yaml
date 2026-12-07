@@ -1885,6 +1885,35 @@ definitions:
         title: InstanceFull is a combination of Instance, InstanceBackup, InstanceState and InstanceSnapshot.
         type: object
         x-go-package: github.com/lxc/incus/v6/shared/api
+    InstanceGroupPost:
+        properties:
+            action:
+                description: Operation to perform (prepare, fork or delete).
+                type: string
+                x-go-name: Action
+            children:
+                description: New instance names in the same order as the source members, for fork.
+                items:
+                    type: string
+                type: array
+                x-go-name: Children
+            members:
+                description: Existing stopped VMs in network index order, for prepare.
+                items:
+                    type: string
+                type: array
+                x-go-name: Members
+            name:
+                description: Name of the group to prepare, create as a fork, or delete.
+                type: string
+                x-go-name: Name
+            source:
+                description: Prepared source group, for fork.
+                type: string
+                x-go-name: Source
+        title: InstanceGroupPost requests a group operation in the current project.
+        type: object
+        x-go-package: github.com/lxc/incus/v6/shared/api
     InstancePost:
         properties:
             Config:
@@ -8951,6 +8980,46 @@ paths:
             summary: Get the images
             tags:
                 - images
+    /1.0/instance-groups:
+        post:
+            consumes:
+                - application/json
+            description: |-
+                Prepare stopped VMs on one member, fork a prepared group, or delete a group.
+                Each child VM has its own writable root volume. The children share an isolated network.
+            operationId: instance_groups_post
+            parameters:
+                - description: Project name
+                  example: default
+                  in: query
+                  name: project
+                  type: string
+                - description: Cluster member name (required on a cluster)
+                  in: query
+                  name: target
+                  type: string
+                - description: InstanceGroupPost request
+                  in: body
+                  name: group
+                  required: true
+                  schema:
+                    $ref: '#/definitions/InstanceGroupPost'
+            produces:
+                - application/json
+            responses:
+                "202":
+                    $ref: '#/responses/Operation'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: Manage a VM fork group
+            tags:
+                - instances
     /1.0/instances:
         get:
             description: Returns a list of instances (URLs).

@@ -102,6 +102,12 @@ type response struct {
 	Console string          `json:"console"`
 	VMs     json.RawMessage `json:"vms"`
 
+	RootID        string              `json:"root_id"`
+	NodeID        string              `json:"node_id"`
+	GuestCIDs     []uint64            `json:"guest_cids"`
+	Nodes         []TreeNode          `json:"nodes"`
+	LiveGuestCIDs map[string][]uint64 `json:"live_guest_cids"`
+
 	VM
 	SourceGuestCID uint64 `json:"source_guest_cid"`
 }
@@ -146,6 +152,10 @@ func (c *Client) call(req map[string]any, want string) (*response, error) {
 	}
 
 	if resp.Status == "error" {
+		if strings.HasPrefix(resp.Message, "no such tree:") {
+			return nil, fmt.Errorf("%w: %s", ErrNoSuchTree, resp.Message)
+		}
+
 		if strings.HasPrefix(resp.Message, "no such VM") {
 			return nil, fmt.Errorf("%w: %s", ErrNoSuchVM, resp.Message)
 		}

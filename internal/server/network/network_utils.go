@@ -453,6 +453,10 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 	// Build a list of dhcp host entries.
 	entries := map[string][][]string{}
 	for _, inst := range insts {
+		if checker, ok := inst.(instance.CapabilityChecker); ok && checker.CheckCapability(instance.CapabilityManagedBridgeDHCP) != nil {
+			continue
+		}
+
 		// Go through all its devices (including profiles).
 		for deviceName, d := range inst.ExpandedDevices() {
 			// Skip uninteresting entries.
