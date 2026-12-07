@@ -24,9 +24,9 @@ Difficulty assumes the backend selection and instance mapping are in place. The 
 | `incus config set`, `incus profile`, `incus config device` | 2 | Medium–hard | Cover boot-time CPU, memory, disks, and NICs. Advertise supported live updates and reject unsupported requests. |
 | `incus rebuild`, `incus publish`, `incus export`, `incus import` | 2 | Hard | Define portable image and backup formats. Verify round trips for disks, guest configuration, and any supported saved runtime state. |
 | `incus move --target MEMBER` for a stopped VM | 2 | Medium | Transfer disk and boot configuration, then recreate the VM on a compatible member. |
-| `incus move --target MEMBER` for a running VM | 3 | Hard | Requires cross-host transfer of CPU, memory, and device state, coordinated disk synchronization, and a network handoff. |
-| `incus cluster evacuate` and member recovery | 3 | Hard | Define storage availability, placement, and failure handling. Live evacuation depends on cross-host live migration. |
-| Whole-cluster live fork (proposed) | 3 | Hard | Fork a group of VMs at one checkpoint, register all children, and attach them to one isolated network. For sources spread across members, coordinated state capture requires additional design. |
+| `incus move --target MEMBER` for a running VM | 3 | Hard | k7d refuses a running move. Stop the VM before transferring it to a compatible member. |
+| `incus cluster evacuate` and member recovery | 3 | Hard | Default evacuation stops the VM locally. Explicit cold migration transfers its disk and restarts the VM. Live evacuation requires transferable runtime state. Member-local storage stays on its owner after a member outage. |
+| `incus fork-group prepare`, `fork`, `delete` | 3 | Hard | Prepare co-located VMs, fork them at one checkpoint onto an isolated network, and delete the child group independently. Incus rejects a group with sources on different members. |
 
 ## Phase 1 · Single-member VM lifecycle
 
@@ -52,7 +52,33 @@ Phase 1 cases run against `k7d-lab-a`. Phase 2 storage cases run against `k7d-la
 
 ## Phase 3 · Coordinated and cross-host operations
 
-First verify a same-host group fork of a prepared three-node Kubernetes cluster. Check all child nodes through the Kubernetes API, verify a child-only write, and confirm that deleting the child group leaves the source intact. Investigate cross-host live migration and evacuation separately. Native k7d currently forks on the source host. Cross-host operation needs a portable checkpoint or a transfer protocol and explicit compatibility checks.
+`incus fork-group prepare` starts an explicitly ordered set of stopped k7d VMs on one member. `incus fork-group fork` takes a coordinated live checkpoint of that group. Each child gets its own Incus identity and writable root disk, and all children share one isolated network. See the [group workflow](../../../../doc/howto/instances_k7d.md) for the CLI.
+
+### Running and stopped moves
+
+The two nested members report the same AMD Ryzen 9 9955HX CPU features, KVM API and Linux kernel. Each owns a separate XFS-backed `dir` pool. With native k7d `d85d3ede`, `incus move VM --target MEMBER` refuses a running k7d VM because the driver lacks saved runtime state. The source keeps its boot ID, a marker in `/run`, its disk contents and its UUID. After a stopped move and start, the destination has one instance, one volume and one native VM. It retains the UUID and disk data and gets a new boot ID.
+
+### Planned evacuation
+
+With a running k7d VM on B and a compatible destination A, `incus cluster evacuate B --action=live-migrate --force` fails its runtime-state transfer. The VM remains running on B with its original boot ID, RAM marker and disk data. If A is already evacuated, the same command reports that it cannot find a cluster member for the VM. B remains the sole owner.
+
+Default evacuation stops the k7d VM on B and keeps its disk there. `incus cluster evacuate B --action=migrate --force` transfers the disk to A and starts the VM. The instance keeps its UUID and disk marker, and a fresh boot clears its RAM marker.
+
+### Member loss and recovery
+
+Member A holds the database leader and voter roles. Member B is a standby. When B's inner Incus daemon stops responding, A stays available and reports B offline. B's native daemon continues running the VM, and only B has its writable disk. When B rejoins, the guest retains its boot ID, RAM marker and disk data.
+
+This test suspends the Incus daemon process. It leaves the host, k7d and its disk operational. The healing path in `cmd/incusd/api_cluster_evacuation.go` skips member-local pools. If the member and its only disk are unavailable, recovery needs the source member, a storage replica or a backup. Loss of the sole database voter has different quorum implications from loss of the standby.
+
+### Cross-member protocol requirements
+
+The native snapshot format records vCPU registers, CPU features, interrupt-controller state and the KVM clock. The native tree commands suspend and reopen checkpoints in a daemon-local directory. A cross-member move needs a transferable checkpoint and a destination that verifies the CPU features, KVM capabilities and device formats. The transfer must synchronize writable disks with the final RAM and device state and resolve the destination's disk and network bindings.
+
+A migration needs one owner throughout cutover. Before commit, cancellation must release the destination reservation and let the source continue. After commit, retry must recover the destination and fence the source from writing to its disks or serving its network identity. The receiver needs a durable acknowledgement that identifies the checkpoint and its owner.
+
+A prepare request for two VMs split between members A and B fails before capture. Each VM keeps its UUID and volume on its original member, and neither native daemon creates a tree. Each native group has one local bridge and one checkpoint tree. A distributed fork needs a capture barrier across members and a policy for packets in flight, such as draining or capturing them. Every member must acknowledge the same cut before Incus exposes a child group. A failed capture must resume all sources and remove the partial children. Children on different members also need an isolated network spanning those members.
+
+The [cross-host acceptance cases](../../../../scripts/k7d-lab/acceptance-phase3-cross-host.py) exercise these paths with disposable instances. Run them with `make -C scripts/k7d-lab test-acceptance-phase3-cross-host`.
 
 ## Driver seam
 
@@ -140,6 +166,9 @@ A k7d instance is whole in its Incus storage volume and its Incus config. The vo
 | `incus rebuild` | Rebuild replaces the root disk and boot files from an image whose `requirements.vm_driver` is `k7d`. It refuses other images and `--empty`. | Rebuild keeps the UUID, sandbox ID and `vm.driver`. |
 | `incus export`, `incus import` | The backup tarball holds the volume's file system part (with `boot/`) and `virtual-machine.img`, and `backup.yaml` holds the config with `vm.driver`. An import needs no image on the target. | Import keeps the UUID. When the original still exists on the same server, the import gets a fresh sandbox ID. |
 | `incus move --target` (stopped) | Migration sends the file system part and the block part to the target member's own pool. | The instance keeps its UUID, sandbox ID and `vm.driver`. |
+| `incus fork-group` (prepare, fork, delete) | 3 | `K7dGroupOperation` | `POST /1.0/instance-groups` (`cmd/incusd/instance_group.go`) | `fork_group.go` |
+| `incus move --target` (running) | 3 | `CheckCapability`, `MigrateSend`, `MigrateReceive` | `instancePost` (`cmd/incusd/instance_post.go`) | `move.go` |
+| `incus cluster evacuate`, `restore` | 3 | `CanMigrate`, `MigrateSend`, `MigrateReceive` | `clusterNodeStatePost`, `evacuateClusterMember`, `restoreClusterMember` | `cluster.go` |
 
 Incoming transfers are retry-safe. `CreateInstanceFromBackup` and `CreateInstanceFromMigration` mark an instance volume under `/var/lib/incus/storage-incoming` until the transfer completes. When incusd dies mid-transfer, the next import or receive of the same instance into the same pool deletes the partial volume (and, for a receive, this member's volume records) and logs `Reclaimed the volume of an interrupted instance transfer`. A move interrupted this way leaves the source instance authoritative and healthy on its member. A volume with a database record and no marker stays untouched.
 
