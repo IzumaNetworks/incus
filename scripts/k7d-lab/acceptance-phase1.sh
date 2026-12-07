@@ -140,6 +140,15 @@ launch_k7d() { incus launch "${K7D_IMAGE}" "$@" --vm -c vm.driver=k7d -c limits.
 
 CREATED=(k7d-acc-kv k7d-acc-qv k7d-acc-kl k7d-acc-kl2 k7d-acc-kf k7d-acc-kf-c k7d-acc-kr k7d-acc-kr-c k7d-acc-qv-c k7d-acc-x)
 
+# remove_trust <name>: drop the restricted client's certificate and any unused token by name.
+remove_trust() {
+	local fp
+	for fp in $(incus config trust list -f csv -c nf | awk -F, -v n="$1" '$1 == n {print $2}'); do
+		incus config trust remove "${fp}" >/dev/null 2>&1 || true
+	done
+	incus config trust revoke-token "$1" >/dev/null 2>&1 || true
+}
+
 cleanup() {
 	rm -f "${FAULT_DIR}/fork-after-daemon" "${FAULT_DIR}/fork-hold-after-daemon"
 	if mountpoint -q /usr/bin/qemu-system-x86_64 2>/dev/null; then
@@ -155,7 +164,7 @@ cleanup() {
 	done
 	incus delete -f --project "${P2}" k7d-acc-kp >/dev/null 2>&1 || true
 	incus project delete "${P2}" >/dev/null 2>&1 || true
-	incus config trust remove k7d-acc-rc >/dev/null 2>&1 || true
+	remove_trust k7d-acc-rc
 	incus config unset core.https_address >/dev/null 2>&1 || true
 	rm -rf "${TMP}"
 }
@@ -356,7 +365,7 @@ case_k7d_authorization() {
 	detail "own_delete=vm,volume other=intact"
 
 	incus remote remove acc >/dev/null 2>&1
-	incus config trust remove k7d-acc-rc >/dev/null 2>&1
+	remove_trust k7d-acc-rc
 	incus project delete "${P2}" >/dev/null 2>&1
 	incus config unset core.https_address >/dev/null 2>&1
 	return 0

@@ -82,35 +82,44 @@ EOF
 if [[ $? -eq 0 && "$out" == *'"status":"pong"'* ]]; then pass k7d-ping "$SOCK -> $out"; else fail k7d-ping "$out"; fi
 
 # 5. Inner Incus API: local socket, HTTPS listener, peer reachability.
-out=$(incus query /1.0 2>&1 | python3 -c 'import json,sys; d=json.load(sys.stdin); e=d["environment"]; print(e["server_version"], e["server_name"], d["auth"])' 2>&1)
+out=$(incus query /1.0 2>&1 </dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); e=d["environment"]; print(e["server_version"], e["server_name"], d["auth"])' 2>&1)
 if [[ $? -eq 0 ]]; then pass incus-api "unix socket: $out"; else fail incus-api "$out"; fi
-out=$(curl -sk --max-time 5 https://127.0.0.1:8443/1.0 | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["auth"])' 2>&1)
-if [[ "$out" == untrusted ]]; then pass incus-https "https://127.0.0.1:8443/1.0 answers (auth=$out)"; else fail incus-https "$out"; fi
+https="$(incus config get core.https_address </dev/null)"
+https="${https:-$(incus config get cluster.https_address </dev/null)}"
+https="${https:-127.0.0.1:8443}"
+out=$(curl -sk --max-time 5 "https://${https}/1.0" | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["auth"])' 2>&1)
+if [[ "$out" == untrusted ]]; then pass incus-https "https://${https}/1.0 answers (auth=$out)"; else fail incus-https "${https}: $out"; fi
 if [[ -n "$PEER" ]]; then
     out=$(curl -sk --max-time 5 "https://$PEER:8443/1.0" | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["auth"])' 2>&1)
     if [[ "$out" == untrusted ]]; then pass incus-peer "https://$PEER:8443/1.0 answers"; else fail incus-peer "$PEER: $out"; fi
 fi
 
 # 6. Boot a hardware-accelerated inner VM, prove KVM, delete it.
+# A clustered member pins the VM to itself, so the probe checks this VM's KVM.
 name="t-verify-$$"
-if incus launch images:alpine/edge "$name" --vm -c limits.cpu=1 -c limits.memory=512MiB -c security.secureboot=false >/dev/null 2>&1; then
+target=()
+if [[ "$(incus query /1.0 </dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["environment"]["server_clustered"])')" == True ]]; then
+    target=(--target "$(hostname)")
+fi
+if launch_out=$(incus launch images:alpine/edge "$name" --vm "${target[@]}" -c limits.cpu=1 -c limits.memory=512MiB -c security.secureboot=false 2>&1 </dev/null); then
     for _ in $(seq 1 60); do
-        incus exec "$name" -- true 2>/dev/null && break
+        incus exec "$name" -- true 2>/dev/null </dev/null && break
         sleep 2
     done
-    state=$(incus list "$name" -f csv -c s)
-    pid=$(incus info "$name" | awk '/^PID:/ {print $2}')
+    state=$(incus list "$name" -f csv -c s </dev/null)
+    pid=$(incus info "$name" </dev/null | awk '/^PID:/ {print $2}')
     accel=$(grep -o -E 'accel = "kvm"' /run/incus/"$name"/qemu.conf 2>/dev/null | head -1)
     kvmfd=$(ls -l /proc/"$pid"/fd 2>/dev/null | grep -c 'anon_inode:kvm-vcpu:')
-    hv=$(incus exec "$name" -- sh -c 'dmesg | grep -i -m1 "hypervisor detected"' 2>/dev/null)
+    hv=$(incus exec "$name" -- sh -c 'dmesg | grep -i -m1 "hypervisor detected"' 2>/dev/null </dev/null)
     if [[ "$state" == RUNNING && -n "$accel" && "$kvmfd" -gt 0 ]]; then
         pass inner-vm "$name RUNNING, qemu pid $pid qemu.conf $accel, $kvmfd kvm-vcpu fds, guest: ${hv:-agent ok}"
     else
         fail inner-vm "state=$state accel=$accel kvm-vcpu-fds=$kvmfd"
     fi
-    incus delete -f "$name" >/dev/null 2>&1
+    incus delete -f "$name" >/dev/null 2>&1 </dev/null
 else
-    fail inner-vm "incus launch failed: $(incus launch images:alpine/edge "$name-x" --vm 2>&1 | tail -2)"
+    incus delete -f "$name" >/dev/null 2>&1 </dev/null
+    fail inner-vm "incus launch failed: $(printf '%s\n' "$launch_out" | tr '\r' '\n' | tail -1)"
 fi
 
 exit $FAILED
