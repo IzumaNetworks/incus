@@ -5,9 +5,9 @@ Run with no arguments for all cases and automatic teardown. For reusable setup,
 supply --project k7d-acc-kube-<suffix> to prepare, run [case ...], and cleanup.
 """
 
-# TESTMASTER: id=k7d-lab.phase3-kube-ready tier=? parallel=no
-# TESTMASTER: id=k7d-lab.phase3-isolation tier=? parallel=no
-# TESTMASTER: id=k7d-lab.phase3-source-survives tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-kube-ready tier=standard parallel=no
+# TESTMASTER: id=k7d-lab.phase3-isolation tier=standard parallel=no
+# TESTMASTER: id=k7d-lab.phase3-source-survives tier=fast parallel=no
 
 import argparse
 import json
