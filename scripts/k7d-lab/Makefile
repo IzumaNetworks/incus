@@ -55,7 +55,12 @@ build:  ## Compile incusd, incus and the touched packages in the build guest
 ##@ Test
 
 .PHONY: test
-test: test-unit test-acceptance test-acceptance-phase2 test-acceptance-phase2-storage test-acceptance-cluster test-acceptance-phase3  ## Run unit tests and the Phase 1, 2 and 3 acceptance suites in the lab
+test: test-unit  ## Run unit tests and the Phase 1, 2 and 3 acceptance suites in the lab
+	@$(MAKE) test-acceptance
+	@$(MAKE) test-acceptance-phase2
+	@$(MAKE) test-acceptance-phase2-storage
+	@$(MAKE) test-acceptance-cluster
+	@$(MAKE) test-acceptance-phase3
 
 .PHONY: test-unit
 test-unit:  ## Run the driver registry, k7d, placement and incoming-volume unit tests in the build guest
