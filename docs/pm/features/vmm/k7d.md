@@ -36,7 +36,19 @@ Use native k7d over its local socket. Start with an explicit backend choice and 
 
 ## Phase 2 · Instance management and cluster placement
 
-Advertise the backend on each capable member and honor Incus placement, project limits, and device validation. Add local snapshots, copies, backups, and stopped moves. Test a stopped move between D71 and a second k7d-capable cluster member. Verify that the instance keeps its Incus identity and comes back with the expected data.
+Advertise the backend on each capable member and honor Incus placement, project limits, and device validation. Add local snapshots, copies, backups, and stopped moves. Test a stopped move between two k7d-capable cluster members with separate storage pools. Verify that the instance keeps its Incus identity and comes back with the expected data.
+
+### Acceptance topology
+
+Acceptance runs nested on the physical host cypressLinux, which keeps its own Incus untouched:
+
+| Layer | What runs there |
+| --- | --- |
+| cypressLinux (host Incus) | VMs `k7d-lab-a` and `k7d-lab-b` with nested KVM, each with a reflink XFS data disk, on the NAT bridge `k7dlab0` (10.77.70.0/24) |
+| `k7d-lab-a` (10.77.70.149), `k7d-lab-b` (10.77.70.154) | `k7d.service` and the branch build of Incus (`incus-k7d.service`), clustered as two members with their own `dir` pool `lab` |
+| k7d guests | Ubuntu 24.04 VMs (`vm.driver=k7d`) on per-VM private bridges, 10.200.0.2/24 |
+
+Phase 1 cases run against `k7d-lab-a`. Phase 2 storage cases run against `k7d-lab-a`, and cluster cases span both members. `scripts/k7d-lab` holds the provisioning, image builder and acceptance suites, driven by `make -C scripts/k7d-lab`.
 
 ## Phase 3 · Coordinated and cross-host operations
 
