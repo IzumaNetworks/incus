@@ -3,7 +3,7 @@
 
 # TESTMASTER: id=k7d-lab.phase3-live-move tier=standard parallel=no
 # TESTMASTER: id=k7d-lab.phase3-evacuation tier=standard parallel=no
-# TESTMASTER: id=k7d-lab.phase3-distributed tier=standard parallel=no
+# TESTMASTER: id=k7d-lab.phase3-distributed tier=fast parallel=no
 
 import argparse
 import json
