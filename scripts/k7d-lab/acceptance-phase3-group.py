@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Exercise Incus group forks against a disposable project on the nested lab member."""
 
+# TESTMASTER: id=k7d-lab.phase3-topology tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-checkpoint tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-preflight tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-partial tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-restart tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-delete-retry tier=? parallel=no
+# TESTMASTER: id=k7d-lab.phase3-race tier=? parallel=no
+
 import argparse
 import json
 import os

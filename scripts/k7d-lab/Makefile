@@ -87,6 +87,10 @@ test-acceptance-phase2-storage:  ## Run the phase 2 k7d storage suite (snapshots
 test-acceptance-cluster:  ## Run the k7d cluster suite (placement, stopped moves, profile checks) in A; needs make cluster (CASES="case-id ..." to select)
 	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-cluster.sh $(CASES)
 
+.PHONY: register-phase3-tests
+register-phase3-tests:  ## Register each Phase 3 case as a serial Testmaster test
+	@cd $(ROOT) && $(MAKEHELP) register-phase3-tests
+
 .PHONY: test-acceptance-phase3
 test-acceptance-phase3:  ## Run the Phase 3 group, Kubernetes and cross-host suites in sequence
 	@$(MAKE) test-acceptance-phase3-group CASES=

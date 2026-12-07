@@ -70,6 +70,20 @@ cmd_deploy() {
     echo "deployed ${rev} to server ${got_name}"
 }
 
+cmd_register_phase3_tests() {
+    local suite file id
+    for suite in group kubernetes cross-host; do
+        file="scripts/k7d-lab/acceptance-phase3-${suite}.py"
+        while read -r id; do
+            if testmaster test show "${id}" >/dev/null 2>&1; then
+                continue
+            fi
+            testmaster test add "${id}" --kind shell --serial --file "${file}" \
+                --cmd "make -C scripts/k7d-lab test-acceptance-phase3-${suite} CASES=${id#k7d-lab.}"
+        done < <(sed -n 's/^# TESTMASTER: id=\([^ ]*\) .*$/\1/p' "${file}")
+    done
+}
+
 # A single-member suite in a clustered lab runs with the other members evacuated, so untargeted
 # placement lands on the lab VM it checks; the members are restored afterwards.
 # acceptance-cluster.sh runs on the whole cluster.
@@ -211,6 +225,7 @@ cmd_clean() {
 case "${1:-}" in
     prereqs)    cmd_prereqs ;;
     deploy)     cmd_deploy ;;
+    register-phase3-tests) cmd_register_phase3_tests ;;
     lab-script) shift; cmd_lab_script "$@" ;;
     cluster)    cmd_cluster ;;
     cluster-test-access) cmd_cluster_test_access ;;
@@ -221,7 +236,7 @@ case "${1:-}" in
     uninstall)  cmd_uninstall ;;
     clean)      cmd_clean ;;
     *)
-        echo "Usage: $0 {prereqs|deploy|lab-script|cluster|cluster-test-access|fixtures|clean-fixtures|fmt|run|uninstall|clean}" >&2
+        echo "Usage: $0 {prereqs|deploy|register-phase3-tests|lab-script|cluster|cluster-test-access|fixtures|clean-fixtures|fmt|run|uninstall|clean}" >&2
         exit 1
         ;;
 esac
