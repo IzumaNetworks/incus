@@ -1704,6 +1704,13 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} requirements.vm_driver image-requirements
+:defaultdesc: "`qemu`"
+:shortdesc: "VM driver the image is built for"
+:type: "string"
+Each VM driver boots a different image format, so an image only serves instances of its driver.
+```
+
 <!-- config group image-requirements end -->
 <!-- config group instance-boot start -->
 ```{config:option} boot.autorestart instance-boot
@@ -1943,6 +1950,16 @@ Systemd credential key/value pair passed as a read-only bind mount in containers
 :shortdesc: "Free-form user key/value storage"
 :type: "string"
 User keys can be used in search.
+```
+
+```{config:option} vm.driver instance-miscellaneous
+:condition: "virtual machine"
+:defaultdesc: "`qemu`"
+:liveupdate: "no"
+:shortdesc: "VM driver that runs the instance"
+:type: "string"
+The VM driver (VMM) that runs the virtual machine, for example `qemu` or `k7d`.
+Set it when creating the instance. It can't be changed afterwards and can't be set in a profile.
 ```
 
 <!-- config group instance-miscellaneous end -->
@@ -2804,6 +2821,24 @@ The cluster member that the instance lived on before evacuation.
 
 ```{config:option} volatile.idmap.next instance-volatile
 :shortdesc: "The idmap to use the next time the instance starts"
+:type: "string"
+
+```
+
+```{config:option} volatile.k7d.paused instance-volatile
+:shortdesc: "Whether the k7d VM's vCPUs are paused"
+:type: "bool"
+
+```
+
+```{config:option} volatile.k7d.sandbox_id instance-volatile
+:shortdesc: "k7d identity of the instance"
+:type: "string"
+The project-scoped identity Incus gives k7d for the instance. It stays stable across renames.
+```
+
+```{config:option} volatile.k7d.vm_id instance-volatile
+:shortdesc: "k7d VM identifier of the current boot"
 :type: "string"
 
 ```

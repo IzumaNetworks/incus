@@ -3121,3 +3121,23 @@ func (r *ProtocolIncus) GetInstanceDebugMemory(name string, format string) (io.R
 
 	return resp.Body, nil
 }
+
+// ForkInstance live-forks a running instance into a new running instance on the same server.
+func (r *ProtocolIncus) ForkInstance(instanceName string, req api.InstanceForkPost) (Operation, error) {
+	err := r.CheckExtension("instance_fork")
+	if err != nil {
+		return nil, err
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeAny)
+	if err != nil {
+		return nil, err
+	}
+
+	op, _, err := r.queryOperation("POST", fmt.Sprintf("%s/%s/fork", path, url.PathEscape(instanceName)), req, "")
+	if err != nil {
+		return nil, err
+	}
+
+	return op, nil
+}

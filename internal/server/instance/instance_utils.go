@@ -54,6 +54,9 @@ var ValidDevices func(state *state.State, p api.Project, instanceType instancety
 // Load is linked from instance/drivers.load to allow different instance types to be loaded.
 var Load func(s *state.State, args db.InstanceArgs, p api.Project) (Instance, error)
 
+// DriverName is linked from instance/drivers.DriverName to resolve the driver serving an instance.
+var DriverName func(instanceType instancetype.Type, config map[string]string) (string, error)
+
 // Create is linked from instance/drivers.create to allow difference instance types to be created.
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
 var Create func(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (Instance, revert.Hook, error)
@@ -76,6 +79,15 @@ func exclusiveConfigKeys(key1 string, key2 string, config map[string]string) (va
 	return "", false, nil
 }
 
+// ValidDriverConfigChange rejects a change of the instance driver selection (vm.driver) on an existing instance.
+func ValidDriverConfigChange(oldConfig map[string]string, newConfig map[string]string) error {
+	if oldConfig[instance.VMDriverConfigKey] != newConfig[instance.VMDriverConfigKey] {
+		return fmt.Errorf("The %q key can't be changed after the instance is created", instance.VMDriverConfigKey)
+	}
+
+	return nil
+}
+
 // ValidConfig validates an instance's config.
 func ValidConfig(sysOS *sys.OS, config map[string]string, expanded bool, instanceType instancetype.Type) error {
 	if config == nil {
@@ -83,6 +95,14 @@ func ValidConfig(sysOS *sys.OS, config map[string]string, expanded bool, instanc
 	}
 
 	for k, v := range config {
+		if k == instance.VMDriverConfigKey && instanceType == instancetype.Any && !expanded {
+			return fmt.Errorf("The %q key can only be set on instances", k)
+		}
+
+		if k == instance.VMDriverConfigKey && instanceType == instancetype.Container {
+			return fmt.Errorf("The %q key can only be set on virtual machines", k)
+		}
+
 		if instanceType == instancetype.Any && !expanded && strings.HasPrefix(k, instance.ConfigVolatilePrefix) {
 			return errors.New("Volatile keys can only be set on instances")
 		}
@@ -718,6 +738,25 @@ func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operati
 	err := s.InstanceTypes[args.Type]
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("Instance type %q is not supported on this server: %w", args.Type, err)
+	}
+
+	if args.Type != instancetype.VM && args.Config[instance.VMDriverConfigKey] != "" {
+		return nil, nil, nil, fmt.Errorf("The %q key can only be set on virtual machines", instance.VMDriverConfigKey)
+	}
+
+	// Check the instance driver requested is registered and operational on this machine.
+	driverName, err := DriverName(args.Type, args.Config)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	err, found := s.InstanceDrivers[driverName]
+	if !found {
+		return nil, nil, nil, fmt.Errorf("Instance driver %q is not available on this server", driverName)
+	}
+
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("Instance driver %q is not operational on this server: %w", driverName, err)
 	}
 
 	// Set default values.

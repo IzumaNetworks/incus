@@ -502,6 +502,8 @@ var APIExtensions = []string{
 	"usb_attached",
 	"backup_iso",
 	"instance_systemd_credentials",
+	"instance_vm_driver",
+	"instance_fork",
 }
 
 // APIExtensionsCount returns the number of available API extensions.

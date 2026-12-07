@@ -95,6 +95,14 @@ func instanceDebugMemoryGet(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(errors.New("Failed to cast inst to VM"))
 	}
 
+	checker, ok := inst.(instance.CapabilityChecker)
+	if ok {
+		err = checker.CheckCapability(instance.CapabilityMemoryDump)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Wrap up the request.
 	return response.ManualResponse(func(w http.ResponseWriter) error {
 		// Start streaming back to the client.

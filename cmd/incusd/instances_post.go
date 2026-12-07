@@ -1009,6 +1009,9 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	var targetProject *api.Project
 	var profiles []api.Profile
 	var sourceInst *dbCluster.Instance
+
+	// The instance driver the new instance names explicitly, which placement requires.
+	requiredDriver := instanceRequiredDriver(req.Config)
 	var sourceImage *api.Image
 	var sourceImageRef string
 	var candidateMembers []db.NodeInfo
@@ -1064,6 +1067,16 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 			}
 
 			req.Type = api.InstanceType(sourceInst.Type.String())
+
+			// A copy uses the source's instance driver.
+			if requiredDriver == "" {
+				sourceInstArgs, err := tx.InstancesToInstanceArgs(ctx, false, *sourceInst)
+				if err != nil {
+					return err
+				}
+
+				requiredDriver = instanceRequiredDriver(sourceInstArgs[sourceInst.ID].Config)
+			}
 
 			// Use source instance's profiles if no profile override.
 			if req.Profiles == nil {
@@ -1234,7 +1247,18 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	if s.ServerClustered && !clusterNotification && !clusterInternal {
 		// If a target was specified, limit the list of candidates to that target.
 		if targetMemberInfo != nil {
+			err = memberCheckInstanceDriver(s, *targetMemberInfo, requiredDriver)
+			if err != nil {
+				return response.SmartError(err)
+			}
+
 			candidateMembers = []db.NodeInfo{*targetMemberInfo}
+		} else {
+			// Keep only the members that have the instance's driver.
+			candidateMembers = filterMembersByInstanceDriver(s, candidateMembers, requiredDriver)
+			if len(candidateMembers) == 0 && requiredDriver != "" {
+				return response.SmartError(errNoCapableMember(requiredDriver))
+			}
 		}
 
 		// Run instance placement scriptlet if enabled.

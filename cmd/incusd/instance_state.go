@@ -180,6 +180,13 @@ func instanceStatePut(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	if req.Stateful {
+		err = instanceCheckCapability(inst, instance.CapabilityStatefulState)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Actually perform the change.
 	opType, err := instanceActionToOpType(req.Action)
 	if err != nil {

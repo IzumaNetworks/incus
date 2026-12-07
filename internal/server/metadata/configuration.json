@@ -1947,6 +1947,14 @@
 							"shortdesc": "If set to `false`, indicates that the image cannot boot under secure boot.",
 							"type": "bool"
 						}
+					},
+					{
+						"requirements.vm_driver": {
+							"defaultdesc": "`qemu`",
+							"longdesc": "Each VM driver boots a different image format, so an image only serves instances of its driver.",
+							"shortdesc": "VM driver the image is built for",
+							"type": "string"
+						}
 					}
 				]
 			}
@@ -2200,6 +2208,16 @@
 							"liveupdate": "yes",
 							"longdesc": "User keys can be used in search.",
 							"shortdesc": "Free-form user key/value storage",
+							"type": "string"
+						}
+					},
+					{
+						"vm.driver": {
+							"condition": "virtual machine",
+							"defaultdesc": "`qemu`",
+							"liveupdate": "no",
+							"longdesc": "The VM driver (VMM) that runs the virtual machine, for example `qemu` or `k7d`.\nSet it when creating the instance. It can't be changed afterwards and can't be set in a profile.",
+							"shortdesc": "VM driver that runs the instance",
 							"type": "string"
 						}
 					}
@@ -3135,6 +3153,27 @@
 						"volatile.idmap.next": {
 							"longdesc": "",
 							"shortdesc": "The idmap to use the next time the instance starts",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.k7d.paused": {
+							"longdesc": "",
+							"shortdesc": "Whether the k7d VM's vCPUs are paused",
+							"type": "bool"
+						}
+					},
+					{
+						"volatile.k7d.sandbox_id": {
+							"longdesc": "The project-scoped identity Incus gives k7d for the instance. It stays stable across renames.",
+							"shortdesc": "k7d identity of the instance",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.k7d.vm_id": {
+							"longdesc": "",
+							"shortdesc": "k7d VM identifier of the current boot",
 							"type": "string"
 						}
 					},

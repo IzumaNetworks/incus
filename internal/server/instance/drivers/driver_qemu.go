@@ -1661,7 +1661,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 	}
 
 	// Get the feature flags.
-	info := DriverStatuses()[instancetype.VM].Info
+	info := DriverStatuses()["qemu"].Info
 	_, nested := info.Features["nested"]
 
 	// Add +invtsc for fast TSC on x86 when not expected to be migratable and not nested.
@@ -2172,7 +2172,7 @@ func (d *qemu) setupSEV(fdFiles *[]*os.File) (*qemuSevOpts, error) {
 	}
 
 	// Get the QEMU features to check if AMD SEV is supported.
-	info := DriverStatuses()[instancetype.VM].Info
+	info := DriverStatuses()["qemu"].Info
 	_, smeFound := info.Features["sme"] // codespell:ignore sme
 	sev, sevFound := info.Features["sev"]
 	if !smeFound || !sevFound {
@@ -4448,7 +4448,7 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 	// Check supported features.
 	// Use io_uring over native for added performance (if supported by QEMU and kernel is recent enough).
 	// We've seen issues starting VMs when running with io_ring AIO mode on kernels before 5.13.
-	info := DriverStatuses()[instancetype.VM].Info
+	info := DriverStatuses()["qemu"].Info
 	minVer, _ := version.NewDottedVersion("5.13.0")
 	_, ioUring := info.Features["io_uring"]
 	if slices.Contains(driveConf.Opts, device.DiskIOUring) && ioUring && d.state.OS.KernelVersion.Compare(minVer) >= 0 {
@@ -4862,7 +4862,7 @@ func (d *qemu) addNetDevConfig(busName string, qemuDev map[string]any, bootIndex
 			queueCount := configureQueues(len(cpus))
 
 			// Enable vhost_net offloading if available.
-			info := DriverStatuses()[instancetype.VM].Info
+			info := DriverStatuses()["qemu"].Info
 			_, vhostNetEnabled := info.Features["vhost_net"]
 
 			// Open the device once for each queue and pass to QEMU.
@@ -9764,7 +9764,7 @@ func (d *qemu) checkFeatures(hostArch int, qemuPath string) (map[string]any, err
 
 // version returns the QEMU version.
 func (d *qemu) version() (*version.DottedVersion, error) {
-	info := DriverStatuses()[instancetype.VM].Info
+	info := DriverStatuses()["qemu"].Info
 	qemuVer, err := version.NewDottedVersion(info.Version)
 	if err != nil {
 		return nil, fmt.Errorf("Failed parsing QEMU version: %w", err)
@@ -10065,7 +10065,7 @@ func (d *qemu) setCPUs(monitor *qmp.Monitor, count int) error {
 
 func (d *qemu) architectureSupportsCPUHotplug() bool {
 	// Check supported features.
-	info := DriverStatuses()[instancetype.VM].Info
+	info := DriverStatuses()["qemu"].Info
 	_, found := info.Features["cpu_hotplug"]
 	return found
 }

@@ -66,6 +66,7 @@ var api10 = []APIEndpoint{
 	instanceMetadataTemplatesCmd,
 	instancesCmd,
 	instanceRebuildCmd,
+	instanceForkCmd,
 	instanceSFTPCmd,
 	instanceSnapshotCmd,
 	instanceSnapshotsCmd,
@@ -348,7 +349,9 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	}
 
 	drivers := instanceDrivers.DriverStatuses()
-	for _, driver := range drivers {
+	for _, driverName := range instanceDrivers.DriverNames() {
+		driver := drivers[driverName]
+
 		// Only report the supported drivers.
 		if !driver.Supported {
 			continue

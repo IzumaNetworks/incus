@@ -22,10 +22,51 @@ import (
 	"github.com/lxc/incus/v6/shared/revert"
 )
 
-// Instance driver definitions.
-var instanceDrivers = map[string]func() instance.Instance{
-	"lxc":  func() instance.Instance { return &lxc{} },
-	"qemu": func() instance.Instance { return &qemu{} },
+// instanceDriver describes one instance driver.
+type instanceDriver struct {
+	// instanceType is the instance type the driver serves.
+	instanceType instancetype.Type
+
+	// new returns an empty driver value, used to probe Info().
+	new func() instance.Instance
+
+	// load and create build an instance of this driver from its database record.
+	load   func(s *state.State, args db.InstanceArgs, p api.Project) (instance.Instance, error)
+	create func(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (instance.Instance, revert.Hook, error)
+
+	// vsock is true when the driver's guests reach the daemon through the vsock listener.
+	vsock bool
+}
+
+// Instance driver definitions, keyed by driver name.
+// Several drivers can serve one instance type. A further driver adds one entry here and one driver file.
+var instanceDrivers = map[string]instanceDriver{
+	"lxc": {
+		instanceType: instancetype.Container,
+		new:          func() instance.Instance { return &lxc{} },
+		load:         lxcLoad,
+		create:       lxcCreate,
+	},
+	"qemu": {
+		instanceType: instancetype.VM,
+		new:          func() instance.Instance { return &qemu{} },
+		load:         qemuLoad,
+		create:       qemuCreate,
+		vsock:        true,
+	},
+	"k7d": {
+		instanceType: instancetype.VM,
+		new:          func() instance.Instance { return &k7d{} },
+		load:         k7dLoad,
+		create:       k7dCreate,
+		vsock:        true,
+	},
+}
+
+// defaultDrivers maps each instance type to the driver used when the instance names none.
+var defaultDrivers = map[instancetype.Type]string{
+	instancetype.Container: "lxc",
+	instancetype.VM:        "qemu",
 }
 
 // DriverStatus definition.
@@ -38,7 +79,7 @@ type DriverStatus struct {
 // Supported instance drivers cache variables.
 var (
 	driverStatusesMu sync.Mutex
-	driverStatuses   map[instancetype.Type]*DriverStatus
+	driverStatuses   map[string]*DriverStatus
 )
 
 // Temporary instance reference storage (for hooks).
@@ -56,26 +97,43 @@ func init() {
 
 	// Expose create to the instance package, to avoid circular imports.
 	instance.Create = create
+
+	// Expose the driver selection to the instance package, to avoid circular imports.
+	instance.DriverName = DriverName
+}
+
+// DriverName returns the name of the driver serving an instance of the given type and local config.
+// A VM selects its driver with the vm.driver config key and an absent key selects the type's default driver.
+func DriverName(instanceType instancetype.Type, config map[string]string) (string, error) {
+	name := defaultDrivers[instanceType]
+	if instanceType == instancetype.VM && config[internalInstance.VMDriverConfigKey] != "" {
+		name = config[internalInstance.VMDriverConfigKey]
+	}
+
+	if name == "" {
+		return "", fmt.Errorf("Invalid instance type %q", instanceType)
+	}
+
+	driver, ok := instanceDrivers[name]
+	if !ok {
+		return "", fmt.Errorf("Unknown instance driver %q", name)
+	}
+
+	if driver.instanceType != instanceType {
+		return "", fmt.Errorf("Instance driver %q doesn't support instance type %q", name, instanceType)
+	}
+
+	return name, nil
 }
 
 // load creates the underlying instance type struct and returns it as an Instance.
 func load(s *state.State, args db.InstanceArgs, p api.Project) (instance.Instance, error) {
-	var inst instance.Instance
-	var err error
-
-	if args.Type == instancetype.Container {
-		inst, err = lxcLoad(s, args, p)
-	} else if args.Type == instancetype.VM {
-		inst, err = qemuLoad(s, args, p)
-	} else {
-		return nil, fmt.Errorf("Invalid instance type for instance %s", args.Name)
-	}
-
+	name, err := DriverName(args.Type, args.Config)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Failed loading instance %q: %w", args.Name, err)
 	}
 
-	return inst, nil
+	return instanceDrivers[name].load(s, args, p)
 }
 
 // validDevices validate instance device configs.
@@ -146,19 +204,20 @@ func validDevices(state *state.State, p api.Project, instanceType instancetype.T
 }
 
 func create(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (instance.Instance, revert.Hook, error) {
-	if args.Type == instancetype.Container {
-		return lxcCreate(s, args, p, op)
-	} else if args.Type == instancetype.VM {
-		return qemuCreate(s, args, p, op)
+	name, err := DriverName(args.Type, args.Config)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	return nil, nil, errors.New("Instance type invalid")
+	return instanceDrivers[name].create(s, args, p, op)
 }
 
-// DriverStatuses returns a map of DriverStatus structs for all instance type drivers.
+// DriverStatuses returns a map of DriverStatus structs for all instance drivers, keyed by driver name.
 // The first time this function is called each of the instance drivers will be probed for support and the result
 // will be cached internally to make subsequent calls faster.
-func DriverStatuses() map[instancetype.Type]*DriverStatus {
+// An instance type is operational when any of its drivers is. A failing driver only raises an instance type
+// warning when no driver of its type is operational.
+func DriverStatuses() map[string]*DriverStatus {
 	driverStatusesMu.Lock()
 	defer driverStatusesMu.Unlock()
 
@@ -166,31 +225,122 @@ func DriverStatuses() map[instancetype.Type]*DriverStatus {
 		return driverStatuses
 	}
 
-	driverStatuses = make(map[instancetype.Type]*DriverStatus, len(instanceDrivers))
+	driverStatuses = make(map[string]*DriverStatus, len(instanceDrivers))
+	operationalTypes := map[instancetype.Type]bool{}
 
-	for _, instanceDriver := range instanceDrivers {
+	for name, instanceDriver := range instanceDrivers {
 		driverStatus := &DriverStatus{}
 
-		driverInfo := instanceDriver().Info()
+		driverInfo := instanceDriver.new().Info()
 		driverStatus.Info = driverInfo
 		driverStatus.Supported = true
 
 		if driverInfo.Error != nil || driverInfo.Version == "" {
-			logger.Warn("Instance type not operational", logger.Ctx{"type": driverInfo.Type, "driver": driverInfo.Name, "err": driverInfo.Error})
-
 			driverStatus.Supported = false
-			driverStatus.Warning = &cluster.Warning{
-				TypeCode:    warningtype.InstanceTypeNotOperational,
-				LastMessage: fmt.Sprintf("%v", driverInfo.Error),
-			}
 		} else {
-			logger.Info("Instance type operational", logger.Ctx{"type": driverInfo.Type, "driver": driverInfo.Name})
+			operationalTypes[instanceDriver.instanceType] = true
 		}
 
-		driverStatuses[driverInfo.Type] = driverStatus
+		driverStatuses[name] = driverStatus
+	}
+
+	for name, driverStatus := range driverStatuses {
+		driverInfo := driverStatus.Info
+
+		if driverStatus.Supported {
+			logger.Info("Instance driver operational", logger.Ctx{"type": driverInfo.Type, "driver": name})
+			continue
+		}
+
+		if operationalTypes[instanceDrivers[name].instanceType] {
+			logger.Warn("Instance driver not operational", logger.Ctx{"type": driverInfo.Type, "driver": name, "err": driverInfo.Error})
+			continue
+		}
+
+		logger.Warn("Instance type not operational", logger.Ctx{"type": driverInfo.Type, "driver": name, "err": driverInfo.Error})
+
+		driverStatus.Warning = &cluster.Warning{
+			TypeCode:    warningtype.InstanceTypeNotOperational,
+			LastMessage: fmt.Sprintf("%v", driverInfo.Error),
+		}
 	}
 
 	return driverStatuses
+}
+
+// DriverNames returns the names of all registered instance drivers, sorted.
+func DriverNames() []string {
+	names := make([]string, 0, len(instanceDrivers))
+	for name := range instanceDrivers {
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	return names
+}
+
+// DriverType returns the instance type a registered driver serves.
+func DriverType(name string) (instancetype.Type, bool) {
+	driver, ok := instanceDrivers[name]
+	if !ok {
+		return instancetype.Any, false
+	}
+
+	return driver.instanceType, true
+}
+
+// InstanceTypeStatuses returns, for each instance type, nil when at least one of its drivers is operational,
+// otherwise the error of the type's default driver.
+func InstanceTypeStatuses() map[instancetype.Type]error {
+	drivers := DriverStatuses()
+
+	types := make(map[instancetype.Type]error, len(defaultDrivers))
+	for instanceType, defaultName := range defaultDrivers {
+		status, ok := drivers[defaultName]
+		if !ok {
+			continue
+		}
+
+		types[instanceType] = status.Info.Error
+		if types[instanceType] == nil && !status.Supported {
+			types[instanceType] = fmt.Errorf("Instance driver %q isn't operational", defaultName)
+		}
+	}
+
+	for name, status := range drivers {
+		if status.Supported {
+			types[instanceDrivers[name].instanceType] = nil
+		}
+	}
+
+	return types
+}
+
+// InstanceDriverStatuses returns, for each driver name, nil when the driver is operational, otherwise its error.
+func InstanceDriverStatuses() map[string]error {
+	drivers := DriverStatuses()
+
+	statuses := make(map[string]error, len(drivers))
+	for name, status := range drivers {
+		statuses[name] = status.Info.Error
+		if statuses[name] == nil && !status.Supported {
+			statuses[name] = fmt.Errorf("Instance driver %q isn't operational", name)
+		}
+	}
+
+	return statuses
+}
+
+// VsockSupported returns true when an operational driver uses the vsock listener.
+func VsockSupported() bool {
+	for name, status := range DriverStatuses() {
+		if status.Supported && instanceDrivers[name].vsock {
+			return true
+		}
+	}
+
+	return false
 }
 
 // instanceRefGet retrieves an instance reference.

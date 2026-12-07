@@ -148,6 +148,12 @@ func instanceCreateFromImage(ctx context.Context, s *state.State, img *api.Image
 		return fmt.Errorf("Requested image's type %q doesn't match instance type %q", imgType, args.Type)
 	}
 
+	// Check the image was built for the VM driver the instance uses.
+	err = instanceImageDriverCheck(img, args.Type, args.Config)
+	if err != nil {
+		return err
+	}
+
 	// Set the "image.*" keys.
 	if img.Properties != nil {
 		for k, v := range img.Properties {
@@ -279,6 +285,45 @@ func instanceCreateFromImage(ctx context.Context, s *state.State, img *api.Image
 	return nil
 }
 
+// instanceImageDriverCheck checks that a VM image was built for the VM driver the instance uses.
+func instanceImageDriverCheck(img *api.Image, instType instancetype.Type, config map[string]string) error {
+	if instType != instancetype.VM {
+		return nil
+	}
+
+	driverName, err := instance.DriverName(instType, config)
+	if err != nil {
+		return err
+	}
+
+	// gendoc:generate(entity=image, group=requirements, key=requirements.vm_driver)
+	// Each VM driver boots a different image format, so an image only serves instances of its driver.
+	// ---
+	//  type: string
+	//  defaultdesc: `qemu`
+	//  shortdesc: VM driver the image is built for
+	imageDriver := img.Properties["requirements.vm_driver"]
+	if imageDriver == "" {
+		imageDriver = "qemu"
+	}
+
+	if imageDriver != driverName {
+		return api.StatusErrorf(http.StatusBadRequest, "Image %q is built for VM driver %q but the instance uses %q", img.Fingerprint, imageDriver, driverName)
+	}
+
+	return nil
+}
+
+// instanceCheckCapability returns the error of an instance driver that lacks a capability.
+func instanceCheckCapability(inst instance.Instance, capability string) error {
+	checker, ok := inst.(instance.CapabilityChecker)
+	if !ok {
+		return nil
+	}
+
+	return checker.CheckCapability(capability)
+}
+
 func instanceRebuildFromImage(ctx context.Context, s *state.State, r *http.Request, inst instance.Instance, img *api.Image, op *operations.Operation) error {
 	// Validate the type of the image matches the type of the instance.
 	imgType, err := instancetype.New(img.Type)
@@ -288,6 +333,11 @@ func instanceRebuildFromImage(ctx context.Context, s *state.State, r *http.Reque
 
 	if imgType != inst.Type() {
 		return fmt.Errorf("Requested image's type %q doesn't match instance type %q", imgType, inst.Type())
+	}
+
+	err = instanceImageDriverCheck(img, inst.Type(), inst.LocalConfig())
+	if err != nil {
+		return err
 	}
 
 	err = ensureImageIsLocallyAvailable(ctx, s, r, img, inst.Project().Name)

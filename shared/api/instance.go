@@ -197,6 +197,17 @@ type InstanceRebuildPost struct {
 	Source InstanceSource `json:"source" yaml:"source"`
 }
 
+// InstanceForkPost names the instance a live fork creates.
+//
+// swagger:model
+//
+// API extension: instance_fork.
+type InstanceForkPost struct {
+	// Name of the new instance
+	// Example: foo-fork
+	Name string `json:"name" yaml:"name"`
+}
+
 // Instance represents an instance.
 //
 // swagger:model
