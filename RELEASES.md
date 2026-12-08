@@ -1,5 +1,12 @@
 # Releases
 
+## 2026-12-07 — Fork a running group of virtual machines
+
+**New**
+
+- You can copy a running cluster of k7d VMs on one Incus member. Prepare the VMs as a group before starting the workload, then use `incus fork-group fork` to copy them together.
+- The copy keeps the guest processes and addresses from the checkpoint and gets its own network and writable disks. You can test a change in the copy and delete the child group while the source keeps running.
+
 ## 2026-12-07 — Run virtual machines with k7d
 
 **New**
