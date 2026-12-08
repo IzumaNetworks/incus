@@ -12,17 +12,20 @@ import (
 	"github.com/pkg/sftp"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/lxc/incus/v6/internal/server/backup"
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	"github.com/lxc/incus/v6/internal/server/db"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/metrics"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/ioprogress"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	"github.com/lxc/incus/v7/internal/server/db"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/metrics"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/osinfo"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/uefi"
 )
 
 // HookStart hook used when instance has started.
@@ -58,6 +61,12 @@ const PowerStateRunning = "RUNNING"
 // PowerStateStopped represents the power state stored when an instance is stopped.
 const PowerStateStopped = "STOPPED"
 
+// AgentStateStarted represents the agent state stored when an instance agent is running.
+const AgentStateStarted = "STARTED"
+
+// AgentStateStopped represents the agent state stored when an instance agent is stopped.
+const AgentStateStopped = "STOPPED"
+
 // ConfigReader is used to read instance config.
 type ConfigReader interface {
 	Project() api.Project
@@ -91,19 +100,32 @@ type Instance interface {
 	Info() Info
 	IsPrivileged() bool
 
+	// Dependent volumes
+	HasDependentDisk() bool
+	ForEachDependentDiskType(diskAction func(dev deviceConfig.DeviceNamed) error) error
+
 	// Snapshots & migration & backups.
-	Restore(source Instance, stateful bool) error
+	Restore(source Instance, stateful bool, diskOnly bool) error
 	Snapshot(name string, expiry time.Time, stateful bool) error
 	Snapshots() ([]Instance, error)
 	Backups() ([]backup.InstanceBackup, error)
 	UpdateBackupFile() error
 	CanLiveMigrate() bool
+	CreateQcow2Snapshot(diskPath string, devName string, snapshotName string, backingFilename string, stateful bool) error
+	DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error
+	RenameQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error
+	PrepareQcow2Snapshot(diskPath string, devName string) (Qcow2SnapshotSwitch, revert.Hook, error)
+	SwitchQcow2Snapshots(switches []Qcow2SnapshotSwitch) error
+	ExportQcow2Block(diskName string, blockIndex int) (func(), string, error)
+	ConnectNBD(diskName string, diskSize int64, writable bool) (net.Conn, func(), error)
+	ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error)
 
 	// Config handling.
 	Rename(newName string, applyTemplateTrigger bool) error
 	Update(newConfig db.InstanceArgs, userRequested bool) error
+	UpdateDevices(devices deviceConfig.Devices) error
 
-	Delete(force bool) error
+	Delete(force bool, cleanupDependencies bool) error
 	Export(meta io.Writer, roofs io.Writer, properties map[string]string, expiration time.Time, tracker *ioprogress.ProgressTracker) (*api.ImageMetadata, error)
 
 	// Live configuration.
@@ -114,15 +136,18 @@ type Instance interface {
 	FileSFTPConn() (net.Conn, error)
 	FileSFTP() (*sftp.Client, error)
 
+	// Network connectivity.
+	PortForwardConn(address string, port int) (net.Conn, error)
+
 	// Console - Allocate and run a console tty or a spice Unix socket.
-	Console(protocol string) (*os.File, chan error, error)
+	Console(protocol string) (*os.File, chan struct{}, error)
 	Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, stderr *os.File) (Cmd, error)
 
 	// Status
 	Render() (any, any, error)
 	RenderWithUsage() (any, any, error)
-	RenderFull(hostInterfaces []net.Interface) (*api.InstanceFull, any, error)
-	RenderState(hostInterfaces []net.Interface) (*api.InstanceState, error)
+	RenderFull() (*api.InstanceFull, any, error)
+	RenderState() (*api.InstanceState, error)
 	IsRunning() bool
 	IsFrozen() bool
 	IsEphemeral() bool
@@ -140,6 +165,7 @@ type Instance interface {
 	Description() string
 	CreationDate() time.Time
 	LastUsedDate() time.Time
+	GuestOS() osinfo.OSType
 
 	Profiles() []api.Profile
 	InitPID() int
@@ -148,6 +174,7 @@ type Instance interface {
 	FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfig.Device, error)
 
 	ETag() []any
+	MACPattern() string
 
 	// Paths.
 	Path() string
@@ -175,7 +202,12 @@ type Instance interface {
 
 	DeferTemplateApply(trigger TemplateTrigger) error
 
-	Metrics(hostInterfaces []net.Interface) (*metrics.MetricSet, error)
+	Metrics() (*metrics.MetricSet, error)
+
+	// Bitmaps.
+	CreateBitmap(deviceNames []string, data api.StorageVolumeBitmapsPost) error
+	DeleteBitmap(deviceName string, bitmapName string) error
+	GetBitmaps(deviceName string) ([]api.StorageVolumeBitmap, error)
 }
 
 // Container interface is for container specific functions.
@@ -199,6 +231,10 @@ type VM interface {
 	ConsoleLog() (string, error)
 	ConsoleScreenshot(screenshotFile *os.File) error
 	DumpGuestMemory(w *os.File, format string) error
+	GetNVRAM() (*uefi.Store, error)
+	SetNVRAM(store *uefi.Store) error
+	ResetNVRAM() error
+	QemuArchConfig() (string, string, error)
 }
 
 // Forker is implemented by instance drivers that can live-fork a running instance.
@@ -222,6 +258,12 @@ type CriuMigrationArgs struct {
 	Op           *operationlock.InstanceOperation
 }
 
+// Qcow2SnapshotSwitch is a qcow2 overlay attached to a running instance, waiting to go on top of its disk.
+type Qcow2SnapshotSwitch struct {
+	Node    string
+	Overlay string
+}
+
 // Info represents information about an instance driver.
 type Info struct {
 	Name     string            // Name of an instance driver, e.g. "lxc"
@@ -234,8 +276,9 @@ type Info struct {
 // MigrateArgs represent arguments for instance migration send and receive.
 type MigrateArgs struct {
 	ControlSend           func(m proto.Message) error
-	ControlReceive        func(m proto.Message) error
+	ControlReceive        func(m proto.Message, handshake bool) error
 	StateConn             func(ctx context.Context) (io.ReadWriteCloser, error)
+	StateConnExtra        func(ctx context.Context, count int) ([]io.ReadWriteCloser, error) // Extra state connections, nil when this side can't provide them.
 	FilesystemConn        func(ctx context.Context) (io.ReadWriteCloser, error)
 	Snapshots             bool
 	Live                  bool
@@ -248,7 +291,10 @@ type MigrateArgs struct {
 type MigrateSendArgs struct {
 	MigrateArgs
 
-	AllowInconsistent bool
+	AllowInconsistent    bool
+	Devices              api.DevicesMap
+	SkipDependentVolumes []string
+	KeepPaused           bool // Leave the instance paused once the live migration completes.
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.

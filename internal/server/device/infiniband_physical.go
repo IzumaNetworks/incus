@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	pcidev "github.com/lxc/incus/v6/internal/server/device/pci"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/shared/resources"
 )
 
 type infinibandPhysical struct {
@@ -20,7 +20,7 @@ type infinibandPhysical struct {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *infinibandPhysical) validateConfig(instConf instance.ConfigReader) error {
+func (d *infinibandPhysical) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	requiredFields := []string{
 		// gendoc:generate(entity=devices, group=infiniband, key=parent)
 		//
@@ -84,7 +84,7 @@ func (d *infinibandPhysical) validateEnvironment() error {
 		return errors.New("Requires name property to start")
 	}
 
-	if !util.PathExists(fmt.Sprintf("/sys/class/net/%s", d.config["parent"])) {
+	if !network.InterfaceExists(d.config["parent"]) {
 		return fmt.Errorf("Parent device '%s' doesn't exist", d.config["parent"])
 	}
 
@@ -238,6 +238,7 @@ func (d *infinibandPhysical) postStop() error {
 			"host_name":                "",
 			"last_state.hwaddr":        "",
 			"last_state.mtu":           "",
+			"last_state.kind":          "",
 			"last_state.pci.slot.name": "",
 			"last_state.pci.driver":    "",
 		})

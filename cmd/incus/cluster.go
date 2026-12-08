@@ -2,112 +2,121 @@ package main
 
 import (
 	"bufio"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
-	yaml "gopkg.in/yaml.v2"
+	yaml "go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/termios"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/internal/ports"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ask"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
-
-type clusterColumn struct {
-	Name string
-	Data func(api.ClusterMember) string
-}
 
 type cmdCluster struct {
 	global *cmdGlobal
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdCluster) Command() *cobra.Command {
+func (c *cmdCluster) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("cluster")
+	cmd.Use = cli.U("cluster")
 	cmd.Short = i18n.G("Manage cluster members")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Manage cluster members`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage cluster members`))
 
 	// List
-	clusterListCmd := cmdClusterList{global: c.global, cluster: c}
-	cmd.AddCommand(clusterListCmd.Command())
+	clusterListCmd := cmdClusterList{global: c.global, cluster: c, lister: &listable[api.ClusterMember]{global: c.global}}
+	cmd.AddCommand(clusterListCmd.command())
 
 	// Rename
 	clusterRenameCmd := cmdClusterRename{global: c.global, cluster: c}
-	cmd.AddCommand(clusterRenameCmd.Command())
+	cmd.AddCommand(clusterRenameCmd.command())
 
 	// Remove
 	clusterRemoveCmd := cmdClusterRemove{global: c.global, cluster: c}
-	cmd.AddCommand(clusterRemoveCmd.Command())
+	cmd.AddCommand(clusterRemoveCmd.command())
 
 	// Show
 	clusterShowCmd := cmdClusterShow{global: c.global, cluster: c}
-	cmd.AddCommand(clusterShowCmd.Command())
+	cmd.AddCommand(clusterShowCmd.command())
 
 	// Info
 	clusterInfoCmd := cmdClusterInfo{global: c.global, cluster: c}
-	cmd.AddCommand(clusterInfoCmd.Command())
+	cmd.AddCommand(clusterInfoCmd.command())
 
 	// Get
 	clusterGetCmd := cmdClusterGet{global: c.global, cluster: c}
-	cmd.AddCommand(clusterGetCmd.Command())
+	cmd.AddCommand(clusterGetCmd.command())
 
 	// Set
 	clusterSetCmd := cmdClusterSet{global: c.global, cluster: c}
-	cmd.AddCommand(clusterSetCmd.Command())
+	cmd.AddCommand(clusterSetCmd.command())
 
 	// Unset
 	clusterUnsetCmd := cmdClusterUnset{global: c.global, cluster: c, clusterSet: &clusterSetCmd}
-	cmd.AddCommand(clusterUnsetCmd.Command())
+	cmd.AddCommand(clusterUnsetCmd.command())
 
 	// Enable
 	clusterEnableCmd := cmdClusterEnable{global: c.global, cluster: c}
-	cmd.AddCommand(clusterEnableCmd.Command())
+	cmd.AddCommand(clusterEnableCmd.command())
 
 	// Edit
 	clusterEditCmd := cmdClusterEdit{global: c.global, cluster: c}
-	cmd.AddCommand(clusterEditCmd.Command())
+	cmd.AddCommand(clusterEditCmd.command())
+
+	// Join
+	cmdClusterJoin := cmdClusterJoin{global: c.global, cluster: c}
+	cmd.AddCommand(cmdClusterJoin.command())
 
 	// Add token
 	cmdClusterAdd := cmdClusterAdd{global: c.global, cluster: c}
-	cmd.AddCommand(cmdClusterAdd.Command())
+	cmd.AddCommand(cmdClusterAdd.command())
 
 	// List tokens
-	cmdClusterListTokens := cmdClusterListTokens{global: c.global, cluster: c}
-	cmd.AddCommand(cmdClusterListTokens.Command())
+	cmdClusterListTokens := cmdClusterListTokens{global: c.global, cluster: c, lister: &listable[*api.ClusterMemberJoinToken]{global: c.global}}
+	cmd.AddCommand(cmdClusterListTokens.command())
 
 	// Revoke tokens
 	cmdClusterRevokeToken := cmdClusterRevokeToken{global: c.global, cluster: c}
-	cmd.AddCommand(cmdClusterRevokeToken.Command())
+	cmd.AddCommand(cmdClusterRevokeToken.command())
 
 	// Update certificate
 	cmdClusterUpdateCertificate := cmdClusterUpdateCertificate{global: c.global, cluster: c}
-	cmd.AddCommand(cmdClusterUpdateCertificate.Command())
+	cmd.AddCommand(cmdClusterUpdateCertificate.command())
 
 	// Evacuate cluster member
 	cmdClusterEvacuate := cmdClusterEvacuate{global: c.global, cluster: c}
-	cmd.AddCommand(cmdClusterEvacuate.Command())
+	cmd.AddCommand(cmdClusterEvacuate.command())
 
 	// Restore cluster member
 	cmdClusterRestore := cmdClusterRestore{global: c.global, cluster: c}
-	cmd.AddCommand(cmdClusterRestore.Command())
+	cmd.AddCommand(cmdClusterRestore.command())
 
 	clusterGroupCmd := cmdClusterGroup{global: c.global, cluster: c}
-	cmd.AddCommand(clusterGroupCmd.Command())
+	cmd.AddCommand(clusterGroupCmd.command())
 
 	clusterRoleCmd := cmdClusterRole{global: c.global, cluster: c}
-	cmd.AddCommand(clusterRoleCmd.Command())
+	cmd.AddCommand(clusterRoleCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -120,47 +129,30 @@ func (c *cmdCluster) Command() *cobra.Command {
 type cmdClusterList struct {
 	global  *cmdGlobal
 	cluster *cmdCluster
-
-	flagColumns     string
-	flagFormat      string
-	flagAllProjects bool
+	lister  *listable[api.ClusterMember]
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterList) Command() *cobra.Command {
+var cmdClusterListUsage = u.Usage{u.RemoteColonOpt, u.Filter.List(0)}
+
+func (c *cmdClusterList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:] [<filter>...]"))
+	cmd.Use = cli.U("list", cmdClusterListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List all the cluster members")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List all the cluster members
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List all the cluster members"))
 
-	The -c option takes a (optionally comma-separated) list of arguments
-	that control which image attributes to output when displaying in table
-	or csv format.
+	c.lister.init(cmd, "nurafdsm", map[rune]listColumn[api.ClusterMember]{
+		'n': {i18n.G("NAME"), i18n.G("Server name"), c.serverColumnData},
+		'u': {i18n.G("URL"), i18n.G("URL"), c.urlColumnData},
+		'r': {i18n.G("ROLES"), i18n.G("Roles"), c.rolesColumnData},
+		'a': {i18n.G("ARCHITECTURE"), i18n.G("Architecture"), c.architectureColumnData},
+		'f': {i18n.G("FAILURE DOMAIN"), i18n.G("Failure domain"), c.failureDomainColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+		's': {i18n.G("STATE"), i18n.G("State"), c.statusColumnData},
+		'm': {i18n.G("MESSAGE"), i18n.G("Message"), c.messageColumnData},
+	})
 
-	Default column layout is: nurafdsm
-
-	Column shorthand chars:
-
-    n - Server name
-    u - URL
-    r - Roles
-    a - Architecture
-    f - Failure Domain
-    d - Description
-    s - Status
-    m - Message`))
-
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultClusterColumns, i18n.G("Columns")+"``")
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("Display clusters from all projects"))
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -171,42 +163,6 @@ func (c *cmdClusterList) Command() *cobra.Command {
 	}
 
 	return cmd
-}
-
-const defaultClusterColumns = "nurafdsm"
-
-func (c *cmdClusterList) parseColumns() ([]clusterColumn, error) {
-	columnsShorthandMap := map[rune]clusterColumn{
-		'n': {i18n.G("NAME"), c.serverColumnData},
-		'u': {i18n.G("URL"), c.urlColumnData},
-		'r': {i18n.G("ROLES"), c.rolesColumnData},
-		'a': {i18n.G("ARCHITECTURE"), c.architectureColumnData},
-		'f': {i18n.G("FAILURE DOMAIN"), c.failureDomainColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-		's': {i18n.G("STATUS"), c.statusColumnData},
-		'm': {i18n.G("MESSAGE"), c.messageColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-
-	columns := []clusterColumn{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdClusterList) serverColumnData(cluster api.ClusterMember) string {
@@ -220,7 +176,7 @@ func (c *cmdClusterList) urlColumnData(cluster api.ClusterMember) string {
 func (c *cmdClusterList) rolesColumnData(cluster api.ClusterMember) string {
 	roles := cluster.Roles
 	rolesDelimiter := "\n"
-	if c.flagFormat == "csv" {
+	if c.lister.flagFormat == "csv" {
 		rolesDelimiter = ","
 	}
 
@@ -247,45 +203,18 @@ func (c *cmdClusterList) messageColumnData(cluster api.ClusterMember) string {
 	return cluster.Message
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, -1)
-	if exit {
-		return err
-	}
-
-	if c.global.flagProject != "" && c.flagAllProjects {
-		return errors.New(i18n.G("Can't specify --project with --all-projects"))
-	}
-
-	// Parse remote
-	remote := ""
-	if len(args) > 0 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdClusterList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
 
-	// Process the filters
-	filters := []string{}
-	if resource.name != "" {
-		filters = append(filters, resource.name)
-	}
-
-	if len(args) > 1 {
-		filters = append(filters, args[1:]...)
-	}
-
-	filters = prepareClusterMemberServerFilters(filters, api.ClusterMember{})
+	filters := prepareClusterMemberServerFilters(parsed[1].StringList, api.ClusterMember{})
 
 	// Check if clustered
-	cluster, _, err := resource.server.GetCluster()
+	cluster, _, err := d.GetCluster()
 	if err != nil {
 		return err
 	}
@@ -295,36 +224,16 @@ func (c *cmdClusterList) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get the cluster members
-	members, err := resource.server.GetClusterMembersWithFilter(filters)
+	members, err := d.GetClusterMembersWithFilter(filters)
 	if err != nil {
 		return err
 	}
 
-	// Process the columns
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
+	if len(members) == 0 {
+		u.HintMissingSpace(args, i18n.G("No matching member found"))
 	}
 
-	// Render the table
-	data := [][]string{}
-	for _, member := range members {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(member))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, members)
+	return c.lister.run(members)
 }
 
 // Show.
@@ -333,15 +242,15 @@ type cmdClusterShow struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterShow) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<member>"))
-	cmd.Short = i18n.G("Show details of a cluster member")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show details of a cluster member`))
+var cmdClusterShowUsage = u.Usage{u.Member.Remote()}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterShow) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("show", cmdClusterShowUsage...)
+	cmd.Short = i18n.G("Show details of a cluster member")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Show details of a cluster member`))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -354,30 +263,23 @@ func (c *cmdClusterShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	// Get the member information
-	member, _, err := resource.server.GetClusterMember(resource.name)
+	member, _, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
 	// Render as YAML
-	data, err := yaml.Marshal(&member)
+	data, err := yaml.Dump(&member, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -392,15 +294,17 @@ type cmdClusterInfo struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterInfo) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("info", i18n.G("[<remote>:]<member>"))
-	cmd.Short = i18n.G("Show useful information about a cluster member")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show useful information about a cluster member`))
+var cmdClusterInfoUsage = u.Usage{u.Member.Remote()}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterInfo) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("info", cmdClusterInfoUsage...)
+	cmd.Short = i18n.G("Show useful information about a cluster member")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Show useful information about a cluster member`,
+	))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -413,30 +317,23 @@ func (c *cmdClusterInfo) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterInfo) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterInfo) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterInfoUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	// Get the member state information.
-	member, _, err := resource.server.GetClusterMemberState(resource.name)
+	member, _, err := d.GetClusterMemberState(memberName)
 	if err != nil {
 		return err
 	}
 
 	// Render as YAML.
-	data, err := yaml.Marshal(&member)
+	data, err := yaml.Dump(&member, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -453,15 +350,16 @@ type cmdClusterGet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("get", i18n.G("[<remote>:]<member> <key>"))
-	cmd.Short = i18n.G("Get values for cluster member configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterGetUsage = u.Usage{u.Member.Remote(), u.Key}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Get the key as a cluster property"))
-	cmd.RunE = c.Run
+func (c *cmdClusterGet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("get", cmdClusterGetUsage...)
+	cmd.Short = i18n.G("Get values for cluster member configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Get the key as a cluster property"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -478,42 +376,36 @@ func (c *cmdClusterGet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGetUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
+	key := parsed[1].String
 
 	// Get the member information
-	member, _, err := resource.server.GetClusterMember(resource.name)
+	member, _, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
 	if c.flagIsProperty {
 		w := member.Writable()
-		res, err := getFieldByJSONTag(&w, args[1])
+		res, err := getFieldByJSONTag(&w, key)
 		if err != nil {
-			return fmt.Errorf(i18n.G("The property %q does not exist on the cluster member %q: %v"), args[1], resource.name, err)
+			return fmt.Errorf(i18n.G("The property %q does not exist on the cluster member %q: %v"), key, memberName, err)
 		}
 
 		fmt.Printf("%v\n", res)
 		return nil
 	}
 
-	value, ok := member.Config[args[1]]
+	value, ok := member.Config[key]
 	if !ok {
-		return fmt.Errorf(i18n.G("The key %q does not exist on cluster member %q"), args[1], resource.name)
+		return fmt.Errorf(i18n.G("The key %q does not exist on cluster member %q"), key, memberName)
 	}
 
 	fmt.Printf("%s\n", value)
@@ -528,15 +420,16 @@ type cmdClusterSet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterSet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("set", i18n.G("[<remote>:]<member> <key>=<value>..."))
-	cmd.Short = i18n.G("Set a cluster member's configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterSetUsage = u.Usage{u.Member.Remote(), u.LegacyKV.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Set the key as a cluster property"))
-	cmd.RunE = c.Run
+func (c *cmdClusterSet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("set", cmdClusterSetUsage...)
+	cmd.Short = i18n.G("Set a cluster member's configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Set the key as a cluster property"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -549,30 +442,19 @@ func (c *cmdClusterSet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterSet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
-	if err != nil {
-		return err
-	}
-
-	resource := resources[0]
+// set runs the post-parsing command logic.
+func (c *cmdClusterSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	// Get the member information
-	member, _, err := resource.server.GetClusterMember(resource.name)
+	member, _, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
 	// Get the new config keys
-	keys, err := getConfig(args[1:]...)
+	keys, err := kvToMap(parsed[1])
 	if err != nil {
 		return err
 	}
@@ -596,7 +478,16 @@ func (c *cmdClusterSet) Run(cmd *cobra.Command, args []string) error {
 		maps.Copy(writable.Config, keys)
 	}
 
-	return resource.server.UpdateClusterMember(resource.name, writable, "")
+	return d.UpdateClusterMember(memberName, writable, "")
+}
+
+func (c *cmdClusterSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterSetUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
 }
 
 // Unset.
@@ -608,15 +499,16 @@ type cmdClusterUnset struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterUnset) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("unset", i18n.G("[<remote>:]<member> <key>"))
-	cmd.Short = i18n.G("Unset a cluster member's configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterUnsetUsage = u.Usage{u.Member.Remote(), u.Key.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Unset the key as a cluster property"))
-	cmd.RunE = c.Run
+func (c *cmdClusterUnset) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("unset", cmdClusterUnsetUsage...)
+	cmd.Short = i18n.G("Unset a cluster member's configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Unset the keys as cluster properties"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -633,18 +525,14 @@ func (c *cmdClusterUnset) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterUnset) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
+func (c *cmdClusterUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterUnsetUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
 	c.clusterSet.flagIsProperty = c.flagIsProperty
-
-	args = append(args, "")
-	return c.clusterSet.Run(cmd, args)
+	return unsetKey(c.clusterSet, cmd, parsed)
 }
 
 // Rename.
@@ -653,16 +541,16 @@ type cmdClusterRename struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterRename) Command() *cobra.Command {
+var cmdClusterRenameUsage = u.Usage{u.Member.Remote(), u.NewName(u.Member)}
+
+func (c *cmdClusterRename) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("rename", i18n.G("[<remote>:]<member> <new-name>"))
+	cmd.Use = cli.U("rename", cmdClusterRenameUsage...)
 	cmd.Aliases = []string{"mv"}
 	cmd.Short = i18n.G("Rename a cluster member")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Rename a cluster member`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Rename a cluster member`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -675,30 +563,24 @@ func (c *cmdClusterRename) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterRename) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterRename) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterRenameUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
+	newMemberName := parsed[1].String
 
 	// Perform the rename
-	err = resource.server.RenameClusterMember(resource.name, api.ClusterMemberPost{ServerName: args[1]})
+	err = d.RenameClusterMember(memberName, api.ClusterMemberPost{ServerName: newMemberName})
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Member %s renamed to %s")+"\n", resource.name, args[1])
+		fmt.Printf(i18n.G("Member %s renamed to %s")+"\n", memberName, newMemberName)
 	}
 
 	return nil
@@ -713,18 +595,18 @@ type cmdClusterRemove struct {
 	flagNonInteractive bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterRemove) Command() *cobra.Command {
+var cmdClusterRemoveUsage = u.Usage{u.Member.Remote()}
+
+func (c *cmdClusterRemove) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("remove", i18n.G("[<remote>:]<member>"))
+	cmd.Use = cli.U("remove", cmdClusterRemoveUsage...)
 	cmd.Aliases = []string{"delete", "rm"}
 	cmd.Short = i18n.G("Remove a member from the cluster")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Remove a member from the cluster`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Remove a member from the cluster`))
 
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVarP(&c.flagForce, "force", "f", false, i18n.G("Force removing a member, even if degraded"))
-	cmd.Flags().BoolVar(&c.flagNonInteractive, "yes", false, i18n.G("Don't require user confirmation for using --force"))
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("Force removing a member, even if degraded"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagNonInteractive, "yes", i18n.G("Don't require user confirmation for using --force"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -737,7 +619,7 @@ func (c *cmdClusterRemove) Command() *cobra.Command {
 	return cmd
 }
 
-func (c *cmdClusterRemove) promptConfirmation(name string) error {
+func (c *cmdClusterRemove) promptConfirmation(p *u.Parsed) error {
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Printf(i18n.G(`Forcefully removing a server from the cluster should only be done as a last
 resort.
@@ -753,7 +635,7 @@ the server being cleanly removed from the cluster.
 The --force flag should only be used if the server has died, been reinstalled
 or is otherwise never expected to come back up.
 
-Are you really sure you want to force removing %s? (yes/no): `), name)
+Are you really sure you want to force removing %s? (yes/no): `), formatRemote(c.global.conf, p))
 	input, _ := reader.ReadString('\n')
 	input = strings.TrimSuffix(input, "\n")
 
@@ -764,38 +646,31 @@ Are you really sure you want to force removing %s? (yes/no): `), name)
 	return nil
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterRemove) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterRemove) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterRemoveUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	// Prompt for confirmation if --force is used.
 	if !c.flagNonInteractive && c.flagForce {
-		err := c.promptConfirmation(resource.name)
+		err := c.promptConfirmation(parsed[0])
 		if err != nil {
 			return err
 		}
 	}
 
 	// Delete the cluster member
-	err = resource.server.DeleteClusterMember(resource.name, c.flagForce)
+	err = d.DeleteClusterMember(memberName, c.flagForce)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Member %s removed")+"\n", resource.name)
+		fmt.Printf(i18n.G("Member %s removed")+"\n", memberName)
 	}
 
 	return nil
@@ -807,12 +682,13 @@ type cmdClusterEnable struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterEnable) Command() *cobra.Command {
+var cmdClusterEnableUsage = u.Usage{u.RemoteColonOpt, u.NewName(u.Member)}
+
+func (c *cmdClusterEnable) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("enable", i18n.G("[<remote>:] <name>"))
+	cmd.Use = cli.U("enable", cmdClusterEnableUsage...)
 	cmd.Short = i18n.G("Enable clustering on a single non-clustered server")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Enable clustering on a single non-clustered server
 
   This command turns a non-clustered server into the first member of a new
@@ -820,9 +696,10 @@ func (c *cmdClusterEnable) Command() *cobra.Command {
 
   It's required that the server is already available on the network. You can check
   that by running 'incus config get core.https_address', and possibly set a value
-  for the address if not yet set.`))
+  for the address if not yet set.`,
+	))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -835,33 +712,19 @@ func (c *cmdClusterEnable) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterEnable) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	remote := ""
-	name := args[0]
-	if len(args) == 2 {
-		remote = args[0]
-		name = args[1]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdClusterEnable) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterEnableUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[1].String
 
 	// Check if the server is available on the network.
-	server, _, err := resource.server.GetServer()
+	server, _, err := d.GetServer()
 	if err != nil {
-		return fmt.Errorf(i18n.G("Failed to retrieve current server config: %w"), err)
+		return fmt.Errorf(i18n.G("Failed to retrieve current server configuration: %w"), err)
 	}
 
 	if server.Config["core.https_address"] == "" && server.Config["cluster.https_address"] == "" {
@@ -869,7 +732,7 @@ func (c *cmdClusterEnable) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Check if already enabled
-	currentCluster, etag, err := resource.server.GetCluster()
+	currentCluster, etag, err := d.GetCluster()
 	if err != nil {
 		return fmt.Errorf(i18n.G("Failed to retrieve current cluster config: %w"), err)
 	}
@@ -880,9 +743,9 @@ func (c *cmdClusterEnable) Run(cmd *cobra.Command, args []string) error {
 
 	// Enable clustering.
 	req := api.ClusterPut{}
-	req.ServerName = name
+	req.ServerName = memberName
 	req.Enabled = true
-	op, err := resource.server.UpdateCluster(req, etag)
+	op, err := d.UpdateCluster(req, etag)
 	if err != nil {
 		return fmt.Errorf(i18n.G("Failed to configure cluster: %w"), err)
 	}
@@ -902,18 +765,21 @@ type cmdClusterEdit struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterEdit) Command() *cobra.Command {
+var cmdClusterEditUsage = u.Usage{u.Member.Remote()}
+
+func (c *cmdClusterEdit) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<member>"))
+	cmd.Use = cli.U("edit", cmdClusterEditUsage...)
 	cmd.Short = i18n.G("Edit cluster member configurations as YAML")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Edit cluster member configurations as YAML`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Edit cluster member configurations as YAML`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus cluster edit <cluster member> < member.yaml
-    Update a cluster member using the content of member.yaml`))
+    Update a cluster member using the content of member.yaml`,
+	))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -928,61 +794,51 @@ func (c *cmdClusterEdit) Command() *cobra.Command {
 
 func (c *cmdClusterEdit) helpTemplate() string {
 	return i18n.G(
-		`### This is a yaml representation of the cluster member.
-### Any line starting with a '# will be ignored.`)
+		`### This is a YAML representation of the cluster member.
+### Any line starting with a '# will be ignored.`,
+	)
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterEdit) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster member name"))
-	}
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	// If stdin isn't a terminal, read text from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin)
 		if err != nil {
 			return err
 		}
 
 		newdata := api.ClusterMemberPut{}
-		err = yaml.Unmarshal(contents, &newdata)
-		if err != nil {
+		err = loader.Load(&newdata)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
-		return resource.server.UpdateClusterMember(resource.name, newdata, "")
+		return d.UpdateClusterMember(memberName, newdata, "")
 	}
 
 	// Extract the current value
-	member, etag, err := resource.server.GetClusterMember(resource.name)
+	member, etag, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
 	memberWritable := member.Writable()
 
-	data, err := yaml.Marshal(&memberWritable)
+	data, err := yaml.Dump(&memberWritable, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	// Spawn the editor
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
@@ -990,9 +846,9 @@ func (c *cmdClusterEdit) Run(cmd *cobra.Command, args []string) error {
 	for {
 		// Parse the text received from the editor
 		newdata := api.ClusterMemberPut{}
-		err = yaml.Unmarshal(content, &newdata)
+		err = yaml.Load(content, &newdata)
 		if err == nil {
-			err = resource.server.UpdateClusterMember(resource.name, newdata, etag)
+			err = d.UpdateClusterMember(memberName, newdata, etag)
 		}
 
 		// Respawn the editor
@@ -1005,7 +861,7 @@ func (c *cmdClusterEdit) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -1019,20 +875,21 @@ func (c *cmdClusterEdit) Run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// Add.
-type cmdClusterAdd struct {
+// Join.
+type cmdClusterJoin struct {
 	global  *cmdGlobal
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterAdd) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("add", i18n.G("[[<remote>:]<member>]"))
-	cmd.Short = i18n.G("Request a join token for adding a cluster member")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Request a join token for adding a cluster member`))
+var cmdClusterJoinUsage = u.Usage{u.MakeRemote(u.Placeholder(i18n.G("cluster")), false), u.MakeRemote(u.Member, true)}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterJoin) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("join", cmdClusterJoinUsage...)
+	cmd.Short = i18n.G("Join an existing server to a cluster")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Join an existing server to a cluster`))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1045,33 +902,86 @@ func (c *cmdClusterAdd) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterAdd) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterJoin) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterJoinUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	cluster := parsed[0].RemoteServer
+	member := parsed[1].RemoteServer
+	config := newInitPressed()
 
-	// Determine the machine name.
-	if resource.name == "" {
-		return errors.New(i18n.G("A cluster member name must be provided"))
+	// Validate servers.
+	if !cluster.IsClustered() {
+		return errors.New(i18n.G("Target isn't a cluster"))
 	}
+
+	if member.IsClustered() {
+		return errors.New(i18n.G("Target server is already clustered"))
+	}
+
+	// Ask the interactive questions.
+	err = askClustering(c.global.asker, config, cluster, member, true)
+	if err != nil {
+		return err
+	}
+
+	err = fillClusterConfig(config)
+	if err != nil {
+		return err
+	}
+
+	err = updateCluster(member, config)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Add.
+type cmdClusterAdd struct {
+	global  *cmdGlobal
+	cluster *cmdCluster
+}
+
+var cmdClusterAddUsage = u.Usage{u.NewName(u.Member).Remote()}
+
+func (c *cmdClusterAdd) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("add", cmdClusterAddUsage...)
+	cmd.Short = i18n.G("Request a join token for adding a cluster member")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Request a join token for adding a cluster member`))
+
+	cmd.RunE = c.run
+
+	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if len(args) == 0 {
+			return c.global.cmpClusterMembers(toComplete)
+		}
+
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	return cmd
+}
+
+func (c *cmdClusterAdd) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterAddUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	// Request the join token.
 	member := api.ClusterMembersPost{
-		ServerName: resource.name,
+		ServerName: memberName,
 	}
 
-	op, err := resource.server.CreateClusterMember(member)
+	op, err := d.CreateClusterMember(member)
 	if err != nil {
 		return err
 	}
@@ -1083,7 +993,7 @@ func (c *cmdClusterAdd) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Member %s join token:")+"\n", resource.name)
+		fmt.Printf(i18n.G("Member %s join token:")+"\n", memberName)
 	}
 
 	fmt.Println(joinToken.String())
@@ -1095,44 +1005,24 @@ func (c *cmdClusterAdd) Run(cmd *cobra.Command, args []string) error {
 type cmdClusterListTokens struct {
 	global  *cmdGlobal
 	cluster *cmdCluster
-
-	flagFormat  string
-	flagColumns string
+	lister  *listable[*api.ClusterMemberJoinToken]
 }
 
-type clusterListTokenColumn struct {
-	Name string
-	Data func(*api.ClusterMemberJoinToken) string
-}
+var cmdClusterListTokensUsage = u.Usage{u.RemoteColonOpt}
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterListTokens) Command() *cobra.Command {
+func (c *cmdClusterListTokens) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list-tokens", i18n.G("[<remote>:]"))
+	cmd.Use = cli.U("list-tokens", cmdClusterListTokensUsage...)
 	cmd.Short = i18n.G("List all active cluster member join tokens")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List all active cluster member join tokens
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List all active cluster member join tokens"))
 
-Default column layout: nte
+	c.lister.init(cmd, "ntE", map[rune]listColumn[*api.ClusterMemberJoinToken]{
+		'n': {i18n.G("NAME"), i18n.G("Name"), c.serverNameColumnData},
+		't': {i18n.G("TOKEN"), i18n.G("Token"), c.tokenColumnData},
+		'E': {i18n.G("EXPIRES"), i18n.G("Expiration date"), c.expiresAtColumnData},
+	})
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which network zone attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  n - Name
-  t - Token
-  E - Expires At`))
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable if demanded, e.g. csv,header`)+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultclusterTokensColumns, i18n.G("Columns")+"``")
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1143,36 +1033,6 @@ Pre-defined column shorthand chars:
 	}
 
 	return cmd
-}
-
-const defaultclusterTokensColumns = "ntE"
-
-func (c *cmdClusterListTokens) parseColumns() ([]clusterListTokenColumn, error) {
-	columnsShorthandMap := map[rune]clusterListTokenColumn{
-		'n': {i18n.G("NAME"), c.serverNameColumnData},
-		't': {i18n.G("TOKEN"), c.tokenColumnData},
-		'E': {i18n.G("EXPIRES AT"), c.expiresAtColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []clusterListTokenColumn{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdClusterListTokens) serverNameColumnData(token *api.ClusterMemberJoinToken) string {
@@ -1187,29 +1047,16 @@ func (c *cmdClusterListTokens) expiresAtColumnData(token *api.ClusterMemberJoinT
 	return token.ExpiresAt.Local().Format(dateLayout)
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterListTokens) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	remote := ""
-	if len(args) == 1 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdClusterListTokens) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterListTokensUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
 
 	// Check if clustered.
-	cluster, _, err := resource.server.GetCluster()
+	cluster, _, err := d.GetCluster()
 	if err != nil {
 		return err
 	}
@@ -1219,20 +1066,12 @@ func (c *cmdClusterListTokens) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get the cluster member join tokens. Use default project as join tokens are created in default project.
-	ops, err := resource.server.UseProject(api.ProjectDefaultName).GetOperations()
+	ops, err := d.UseProject(api.ProjectDefaultName).GetOperations()
 	if err != nil {
 		return err
 	}
 
-	data := [][]string{}
 	joinTokens := []*api.ClusterMemberJoinToken{}
-
-	// Parse column flags.
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
-	}
-
 	for _, op := range ops {
 		if op.Class != api.OperationClassToken {
 			continue
@@ -1247,23 +1086,10 @@ func (c *cmdClusterListTokens) Run(cmd *cobra.Command, args []string) error {
 			continue // Operation is not a valid cluster member join token operation.
 		}
 
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(joinToken))
-		}
-
 		joinTokens = append(joinTokens, joinToken)
-		data = append(data, line)
 	}
 
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, joinTokens)
+	return c.lister.run(joinTokens)
 }
 
 // Revoke Tokens.
@@ -1272,14 +1098,15 @@ type cmdClusterRevokeToken struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterRevokeToken) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("revoke-token", i18n.G("[<remote>:]<member>"))
-	cmd.Short = i18n.G("Revoke cluster member join token")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterRevokeTokenUsage = u.Usage{u.Member.Remote()}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterRevokeToken) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("revoke-token", cmdClusterRevokeTokenUsage...)
+	cmd.Short = i18n.G("Revoke cluster member join token")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1292,23 +1119,18 @@ func (c *cmdClusterRevokeToken) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterRevokeToken) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterRevokeToken) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterRevokeTokenUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	remoteName := parsed[0].RemoteName
+	memberName := parsed[0].RemoteObject.String
 
 	// Check if clustered.
-	cluster, _, err := resource.server.GetCluster()
+	cluster, _, err := d.GetCluster()
 	if err != nil {
 		return err
 	}
@@ -1318,7 +1140,7 @@ func (c *cmdClusterRevokeToken) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get the cluster member join tokens. Use default project as join tokens are created in default project.
-	ops, err := resource.server.UseProject(api.ProjectDefaultName).GetOperations()
+	ops, err := d.UseProject(api.ProjectDefaultName).GetOperations()
 	if err != nil {
 		return err
 	}
@@ -1337,22 +1159,22 @@ func (c *cmdClusterRevokeToken) Run(cmd *cobra.Command, args []string) error {
 			continue // Operation is not a valid cluster member join token operation.
 		}
 
-		if joinToken.ServerName == resource.name {
+		if joinToken.ServerName == memberName {
 			// Delete the operation
-			err = resource.server.DeleteOperation(op.ID)
+			err = d.DeleteOperation(op.ID)
 			if err != nil {
 				return err
 			}
 
 			if !c.global.flagQuiet {
-				fmt.Printf(i18n.G("Cluster join token for %s:%s deleted")+"\n", resource.remote, resource.name)
+				fmt.Printf(i18n.G("Cluster join token for %s deleted")+"\n", formatRemote(c.global.conf, parsed[0]))
 			}
 
 			return nil
 		}
 	}
 
-	return fmt.Errorf(i18n.G("No cluster join token for member %s on remote: %s"), resource.name, resource.remote)
+	return fmt.Errorf(i18n.G("No cluster join token for member %s on remote: %s"), memberName, remoteName)
 }
 
 // Update Certificates.
@@ -1361,16 +1183,17 @@ type cmdClusterUpdateCertificate struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterUpdateCertificate) Command() *cobra.Command {
+var cmdClusterUpdateCertificateUsage = u.Usage{u.RemoteColonOpt, u.Placeholder(i18n.G("cert.crt")), u.Placeholder(i18n.G("cert.key"))}
+
+func (c *cmdClusterUpdateCertificate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("update-certificate", i18n.G("[<remote>:] <cert.crt> <cert.key>"))
+	cmd.Use = cli.U("update-certificate", cmdClusterUpdateCertificateUsage...)
 	cmd.Aliases = []string{"update-cert"}
 	cmd.Short = i18n.G("Update cluster certificate")
-	cmd.Long = cli.FormatSection(i18n.G("Description"),
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix,
 		i18n.G("Update cluster certificate with PEM certificate and key read from input files."))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1391,34 +1214,19 @@ func (c *cmdClusterUpdateCertificate) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterUpdateCertificate) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	exit, err := c.global.checkArgs(cmd, args, 2, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	remote := ""
-	certFile := args[0]
-	keyFile := args[1]
-	if len(args) == 3 {
-		remote = args[0]
-		certFile = args[1]
-		keyFile = args[2]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdClusterUpdateCertificate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterUpdateCertificateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	remoteName := parsed[0].RemoteName
+	certFile := parsed[1].String
+	keyFile := parsed[2].String
 
 	// Check if clustered.
-	cluster, _, err := resource.server.GetCluster()
+	cluster, _, err := d.GetCluster()
 	if err != nil {
 		return err
 	}
@@ -1450,16 +1258,16 @@ func (c *cmdClusterUpdateCertificate) Run(cmd *cobra.Command, args []string) err
 		ClusterCertificateKey: string(key),
 	}
 
-	err = resource.server.UpdateClusterCertificate(certificates, "")
+	err = d.UpdateClusterCertificate(certificates, "")
 	if err != nil {
 		return err
 	}
 
-	certf := conf.ServerCertPath(resource.remote)
+	certf := c.global.conf.ServerCertPath(remoteName)
 	if util.PathExists(certf) {
 		err = os.WriteFile(certf, cert, 0o644)
 		if err != nil {
-			return fmt.Errorf(i18n.G("Could not write new remote certificate for remote '%s' with error: %v"), resource.remote, err)
+			return fmt.Errorf(i18n.G("Could not write new remote certificate for remote '%s' with error: %v"), remoteName, err)
 		}
 	}
 
@@ -1484,18 +1292,21 @@ type cmdClusterEvacuate struct {
 	action  *cmdClusterEvacuateAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterEvacuate) Command() *cobra.Command {
+var cmdClusterEvacuateRestoreUsage = u.Usage{u.Member.Remote()}
+
+func (c *cmdClusterEvacuate) command() *cobra.Command {
 	cmdAction := cmdClusterEvacuateAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command()
+	cmd := c.action.command()
 	cmd.Aliases = []string{"evac"}
-	cmd.Use = usage("evacuate", i18n.G("[<remote>:]<member>"))
+	cmd.Use = cli.U("evacuate", cmdClusterEvacuateRestoreUsage...)
 	cmd.Short = i18n.G("Evacuate cluster member")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Evacuate cluster member`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Evacuate cluster member
 
-	cmd.Flags().StringVar(&c.action.flagAction, "action", "", i18n.G(`Force a particular evacuation action`)+"``")
+The action flag allows overriding the default server-side action ("cluster.evacuate" instance configuration option)`))
+
+	cli.AddStringFlag(cmd.Flags(), &c.action.flagAction, "action", "", "", i18n.G(`Force a particular evacuation action (migrate, live-migrate, refresh-migrate, stop, stateful-stop or force-stop)`))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1515,15 +1326,19 @@ type cmdClusterRestore struct {
 	action  *cmdClusterEvacuateAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterRestore) Command() *cobra.Command {
+func (c *cmdClusterRestore) command() *cobra.Command {
 	cmdAction := cmdClusterEvacuateAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command()
-	cmd.Use = usage("restore", i18n.G("[<remote>:]<member>"))
+	cmd := c.action.command()
+	cmd.Use = cli.U("restore", cmdClusterEvacuateRestoreUsage...)
 	cmd.Short = i18n.G("Restore cluster member")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Restore cluster member`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Restore cluster member
+
+The action flag allows overriding the default behavior of moving and starting back all instances.
+The only supported value at the moment is "skip" which brings the cluster member online without relocating any instances.`))
+
+	cli.AddStringFlag(cmd.Flags(), &c.action.flagAction, "action", "", "", i18n.G(`Force a particular restoration action (only "skip" is supported)`))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1536,37 +1351,25 @@ func (c *cmdClusterRestore) Command() *cobra.Command {
 	return cmd
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterEvacuateAction) Command() *cobra.Command {
+func (c *cmdClusterEvacuateAction) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVar(&c.flagForce, "force", false, i18n.G(`Force evacuation without user confirmation`)+"``")
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G(`Skip the confirmation prompt`))
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterEvacuateAction) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
+func (c *cmdClusterEvacuateAction) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterEvacuateRestoreUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
-	if err != nil {
-		return fmt.Errorf(i18n.G("Failed to parse servers: %w"), err)
-	}
-
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster member name"))
-	}
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
 
 	if !c.flagForce {
-		evacuate, err := c.global.asker.AskBool(fmt.Sprintf(i18n.G("Are you sure you want to %s cluster member %q? (yes/no) [default=no]: "), cmd.Name(), resource.name), "no")
+		evacuate, err := c.global.asker.AskBool(fmt.Sprintf(i18n.G("Are you sure you want to %s cluster member %q? (yes/no) [default=no]: "), cmd.Name(), memberName), "no")
 		if err != nil {
 			return err
 		}
@@ -1581,7 +1384,7 @@ func (c *cmdClusterEvacuateAction) Run(cmd *cobra.Command, args []string) error 
 		Mode:   c.flagAction,
 	}
 
-	op, err := resource.server.UpdateClusterMemberState(resource.name, state)
+	op, err := d.UpdateClusterMemberState(memberName, state)
 	if err != nil {
 		return fmt.Errorf(i18n.G("Failed to update cluster member state: %w"), err)
 	}
@@ -1646,4 +1449,379 @@ func prepareClusterMemberServerFilters(filters []string, i any) []string {
 	}
 
 	return formattedFilters
+}
+
+func newInitPressed() *api.InitPreseed {
+	// Initialize config
+	config := api.InitPreseed{}
+	config.Config = map[string]string{}
+	config.Networks = []api.InitNetworksProjectPost{}
+	config.StoragePools = []api.StoragePoolsPost{}
+	config.Profiles = []api.InitProfileProjectPost{
+		{
+			ProfilesPost: api.ProfilesPost{
+				Name: "default",
+				ProfilePut: api.ProfilePut{
+					Config:  map[string]string{},
+					Devices: map[string]map[string]string{},
+				},
+			},
+			Project: api.ProjectDefaultName,
+		},
+	}
+
+	return &config
+}
+
+func askClustering(asker ask.Asker, config *api.InitPreseed, cluster incus.InstanceServer, server incus.InstanceServer, forceJoinExisting bool) error {
+	var err error
+
+	// Setup the cluster seed data.
+	config.Cluster = &api.InitClusterPreseed{}
+	config.Cluster.Enabled = true
+
+	// Get the current server's configuration.
+	serverConfig, _, err := server.GetServer()
+	if err != nil {
+		return err
+	}
+
+	// Shared logic for server name.
+	askForServerName := func() error {
+		config.Cluster.ServerName, err = asker.AskString(fmt.Sprintf(i18n.G("What member name should be used to identify this server in the cluster?")+" [default=%s]: ", serverConfig.Environment.ServerName), serverConfig.Environment.ServerName, nil)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	// Ask for the joining server's listen address.
+	var address string
+	if len(serverConfig.Environment.Addresses) > 0 {
+		address, _, err = net.SplitHostPort(serverConfig.Environment.Addresses[0])
+		if err != nil {
+			return err
+		}
+	} else {
+		address = internalUtil.NetworkInterfaceAddress()
+	}
+
+	validateServerAddress := func(value string) error {
+		address := internalUtil.CanonicalNetworkAddress(value, ports.HTTPSDefaultPort)
+
+		host, _, _ := net.SplitHostPort(address)
+		if slices.Contains([]string{"", "[::]", "0.0.0.0"}, host) {
+			return errors.New(i18n.G("Invalid IP address or DNS name"))
+		}
+
+		return nil
+	}
+
+	serverAddress, err := asker.AskString(fmt.Sprintf(i18n.G("What IP address or DNS name should be used to reach this server?")+" [default=%s]: ", address), address, validateServerAddress)
+	if err != nil {
+		return err
+	}
+
+	serverAddress = internalUtil.CanonicalNetworkAddress(serverAddress, ports.HTTPSDefaultPort)
+	config.Config["core.https_address"] = serverAddress
+
+	// Check if joining a cluster or creating a new one.
+	clusterJoin := false
+	if !forceJoinExisting {
+		clusterJoin, err = asker.AskBool(i18n.G("Are you joining an existing cluster?")+" (yes/no) [default=no]: ", "no")
+		if err != nil {
+			return err
+		}
+	}
+
+	if clusterJoin || forceJoinExisting {
+		// Handle joining an existing cluster.
+		config.Cluster.ServerAddress = serverAddress
+
+		// Check if we're joining a cluster during init time.
+		if cluster == nil {
+			// Root is required to access the certificate files
+			if os.Geteuid() != 0 {
+				return errors.New(i18n.G("Joining an existing cluster requires root privileges"))
+			}
+
+			// Get the join token from the user.
+			var joinToken *api.ClusterMemberJoinToken
+
+			validJoinToken := func(input string) error {
+				j, err := internalUtil.JoinTokenDecode(input)
+				if err != nil {
+					return fmt.Errorf(i18n.G("Invalid join token: %w"), err)
+				}
+
+				joinToken = j // Store valid decoded join token
+				return nil
+			}
+
+			clusterJoinToken, err := asker.AskString(i18n.G("Please provide join token:")+" ", "", validJoinToken)
+			if err != nil {
+				return err
+			}
+
+			// Set server name from the join token.
+			config.Cluster.ServerName = joinToken.ServerName
+
+			// Attempt to find a working cluster member to use for joining by retrieving the
+			// cluster certificate from each address in the join token until we succeed.
+			for _, clusterAddress := range joinToken.Addresses {
+				config.Cluster.ClusterAddress = internalUtil.CanonicalNetworkAddress(clusterAddress, ports.HTTPSDefaultPort)
+
+				// Cluster certificate
+				cert, err := localtls.GetRemoteCertificate(fmt.Sprintf("https://%s", config.Cluster.ClusterAddress), version.UserAgent)
+				if err != nil {
+					fmt.Printf(i18n.G("Error connecting to existing cluster member %q: %v")+"\n", clusterAddress, err)
+					continue
+				}
+
+				certDigest := localtls.CertFingerprint(cert)
+				if joinToken.Fingerprint != certDigest {
+					return fmt.Errorf(i18n.G("Certificate fingerprint mismatch between join token and cluster member %q"), clusterAddress)
+				}
+
+				config.Cluster.ClusterCertificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
+
+				break // We've found a working cluster member.
+			}
+
+			if config.Cluster.ClusterCertificate == "" {
+				return errors.New(i18n.G("Unable to connect to any of the cluster members specified in join token"))
+			}
+
+			// Pass the raw join token.
+			config.Cluster.ClusterToken = clusterJoinToken
+		} else {
+			// Ask for the server name.
+			err = askForServerName()
+			if err != nil {
+				return err
+			}
+
+			// Get a token from the cluster.
+			member := api.ClusterMembersPost{
+				ServerName: config.Cluster.ServerName,
+			}
+
+			op, err := cluster.CreateClusterMember(member)
+			if err != nil {
+				return err
+			}
+
+			opAPI := op.Get()
+			joinToken, err := opAPI.ToClusterJoinToken()
+			if err != nil {
+				return fmt.Errorf(i18n.G("Failed converting token operation to join token: %w"), err)
+			}
+
+			// Get cluster connection info.
+			connectInfo, err := cluster.GetConnectionInfo()
+			if err != nil {
+				return err
+			}
+
+			clusterURL, err := url.Parse(connectInfo.URL)
+			if err != nil {
+				return err
+			}
+
+			config.Cluster.ClusterToken = joinToken.String()
+
+			// Unix socket connections (local or keepalive proxy) have no usable address, let the join token resolve it.
+			if clusterURL.Scheme == "https" {
+				config.Cluster.ClusterAddress = clusterURL.Host
+				config.Cluster.ClusterCertificate = connectInfo.Certificate
+			}
+		}
+
+		// Confirm wiping.
+		clusterWipeMember, err := asker.AskBool(i18n.G("All existing data is lost when joining a cluster, continue?")+" (yes/no) [default=no] ", "no")
+		if err != nil {
+			return err
+		}
+
+		if !clusterWipeMember {
+			return errors.New(i18n.G("User aborted configuration"))
+		}
+
+		// Get a client for the cluster if we weren't provided one.
+		if cluster == nil {
+			// Connect to existing cluster
+			serverCert, err := internalUtil.LoadServerCert(internalUtil.VarPath(""))
+			if err != nil {
+				return err
+			}
+
+			err = setupClusterTrust(serverCert, config.Cluster.ServerName, config.Cluster.ClusterAddress, config.Cluster.ClusterCertificate, config.Cluster.ClusterToken)
+			if err != nil {
+				return fmt.Errorf(i18n.G("Failed to setup trust relationship with cluster: %w"), err)
+			}
+
+			// Now we have setup trust, don't send to server, otherwise it will try and setup trust
+			// again and if using a one-time join token, will fail.
+			config.Cluster.ClusterToken = ""
+
+			// Client parameters to connect to the target cluster member.
+			args := &incus.ConnectionArgs{
+				TLSClientCert: string(serverCert.PublicKey()),
+				TLSClientKey:  string(serverCert.PrivateKey()),
+				TLSServerCert: string(config.Cluster.ClusterCertificate),
+				UserAgent:     version.UserAgent,
+			}
+
+			client, err := incus.ConnectIncus(fmt.Sprintf("https://%s", config.Cluster.ClusterAddress), args)
+			if err != nil {
+				return err
+			}
+
+			cluster = client
+		}
+
+		// Get the list of required member config keys.
+		clusterConfig, _, err := cluster.GetCluster()
+		if err != nil {
+			return fmt.Errorf(i18n.G("Failed to retrieve cluster information: %w"), err)
+		}
+
+		for i, config := range clusterConfig.MemberConfig {
+			question := fmt.Sprintf(i18n.G("Choose %s:")+" ", config.Description)
+
+			// Allow for empty values.
+			configValue, err := asker.AskString(question, "", validate.Optional())
+			if err != nil {
+				return err
+			}
+
+			clusterConfig.MemberConfig[i].Value = configValue
+		}
+
+		config.Cluster.MemberConfig = clusterConfig.MemberConfig
+	} else {
+		// Ask for server name since no token is provided.
+		err = askForServerName()
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func setupClusterTrust(serverCert *localtls.CertInfo, serverName string, targetAddress string, targetCert string, targetToken string) error {
+	// Connect to the target cluster node.
+	args := &incus.ConnectionArgs{
+		TLSServerCert: targetCert,
+		UserAgent:     version.UserAgent,
+	}
+
+	target, err := incus.ConnectIncus(fmt.Sprintf("https://%s", targetAddress), args)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed to connect to target cluster node %q: %w"), targetAddress, err)
+	}
+
+	cert, err := localtls.GenerateTrustCertificate(serverCert, serverName)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed generating trust certificate: %w"), err)
+	}
+
+	post := api.CertificatesPost{
+		CertificatePut: cert.CertificatePut,
+		TrustToken:     targetToken,
+	}
+
+	err = target.CreateCertificate(post)
+	if err != nil && !api.StatusErrorCheck(err, http.StatusConflict) {
+		return fmt.Errorf(i18n.G("Failed to add server cert to cluster: %w"), err)
+	}
+
+	return nil
+}
+
+func fillClusterConfig(config *api.InitPreseed) error {
+	// Check if the path to the cluster certificate is set
+	// If yes then read cluster certificate from file
+	if config.Cluster != nil && config.Cluster.ClusterCertificatePath != "" {
+		if !util.PathExists(config.Cluster.ClusterCertificatePath) {
+			return fmt.Errorf(i18n.G("Path %s doesn't exist"), config.Cluster.ClusterCertificatePath)
+		}
+
+		content, err := os.ReadFile(config.Cluster.ClusterCertificatePath)
+		if err != nil {
+			return err
+		}
+
+		config.Cluster.ClusterCertificate = string(content)
+	}
+
+	// Check if we got a cluster join token, if so, fill in the config with it.
+	if config.Cluster != nil && config.Cluster.ClusterToken != "" {
+		joinToken, err := internalUtil.JoinTokenDecode(config.Cluster.ClusterToken)
+		if err != nil {
+			return fmt.Errorf(i18n.G("Invalid cluster join token: %w"), err)
+		}
+
+		// Set server name from join token
+		config.Cluster.ServerName = joinToken.ServerName
+
+		if config.Cluster.ClusterCertificate == "" {
+			// Attempt to find a working cluster member to use for joining by retrieving the
+			// cluster certificate from each address in the join token until we succeed.
+			for _, clusterAddress := range joinToken.Addresses {
+				// Cluster URL
+				config.Cluster.ClusterAddress = internalUtil.CanonicalNetworkAddress(clusterAddress, ports.HTTPSDefaultPort)
+
+				// Cluster certificate
+				cert, err := localtls.GetRemoteCertificate(fmt.Sprintf("https://%s", config.Cluster.ClusterAddress), version.UserAgent)
+				if err != nil {
+					fmt.Printf(i18n.G("Error connecting to existing cluster member %q: %v")+"\n", clusterAddress, err)
+					continue
+				}
+
+				certDigest := localtls.CertFingerprint(cert)
+				if joinToken.Fingerprint != certDigest {
+					return fmt.Errorf(i18n.G("Certificate fingerprint mismatch between join token and cluster member %q"), clusterAddress)
+				}
+
+				config.Cluster.ClusterCertificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
+
+				break // We've found a working cluster member.
+			}
+		}
+
+		if config.Cluster.ClusterCertificate == "" {
+			return errors.New(i18n.G("Unable to connect to any of the cluster members specified in join token"))
+		}
+	}
+
+	// If clustering is enabled, and no cluster.https_address network address
+	// was specified, we fallback to core.https_address.
+	if config.Cluster != nil &&
+		config.Config["core.https_address"] != "" &&
+		config.Config["cluster.https_address"] == "" {
+		config.Config["cluster.https_address"] = config.Config["core.https_address"]
+	}
+
+	return nil
+}
+
+func updateCluster(d incus.InstanceServer, config *api.InitPreseed) error {
+	// Ensure the server and cluster addresses are in canonical form.
+	config.Cluster.ServerAddress = internalUtil.CanonicalNetworkAddress(config.Cluster.ServerAddress, ports.HTTPSDefaultPort)
+	config.Cluster.ClusterAddress = internalUtil.CanonicalNetworkAddress(config.Cluster.ClusterAddress, ports.HTTPSDefaultPort)
+
+	op, err := d.UpdateCluster(config.Cluster.ClusterPut, "")
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed to join cluster: %w"), err)
+	}
+
+	err = op.Wait()
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed to join cluster: %w"), err)
+	}
+
+	return nil
 }

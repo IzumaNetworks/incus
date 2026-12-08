@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,20 +17,24 @@ import (
 
 	"github.com/mdlayher/arp"
 	"github.com/mdlayher/ndp"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	pcidev "github.com/lxc/incus/v6/internal/server/device/pci"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/bgp"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Instances can be started in parallel, so lock the creation of VLANs.
@@ -87,21 +93,48 @@ func NetworkSetDevMAC(devName string, mac string) error {
 	return nil
 }
 
+// networkNICUsesVLANDevice checks whether a NIC uses the given parent and VLAN, resolving managed networks.
+func networkNICUsesVLANDevice(s *state.State, dev deviceConfig.Device, parent string, vlanID string, networks map[string]map[string]string) bool {
+	if dev["type"] != "nic" {
+		return false
+	}
+
+	devParent := dev["parent"]
+	devVLAN := dev["vlan"]
+	if dev["network"] != "" {
+		netConfig, found := networks[dev["network"]]
+		if !found {
+			n, err := network.LoadByName(s, api.ProjectDefaultName, dev["network"])
+			if err == nil {
+				netConfig = n.Config()
+			}
+
+			networks[dev["network"]] = netConfig
+		}
+
+		devParent = netConfig["parent"]
+		devVLAN = netConfig["vlan"]
+	}
+
+	return devParent == parent && devVLAN == vlanID
+}
+
 // networkRemoveInterfaceIfNeeded removes a network interface by name but only if no other instance is using it.
-func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current instance.Instance, parent string, vlanID string) error {
+func networkRemoveInterfaceIfNeeded(s *state.State, nic string, current instance.Instance, parent string, vlanID string) error {
 	// Check if it's used by another instance.
-	instances, err := instance.LoadNodeAll(state, instancetype.Any)
+	instances, err := instance.LoadNodeAll(s, instancetype.Any)
 	if err != nil {
 		return err
 	}
 
+	networks := map[string]map[string]string{}
 	for _, inst := range instances {
 		if inst.Name() == current.Name() && inst.Project().Name == current.Project().Name {
 			continue
 		}
 
 		for devName, dev := range inst.ExpandedDevices() {
-			if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+			if !networkNICUsesVLANDevice(s, dev, parent, vlanID, networks) {
 				continue
 			}
 
@@ -116,7 +149,7 @@ func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current inst
 }
 
 // networkCreateVlanDeviceIfNeeded creates a VLAN device if doesn't already exist.
-func networkCreateVlanDeviceIfNeeded(state *state.State, parent string, vlanDevice string, vlanID string, gvrp bool) (string, error) {
+func networkCreateVlanDeviceIfNeeded(s *state.State, parent string, vlanDevice string, vlanID string, gvrp bool) (string, error) {
 	if vlanID != "" {
 		created, err := network.VLANInterfaceCreate(parent, vlanDevice, vlanID, gvrp)
 		if err != nil {
@@ -128,14 +161,15 @@ func networkCreateVlanDeviceIfNeeded(state *state.State, parent string, vlanDevi
 		}
 
 		// Check if it was created for another running instance.
-		instances, err := instance.LoadNodeAll(state, instancetype.Any)
+		instances, err := instance.LoadNodeAll(s, instancetype.Any)
 		if err != nil {
 			return "", err
 		}
 
+		networks := map[string]map[string]string{}
 		for _, inst := range instances {
 			for devName, dev := range inst.ExpandedDevices() {
-				if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+				if !networkNICUsesVLANDevice(s, dev, parent, vlanID, networks) {
 					continue
 				}
 
@@ -148,6 +182,28 @@ func networkCreateVlanDeviceIfNeeded(state *state.State, parent string, vlanDevi
 	}
 
 	return "existing", nil
+}
+
+// networkInterfaceCheckNotInUse checks that the interface isn't in use by the host as a bridge or bond
+// member or through assigned IP addresses.
+func networkInterfaceCheckNotInUse(nicName string) error {
+	// Check if the interface is a bridge or bond member.
+	masterPath, err := os.Readlink(fmt.Sprintf("/sys/class/net/%s/master", nicName))
+	if err == nil {
+		return fmt.Errorf("Interface %q is in use by the host (member of %q)", nicName, filepath.Base(masterPath))
+	}
+
+	// Check if the interface has IP addresses assigned.
+	addresses, _, err := network.InterfaceStatus(nicName)
+	if err != nil {
+		return err
+	}
+
+	if len(addresses) > 0 {
+		return fmt.Errorf("Interface %q is in use by the host (has assigned IP addresses)", nicName)
+	}
+
+	return nil
 }
 
 // networkSnapshotPhysicalNIC records properties of the NIC to volatile so they can be restored later.
@@ -167,7 +223,25 @@ func networkSnapshotPhysicalNIC(hostName string, volatile map[string]string) err
 	}
 
 	volatile["last_state.hwaddr"] = mac
+
+	// Store the kind of device so that what comes back can be compared against it.
+	linkInfo, err := ip.LinkByName(hostName)
+	if err != nil {
+		return err
+	}
+
+	volatile["last_state.kind"] = networkLinkKind(linkInfo)
+
 	return nil
+}
+
+// networkLinkKind returns the kind of a link, using "physical" for those which don't have one.
+func networkLinkKind(linkInfo ip.LinkInfo) string {
+	if linkInfo.Kind == "" {
+		return "physical"
+	}
+
+	return linkInfo.Kind
 }
 
 // networkRestorePhysicalNIC restores NIC properties from volatile to what they were before it was attached.
@@ -175,6 +249,19 @@ func networkRestorePhysicalNIC(hostName string, volatile map[string]string) erro
 	// If we created the "physical" device and then it should be removed.
 	if util.IsTrue(volatile["last_state.created"]) {
 		return network.InterfaceRemove(hostName)
+	}
+
+	// Refuse a device of another kind handed back in place of the one the instance was given.
+	if volatile["last_state.kind"] != "" {
+		linkInfo, err := ip.LinkByName(hostName)
+		if err != nil {
+			return fmt.Errorf("Failed to get link info for %q: %w", hostName, err)
+		}
+
+		if networkLinkKind(linkInfo) != volatile["last_state.kind"] {
+			_ = network.InterfaceRemove(hostName)
+			return fmt.Errorf("Interface %q isn't the device given to the instance", hostName)
+		}
 	}
 
 	// Bring the interface down, as this is sometimes needed to change settings on the nic.
@@ -211,15 +298,16 @@ func networkRestorePhysicalNIC(hostName string, volatile map[string]string) erro
 // networkCreateVethPair creates and configures a veth pair. It will set the hwaddr and mtu settings
 // in the supplied config to the newly created peer interface. If mtu is not specified, but parent
 // is supplied in config, then the MTU of the new peer interface will inherit the parent MTU.
-// Accepts the name of the host side interface as a parameter and returns the peer interface name and MTU used.
-func networkCreateVethPair(hostName string, m deviceConfig.Device) (string, uint32, error) {
+// Accepts the name and optional MAC address of the host side interface, and returns the peer interface name and MTU used.
+func networkCreateVethPair(hostName string, hostHwaddr net.HardwareAddr, m deviceConfig.Device) (string, uint32, error) {
 	var err error
 
 	veth := &ip.Veth{
 		Link: ip.Link{
-			Name:   hostName,
-			Up:     true,
-			Master: m["vrf"],
+			Name:    hostName,
+			Up:      true,
+			Master:  m["vrf"],
+			Address: hostHwaddr,
 		},
 		Peer: ip.Link{
 			Name: network.RandomDevName("veth"),
@@ -303,9 +391,9 @@ func networkCreateVethPair(hostName string, m deviceConfig.Device) (string, uint
 	return veth.Peer.Name, veth.Peer.MTU, nil
 }
 
-// networkCreateTap creates and configures a TAP device.
+// networkCreateTap creates and configures a TAP device, with an optional host-side MAC address.
 // Returns the MTU used.
-func networkCreateTap(hostName string, m deviceConfig.Device) (uint32, error) {
+func networkCreateTap(hostName string, hostHwaddr net.HardwareAddr, m deviceConfig.Device) (uint32, error) {
 	tuntap := &ip.Tuntap{
 		Name:       hostName,
 		Mode:       "tap",
@@ -322,6 +410,14 @@ func networkCreateTap(hostName string, m deviceConfig.Device) (uint32, error) {
 	defer reverter.Fail()
 
 	link := &ip.Link{Name: hostName}
+
+	if hostHwaddr != nil {
+		err = link.SetAddress(hostHwaddr)
+		if err != nil {
+			return 0, fmt.Errorf("Failed to set the MAC address of the tap interface %q: %w", hostName, err)
+		}
+	}
+
 	err = link.SetUp()
 	if err != nil {
 		return 0, fmt.Errorf("Failed to bring up the tap interface %q: %w", hostName, err)
@@ -404,10 +500,75 @@ func networkVethFillFromVolatile(device deviceConfig.Device, volatile map[string
 	}
 }
 
+// nicCheckRestrictedRoutes checks a NIC's host-side routes against the project's restricted.networks.subnets.
+func nicCheckRestrictedRoutes(p api.Project, config deviceConfig.Device, networkName string) error {
+	if !util.IsTrue(p.Config["restricted"]) || p.Config["restricted.devices.nic"] == "allow" {
+		return nil
+	}
+
+	var err error
+	var routes []*net.IPNet
+	for _, k := range []string{"ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external"} {
+		if config[k] == "" {
+			continue
+		}
+
+		routes, err = network.SubnetParseAppend(routes, util.SplitNTrimSpace(config[k], ",", -1, false)...)
+		if err != nil {
+			return err
+		}
+	}
+
+	if len(routes) == 0 {
+		return nil
+	}
+
+	// Only the subnets listed for this network apply.
+	var allowed []*net.IPNet
+	for _, subnetRaw := range util.SplitNTrimSpace(p.Config["restricted.networks.subnets"], ",", -1, true) {
+		subnetNetwork, subnetStr, ok := strings.Cut(subnetRaw, ":")
+		if !ok || subnetNetwork != networkName {
+			continue
+		}
+
+		_, subnet, err := net.ParseCIDR(subnetStr)
+		if err != nil {
+			return err
+		}
+
+		allowed = append(allowed, subnet)
+	}
+
+	for _, route := range routes {
+		if !slices.ContainsFunc(allowed, func(subnet *net.IPNet) bool { return network.SubnetContains(subnet, route) }) {
+			return fmt.Errorf("Route %q not allowed in project", route.String())
+		}
+	}
+
+	return nil
+}
+
 // networkNICRouteAdd applies any static host-side routes configured for an instance NIC.
-func networkNICRouteAdd(routeDev string, routes ...string) error {
+// If viaIPv4 or viaIPv6 are non-empty, they are used as the next-hop gateway for routes of the matching family.
+func networkNICRouteAdd(routeDev string, viaIPv4 string, viaIPv6 string, routes ...string) error {
 	if !network.InterfaceExists(routeDev) {
 		return fmt.Errorf("Route interface missing %q", routeDev)
+	}
+
+	var parsedViaIPv4, parsedViaIPv6 net.IP
+
+	if !util.IsNoneOrEmpty(viaIPv4) {
+		parsedViaIPv4 = net.ParseIP(viaIPv4)
+		if parsedViaIPv4 == nil || parsedViaIPv4.To4() == nil {
+			return fmt.Errorf("Invalid IPv4 next-hop address %q", viaIPv4)
+		}
+	}
+
+	if !util.IsNoneOrEmpty(viaIPv6) {
+		parsedViaIPv6 = net.ParseIP(viaIPv6)
+		if parsedViaIPv6 == nil || parsedViaIPv6.To4() != nil {
+			return fmt.Errorf("Invalid IPv6 next-hop address %q", viaIPv6)
+		}
 	}
 
 	reverter := revert.New()
@@ -421,8 +582,10 @@ func networkNICRouteAdd(routeDev string, routes ...string) error {
 		}
 
 		ipVersion := ip.FamilyV4
+		via := parsedViaIPv4
 		if ipNet.IP.To4() == nil {
 			ipVersion = ip.FamilyV6
+			via = parsedViaIPv6
 		}
 
 		// Add IP route (using boot proto to avoid conflicts with network defined static routes).
@@ -431,6 +594,7 @@ func networkNICRouteAdd(routeDev string, routes ...string) error {
 			Route:   ipNet,
 			Proto:   "boot",
 			Family:  ipVersion,
+			Via:     via,
 		}
 
 		err = r.Add()
@@ -444,6 +608,7 @@ func networkNICRouteAdd(routeDev string, routes ...string) error {
 				Route:   ipNet,
 				Proto:   "boot",
 				Family:  ipVersion,
+				Via:     via,
 			}
 
 			_ = r.Flush()
@@ -456,8 +621,9 @@ func networkNICRouteAdd(routeDev string, routes ...string) error {
 }
 
 // networkNICRouteDelete deletes any static host-side routes configured for an instance NIC.
+// If viaIPv4 or viaIPv6 are non-empty, they are used as the next-hop gateway for routes of the matching family.
 // Logs any errors and continues to next route to remove.
-func networkNICRouteDelete(routeDev string, routes ...string) {
+func networkNICRouteDelete(routeDev string, viaIPv4 string, viaIPv6 string, routes ...string) {
 	if routeDev == "" {
 		logger.Errorf("Failed removing static route, empty route device specified")
 		return
@@ -465,6 +631,24 @@ func networkNICRouteDelete(routeDev string, routes ...string) {
 
 	if !network.InterfaceExists(routeDev) {
 		return // Routes will already be gone if device doesn't exist.
+	}
+
+	var parsedViaIPv4, parsedViaIPv6 net.IP
+
+	if !util.IsNoneOrEmpty(viaIPv4) {
+		parsedViaIPv4 = net.ParseIP(viaIPv4)
+		if parsedViaIPv4 == nil || parsedViaIPv4.To4() == nil {
+			logger.Errorf("Failed to remove static routes from %q: Invalid IPv4 next-hop address %q", routeDev, viaIPv4)
+			return
+		}
+	}
+
+	if !util.IsNoneOrEmpty(viaIPv6) {
+		parsedViaIPv6 = net.ParseIP(viaIPv6)
+		if parsedViaIPv6 == nil || parsedViaIPv6.To4() != nil {
+			logger.Errorf("Failed to remove static routes from %q: Invalid IPv6 next-hop address %q", routeDev, viaIPv6)
+			return
+		}
 	}
 
 	for _, r := range routes {
@@ -476,8 +660,10 @@ func networkNICRouteDelete(routeDev string, routes ...string) {
 		}
 
 		ipVersion := ip.FamilyV4
+		via := parsedViaIPv4
 		if ipNet.IP.To4() == nil {
 			ipVersion = ip.FamilyV6
+			via = parsedViaIPv6
 		}
 
 		// Add IP route (using boot proto to avoid conflicts with network defined static routes).
@@ -486,6 +672,7 @@ func networkNICRouteDelete(routeDev string, routes ...string) {
 			Route:   ipNet,
 			Proto:   "boot",
 			Family:  ipVersion,
+			Via:     via,
 		}
 
 		err = r.Flush()
@@ -494,6 +681,213 @@ func networkNICRouteDelete(routeDev string, routes ...string) {
 			continue
 		}
 	}
+}
+
+// nicLimitMax is the largest rate or bucket that can be represented, netlink storing both as a byte count in a uint32.
+const nicLimitMax = int64(math.MaxUint32) * 8
+
+// nicLimits represents the parsed rate limits of a nic device, rates in bit/s and buckets in bit.
+type nicLimits struct {
+	ingress       int64
+	egress        int64
+	ingressBurst  int64
+	ingressBucket int64
+	egressBurst   int64
+	egressBucket  int64
+}
+
+// nicParseLimits parses a nic device configuration for its rate limits.
+func nicParseLimits(config deviceConfig.Device) (*nicLimits, error) {
+	limits := &nicLimits{}
+
+	// parseValue parses a single bit or bit/s value, the max key taking precedence over the per-direction one.
+	parseValue := func(key string, maxKey string) (int64, error) {
+		value := config[key]
+
+		if config[maxKey] != "" {
+			key = maxKey
+			value = config[maxKey]
+		}
+
+		if value == "" {
+			return 0, nil
+		}
+
+		size, err := units.ParseBitSizeString(value)
+		if err != nil {
+			return -1, fmt.Errorf("Invalid %s value %q: %w", key, value, err)
+		}
+
+		return size, nil
+	}
+
+	fields := []struct {
+		key    string
+		maxKey string
+		target *int64
+	}{
+		{"limits.ingress", "limits.max", &limits.ingress},
+		{"limits.egress", "limits.max", &limits.egress},
+		{"limits.ingress.burst", "limits.max.burst", &limits.ingressBurst},
+		{"limits.egress.burst", "limits.max.burst", &limits.egressBurst},
+		{"limits.ingress.bucket", "limits.max.bucket", &limits.ingressBucket},
+		{"limits.egress.bucket", "limits.max.bucket", &limits.egressBucket},
+	}
+
+	for _, field := range fields {
+		value, err := parseValue(field.key, field.maxKey)
+		if err != nil {
+			return nil, err
+		}
+
+		*field.target = value
+	}
+
+	return limits, nil
+}
+
+// nicValidateBurstLimits checks that the burst limits of a device are consistent with its sustained limits.
+func nicValidateBurstLimits(config deviceConfig.Device, burstRate bool) error {
+	limits, err := nicParseLimits(config)
+	if err != nil {
+		return err
+	}
+
+	checks := []struct {
+		name      string
+		sustained int64
+		burst     int64
+		bucket    int64
+	}{
+		{"ingress", limits.ingress, limits.ingressBurst, limits.ingressBucket},
+		{"egress", limits.egress, limits.egressBurst, limits.egressBucket},
+	}
+
+	for _, check := range checks {
+		if check.burst == 0 && check.bucket == 0 {
+			continue
+		}
+
+		if check.sustained == 0 {
+			return fmt.Errorf("The %s burst limit requires a matching sustained limit", check.name)
+		}
+
+		if check.bucket == 0 {
+			return fmt.Errorf("The %s burst rate requires a matching burst bucket", check.name)
+		}
+
+		if burstRate && check.burst == 0 {
+			return fmt.Errorf("The %s burst bucket requires a matching burst rate", check.name)
+		}
+
+		if check.burst != 0 && check.burst < check.sustained {
+			return fmt.Errorf("The %s burst rate must be higher than the sustained limit", check.name)
+		}
+
+		if check.burst > nicLimitMax {
+			return fmt.Errorf("The %s burst rate must be at most %d bit/s", check.name, nicLimitMax)
+		}
+
+		if check.bucket < 1000 {
+			return fmt.Errorf("The %s burst bucket must be at least %d bit", check.name, 1000)
+		}
+
+		if check.bucket > nicLimitMax {
+			return fmt.Errorf("The %s burst bucket must be at most %d bit", check.name, nicLimitMax)
+		}
+	}
+
+	return nil
+}
+
+// nicValidateQdisc checks that the queuing discipline of a device is consistent with its other settings.
+func nicValidateQdisc(config deviceConfig.Device, instType instancetype.Type) error {
+	attach := config["queue.discipline.attach"]
+	if attach == "" {
+		return nil
+	}
+
+	if instType != instancetype.VM {
+		return errors.New("The queuing discipline attachment cannot be applied to containers")
+	}
+
+	if config["queue.discipline"] == "" {
+		return errors.New("The queuing discipline attachment requires a queuing discipline")
+	}
+
+	if attach == "queue" && (config["limits.ingress"] != "" || config["limits.max"] != "") {
+		return errors.New("The queuing discipline cannot be attached per queue when an ingress limit is set")
+	}
+
+	return nil
+}
+
+// nicQdiscQueueCount returns the number of transmit queues QEMU attaches to a VM NIC.
+func nicQdiscQueueCount(instConfig map[string]string) (int, error) {
+	cpus, err := instance.CPUUsage(instConfig, api.InstanceTypeVM)
+	if err != nil {
+		return 0, err
+	}
+
+	return max(int(cpus), 2), nil
+}
+
+// networkSetupQdisc puts a qdisc in place, replacing any existing one at the same location.
+func networkSetupQdisc(qdisc *ip.QdiscGeneric) error {
+	// A qdisc cannot change kind in place, so clear any existing one first.
+	err := qdisc.Delete()
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+
+	return qdisc.Add()
+}
+
+// networkSetupHostVethQdisc sets the configured queuing discipline on the host side of a NIC.
+// When a rate limit is in place the qdisc goes on the leaf of the limit's class, as that is where
+// packets actually queue. Otherwise it becomes the root qdisc of the device, or on a VM asking for
+// it, one qdisc per transmit queue underneath a multiqueue root.
+func networkSetupHostVethQdisc(d *deviceCommon, veth string, limited bool) error {
+	kind := d.config["queue.discipline"]
+	if kind == "" {
+		return nil
+	}
+
+	if limited {
+		return networkSetupQdisc(&ip.QdiscGeneric{Qdisc: ip.Qdisc{Dev: veth, Handle: "10:0", Parent: "1:10"}, Kind: kind})
+	}
+
+	if d.inst.Type() != instancetype.VM || d.config["queue.discipline.attach"] == "root" {
+		return networkSetupQdisc(&ip.QdiscGeneric{Qdisc: ip.Qdisc{Dev: veth, Handle: "1:0", Parent: "root"}, Kind: kind})
+	}
+
+	// The attached queues win, as limits.cpu may have changed since they were sized. Until
+	// QEMU attaches them the interface has one queue, so predict the count it will use.
+	queues, err := network.GetTXQueueCount(veth)
+	if err != nil {
+		return err
+	}
+
+	if queues <= 1 {
+		queues, err = nicQdiscQueueCount(d.inst.ExpandedConfig())
+		if err != nil {
+			return err
+		}
+	}
+
+	err = networkSetupQdisc(&ip.QdiscGeneric{Qdisc: ip.Qdisc{Dev: veth, Handle: "1:0", Parent: "root"}, Kind: "mq"})
+	if err != nil {
+		return err
+	}
+
+	for i := 1; i <= queues; i++ {
+		err = networkSetupQdisc(&ip.QdiscGeneric{Qdisc: ip.Qdisc{Dev: veth, Handle: fmt.Sprintf("%d:0", i+1), Parent: fmt.Sprintf("1:%d", i)}, Kind: kind})
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // networkSetupHostVethLimits applies any network rate limits to the veth device specified in the config.
@@ -513,21 +907,13 @@ func networkSetupHostVethLimits(d *deviceCommon, oldConfig deviceConfig.Device, 
 	}
 
 	// Parse the values
-	var ingressInt int64
-	if d.config["limits.ingress"] != "" {
-		ingressInt, err = units.ParseBitSizeString(d.config["limits.ingress"])
-		if err != nil {
-			return err
-		}
+	limits, err := nicParseLimits(d.config)
+	if err != nil {
+		return err
 	}
 
-	var egressInt int64
-	if d.config["limits.egress"] != "" {
-		egressInt, err = units.ParseBitSizeString(d.config["limits.egress"])
-		if err != nil {
-			return err
-		}
-	}
+	ingressInt := limits.ingress
+	egressInt := limits.egress
 
 	// Clean any existing entry
 	qdiscIngress := &ip.QdiscIngress{Qdisc: ip.Qdisc{Dev: veth, Handle: "ffff:0"}}
@@ -551,6 +937,12 @@ func networkSetupHostVethLimits(d *deviceCommon, oldConfig deviceConfig.Device, 
 		}
 
 		classHTB := &ip.ClassHTB{Class: ip.Class{Dev: veth, Parent: "1:0", Classid: "1:10"}, Rate: fmt.Sprintf("%dbit", ingressInt)}
+
+		if limits.ingressBurst > 0 {
+			classHTB.Ceil = fmt.Sprintf("%dbit", limits.ingressBurst)
+			classHTB.Buffer = uint32(limits.ingressBucket / 8)
+		}
+
 		err = classHTB.Add()
 		if err != nil {
 			return fmt.Errorf("Failed to create limit tc class: %s", err)
@@ -571,11 +963,24 @@ func networkSetupHostVethLimits(d *deviceCommon, oldConfig deviceConfig.Device, 
 		}
 
 		police := &ip.ActionPolice{Rate: uint32(egressInt / 8), Burst: uint32(egressInt / 40), Mtu: 65535, Drop: true}
+
+		if limits.egressBurst > 0 {
+			police.PeakRate = uint32(limits.egressBurst / 8)
+
+			// Never go below the default bucket, police needs one large enough to pass a full packet.
+			police.Burst = max(police.Burst, uint32(limits.egressBucket/8))
+		}
+
 		filter := &ip.U32Filter{Filter: ip.Filter{Dev: veth, Parent: "ffff:0", Protocol: "all"}, Value: 0, Mask: 0, Actions: []ip.Action{police}}
 		err = filter.Add()
 		if err != nil {
 			return fmt.Errorf("Failed to create ingress tc filter: %s", err)
 		}
+	}
+
+	err = networkSetupHostVethQdisc(d, veth, d.config["limits.ingress"] != "")
+	if err != nil {
+		return err
 	}
 
 	var networkPriority uint64
@@ -595,10 +1000,6 @@ func networkSetupHostVethLimits(d *deviceCommon, oldConfig deviceConfig.Device, 
 
 	if oldConfig == nil || oldConfig["limits.priority"] != d.config["limits.priority"] {
 		if networkPriority != 0 {
-			if bridged && d.state.Firewall.String() == "xtables" {
-				return errors.New("Failed to setup instance device network priority. The xtables firewall driver does not support required functionality.")
-			}
-
 			err = d.state.Firewall.InstanceSetupNetPrio(d.inst.Project().Name, d.inst.Name(), veth, uint32(networkPriority))
 			if err != nil {
 				return fmt.Errorf("Failed to setup instance device network priority: %w", err)
@@ -611,12 +1012,12 @@ func networkSetupHostVethLimits(d *deviceCommon, oldConfig deviceConfig.Device, 
 
 // networkClearHostVethLimits clears any network rate limits to the veth device specified in the config.
 func networkClearHostVethLimits(d *deviceCommon) error {
-	err := d.state.Firewall.InstanceClearNetPrio(d.inst.Project().Name, d.inst.Name(), d.config["host_name"])
-	if err != nil {
-		return err
+	// Detached NICs cannot be cleaned up this way.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil
 	}
 
-	return nil
+	return d.state.Firewall.InstanceClearNetPrio(d.inst.Project().Name, d.inst.Name(), d.config["host_name"])
 }
 
 // networkValidGateway validates the gateway value.
@@ -626,6 +1027,24 @@ func networkValidGateway(value string) error {
 	}
 
 	return fmt.Errorf("Invalid gateway: %s", value)
+}
+
+// networkValidGatewayV4 validates an IPv4 gateway that may also be set to "none" or "auto".
+func networkValidGatewayV4(value string) error {
+	if slices.Contains([]string{"", "none", "auto"}, value) {
+		return nil
+	}
+
+	return validate.IsNetworkAddressV4(value)
+}
+
+// networkValidGatewayV6 validates an IPv6 gateway that may also be set to "none" or "auto".
+func networkValidGatewayV6(value string) error {
+	if slices.Contains([]string{"", "none", "auto"}, value) {
+		return nil
+	}
+
+	return validate.IsNetworkAddressV6(value)
 }
 
 // bgpAddPrefix adds external routes to the BGP server.
@@ -652,6 +1071,12 @@ func bgpAddPrefix(d *deviceCommon, n network.Network, config map[string]string) 
 		}
 	}
 
+	// Parse the communities.
+	communities, err := bgp.ParseCommunities(n.Config()["bgp.communities"])
+	if err != nil {
+		return err
+	}
+
 	// Add the prefixes.
 	bgpOwner := fmt.Sprintf("instance_%d_%s", d.inst.ID(), d.name)
 	if config["ipv4.routes.external"] != "" {
@@ -661,7 +1086,7 @@ func bgpAddPrefix(d *deviceCommon, n network.Network, config map[string]string) 
 				return err
 			}
 
-			err = d.state.BGP.AddPrefix(*prefixNet, nexthopV4, bgpOwner)
+			err = d.state.BGP.AddPrefix(*prefixNet, nexthopV4, bgpOwner, communities)
 			if err != nil {
 				return err
 			}
@@ -675,11 +1100,17 @@ func bgpAddPrefix(d *deviceCommon, n network.Network, config map[string]string) 
 				return err
 			}
 
-			err = d.state.BGP.AddPrefix(*prefixNet, nexthopV6, bgpOwner)
+			err = d.state.BGP.AddPrefix(*prefixNet, nexthopV6, bgpOwner, communities)
 			if err != nil {
 				return err
 			}
 		}
+	}
+
+	// Advertise the instance's own addresses if enabled on the network.
+	err = bgpAddInstancePrefixes(d, n, config, map[uint]net.IP{4: nexthopV4, 6: nexthopV6}, bgpOwner, communities)
+	if err != nil {
+		return err
 	}
 
 	return nil
@@ -691,13 +1122,189 @@ func bgpRemovePrefix(d *deviceCommon, config map[string]string) error {
 		return nil
 	}
 
-	// Load the network configuration.
-	err := d.state.BGP.RemovePrefixByOwner(fmt.Sprintf("instance_%d_%s", d.inst.ID(), d.name))
+	bgpOwner := fmt.Sprintf("instance_%d_%s", d.inst.ID(), d.name)
+
+	// Stop any background neighbor scan started for the instance before removing its prefixes.
+	stopInstanceNeighborScan(bgpOwner)
+
+	// Remove all of the instance's prefixes.
+	err := d.state.BGP.RemovePrefixByOwner(bgpOwner)
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+var (
+	instanceNeighborScansMu sync.Mutex
+	instanceNeighborScans   = map[string]context.CancelFunc{}
+)
+
+// startInstanceNeighborScan periodically detects an instance's usable addresses (of the requested IP
+// versions) from the bridge's neighbor table and invokes onUpdate with them whenever any are found.
+// The scan runs in the background until stopInstanceNeighborScan is called for the same owner, or
+// until timeout elapses if non-zero. onUpdate is only called when at least one address is found and is
+// serialized with stopInstanceNeighborScan so it won't run once the scan has been canceled.
+func startInstanceNeighborScan(owner string, bridgeName string, hwAddr net.HardwareAddr, versions []uint, interval time.Duration, timeout time.Duration, onUpdate func(addrs []net.IP)) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Register the scan, canceling any previous one for the same owner.
+	instanceNeighborScansMu.Lock()
+	oldCancel := instanceNeighborScans[owner]
+	if oldCancel != nil {
+		oldCancel()
+	}
+
+	instanceNeighborScans[owner] = cancel
+	instanceNeighborScansMu.Unlock()
+
+	go func() {
+		defer cancel()
+
+		check := func() {
+			addrs, err := network.GetNeighborAddresses(bridgeName, hwAddr, versions)
+			if err != nil || len(addrs) == 0 {
+				return
+			}
+
+			instanceNeighborScansMu.Lock()
+			defer instanceNeighborScansMu.Unlock()
+
+			// Bail out if the scan was canceled while detecting the addresses.
+			if ctx.Err() != nil {
+				return
+			}
+
+			onUpdate(addrs)
+		}
+
+		// Check immediately, then on every tick until canceled (or timed out).
+		check()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		var timeoutCh <-chan time.Time
+		if timeout > 0 {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			timeoutCh = timer.C
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timeoutCh:
+				return
+			case <-ticker.C:
+				check()
+			}
+		}
+	}()
+}
+
+// stopInstanceNeighborScan cancels and deregisters any running neighbor scan for the given owner.
+func stopInstanceNeighborScan(owner string) {
+	instanceNeighborScansMu.Lock()
+	cancel := instanceNeighborScans[owner]
+	if cancel != nil {
+		cancel()
+		delete(instanceNeighborScans, owner)
+	}
+
+	instanceNeighborScansMu.Unlock()
+}
+
+// bgpAddInstancePrefixes advertises the instance's own addresses over BGP when enabled on the network.
+func bgpAddInstancePrefixes(d *deviceCommon, n network.Network, config map[string]string, nexthops map[uint]net.IP, bgpOwner string, communities []uint32) error {
+	// Check which address families have instance advertisement enabled.
+	scanVersions := []uint{}
+	for _, ipVersion := range []uint{4, 6} {
+		if util.IsFalseOrEmpty(n.Config()[fmt.Sprintf("bgp.ipv%d.instances", ipVersion)]) {
+			continue
+		}
+
+		prefixLen := 128
+		if ipVersion == 4 {
+			prefixLen = 32
+		}
+
+		// If a static address is configured on the NIC, advertise it directly.
+		staticAddr := config[fmt.Sprintf("ipv%d.address", ipVersion)]
+		if !util.IsNoneOrEmpty(staticAddr) {
+			ipAddr := net.ParseIP(staticAddr)
+			if ipAddr == nil {
+				continue
+			}
+
+			_, prefix, err := net.ParseCIDR(fmt.Sprintf("%s/%d", ipAddr.String(), prefixLen))
+			if err != nil {
+				return err
+			}
+
+			err = d.state.BGP.AddPrefix(*prefix, nexthops[ipVersion], bgpOwner, communities)
+			if err != nil {
+				return err
+			}
+
+			continue
+		}
+
+		// Otherwise discover the address dynamically from the neighbor table.
+		scanVersions = append(scanVersions, ipVersion)
+	}
+
+	if len(scanVersions) == 0 {
+		return nil
+	}
+
+	// Determine the MAC address to track in the neighbor table.
+	hwaddrStr := d.configOrVolatile("hwaddr")
+	if hwaddrStr == "" {
+		return nil
+	}
+
+	hwAddr, err := net.ParseMAC(hwaddrStr)
+	if err != nil {
+		return err
+	}
+
+	// The managed bridge interface is named after the network.
+	bgpStartInstanceScan(d, n.Name(), hwAddr, nexthops, scanVersions, bgpOwner, communities)
+
+	return nil
+}
+
+// bgpStartInstanceScan advertises the instance's addresses found in the neighbor table, waiting up
+// to 10s for containers and 30s for VMs (which are slower to bring up their network).
+func bgpStartInstanceScan(d *deviceCommon, bridgeName string, hwAddr net.HardwareAddr, nexthops map[uint]net.IP, scanVersions []uint, bgpOwner string, communities []uint32) {
+	scanTimeout := 10 * time.Second
+	if d.inst.Type() == instancetype.VM {
+		scanTimeout = 30 * time.Second
+	}
+
+	startInstanceNeighborScan(bgpOwner, bridgeName, hwAddr, scanVersions, time.Second, scanTimeout, func(addrs []net.IP) {
+		for _, addr := range addrs {
+			ipVersion := uint(6)
+			prefixLen := 128
+			if addr.To4() != nil {
+				ipVersion = 4
+				prefixLen = 32
+			}
+
+			_, prefix, err := net.ParseCIDR(fmt.Sprintf("%s/%d", addr.String(), prefixLen))
+			if err != nil {
+				continue
+			}
+
+			err = d.state.BGP.AddPrefix(*prefix, nexthops[ipVersion], bgpOwner, communities)
+			if err != nil {
+				d.logger.Warn("Failed to advertise instance address over BGP", logger.Ctx{"address": addr.String(), "err": err})
+			}
+		}
+	})
 }
 
 // networkSRIOVParentVFInfo returns info about an SR-IOV virtual function from the parent NIC.
@@ -708,11 +1315,12 @@ func networkSRIOVParentVFInfo(vfParent string, vfID int) (ip.VirtFuncInfo, error
 }
 
 // networkSRIOVSetupVF configures a SR-IOV virtual function (VF) on the parent (PF) and stores original properties
-// of the PF and VF devices into voltatile for restoration on detach.
+// of the PF and VF devices into volatile for restoration on detach.
+// If switchdev is in use, this additionally configures the VF representor.
 // The useSpoofCheck argument controls whether to use the spoof check feature for the VF on the parent device.
 // If this is false then "security.mac_filtering" must not be enabled.
 // Returns VF PCI device info and IOMMU group number for VMs.
-func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID int, volatile map[string]string) (pcidev.Device, uint64, error) {
+func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID int, volatile map[string]string, driver string) (pcidev.Device, uint64, error) {
 	var vfPCIDev pcidev.Device
 
 	// Retrieve VF settings from parent device.
@@ -730,6 +1338,11 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 	volatile["last_state.vf.id"] = fmt.Sprintf("%d", vfID)
 	volatile["last_state.vf.vlan"] = fmt.Sprintf("%d", vfInfo.VLAN)
 	volatile["last_state.vf.spoofcheck"] = fmt.Sprintf("%t", vfInfo.SpoofCheck)
+
+	// Only persist trust state if it's supported by the NIC.
+	if vfInfo.Trusted != ^uint32(0) {
+		volatile["last_state.vf.trusted"] = fmt.Sprintf("%d", vfInfo.Trusted)
+	}
 
 	// Record the host interface we represents the VF device which we will move into instance.
 	volatile["host_name"] = vfDevice
@@ -755,13 +1368,124 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 
 	reverter.Add(func() { _ = pcidev.DeviceProbe(vfPCIDev) })
 
-	// Setup VF VLAN if specified.
-	if d.config["vlan"] != "" {
+	// Check if the PF is in switchdev mode.
+	var representor netlink.Link
+	if network.SRIOVSwitchdevEnabled(vfParent) && d.config["acceleration"] != "vdpa" {
+		switchID, pfID, err := network.SRIOVGetSwitchAndPFID(vfParent)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+
+		nics, err := os.ReadDir("/sys/class/net")
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+
+		representorPort := network.SRIOVFindRepresentorPort(nics, switchID, pfID, vfID)
+		if representorPort == "" {
+			return vfPCIDev, 0, fmt.Errorf("No representor found for VF %d on %q", vfID, vfParent)
+		}
+
+		volatile["last_state.representor"] = representorPort
+		representor, err = netlink.LinkByName(representorPort)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+
+		volatile["last_state.representor.up"] = strconv.FormatBool(representor.Attrs().Flags&net.FlagUp != 0)
+		masterIndex := representor.Attrs().MasterIndex
+		if masterIndex == 0 {
+			return vfPCIDev, 0, fmt.Errorf("Representor %q must be attached to a Linux bridge", representorPort)
+		}
+
+		master, err := netlink.LinkByIndex(masterIndex)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+
+		bridge, ok := master.(*netlink.Bridge)
+		if !ok {
+			return vfPCIDev, 0, fmt.Errorf("Representor %q must be attached to a Linux bridge", representorPort)
+		}
+
+		representorMTU := representor.Attrs().MTU
+		volatile["last_state.representor.mtu"] = strconv.Itoa(representorMTU)
+		if d.config["mtu"] != "" && d.config["mtu"] != volatile["last_state.representor.mtu"] {
+			mtu, err := strconv.Atoi(d.config["mtu"])
+			if err != nil {
+				return vfPCIDev, 0, err
+			}
+
+			err = netlink.LinkSetMTU(representor, mtu)
+			if err != nil {
+				return vfPCIDev, 0, fmt.Errorf("Failed setting MTU on representor %q: %w", representorPort, err)
+			}
+
+			reverter.Add(func() { _ = netlink.LinkSetMTU(representor, representorMTU) })
+		}
+
+		// VLAN 0 means no VLAN on a VF, so it gets the same treatment as an unset value.
+		vlan := d.config["vlan"]
+		if vlan == "" || vlan == "0" {
+			// No matter whether the bridge has VLAN filtering enabled or not, setting the representor’s
+			// VLAN to 1 will put it in a reproducible state.
+			vlan = "1"
+		} else if bridge.VlanFiltering == nil || !*bridge.VlanFiltering {
+			return vfPCIDev, 0, fmt.Errorf("Bridge %q must have VLAN filtering enabled to set a VLAN", bridge.Attrs().Name)
+		}
+
+		vid, err := networkParseVLAN(vlan)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+
+		pvid, untagged, tagged, err := networkSRIOVSaveRepresentorVLANs(representor)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+
+		volatile["last_state.representor.pvid"] = pvid
+		volatile["last_state.representor.untagged"] = untagged
+		volatile["last_state.representor.tagged"] = tagged
+		reverter.Add(func() { _ = networkSRIOVRestoreRepresentorVLANs(representor, pvid, untagged, tagged) })
+
+		// Incus currently only supports a single tagged VLAN.
+		err = networkSRIOVSetRepresentorVLAN(representor, vid)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+	} else {
+		// Setting VLAN 0 clears whatever VLAN is configured on the VF.
+		vlan := d.config["vlan"]
+		if vlan == "" {
+			vlan = "0"
+		}
+
 		link := &ip.Link{Name: vfParent}
-		err := link.SetVfVlan(volatile["last_state.vf.id"], d.config["vlan"])
+		err := link.SetVfVlan(volatile["last_state.vf.id"], vlan)
 		if err != nil {
 			return vfPCIDev, 0, fmt.Errorf("Failed setting VLAN for VF %q: %w", volatile["last_state.vf.id"], err)
 		}
+
+		reverter.Add(func() { _ = link.SetVfVlan(volatile["last_state.vf.id"], volatile["last_state.vf.vlan"]) })
+	}
+
+	// Setup VF trust setting if specified
+	if d.config["security.trusted"] != "" {
+		if vfInfo.Trusted == ^uint32(0) {
+			return vfPCIDev, 0, fmt.Errorf("Failed setting trusted for vf %q: The driver reported missing support for this feature", volatile["last_state.vf.id"])
+		}
+
+		link := &ip.Link{Name: vfParent}
+		toSet := util.IsTrue(d.config["security.trusted"])
+		err = link.SetVfTrusted(volatile["last_state.vf.id"], toSet)
+		if err != nil {
+			return vfPCIDev, 0, fmt.Errorf("Failed setting trusted to %t for VF %q: %w", toSet, volatile["last_state.vf.id"], err)
+		}
+
+		reverter.Add(func() {
+			_ = link.SetVfTrusted(volatile["last_state.vf.id"], util.IsTrue(volatile["last_state.vf.trusted"]))
+		})
 	}
 
 	// Setup VF MAC spoofing protection if specified.
@@ -781,11 +1505,17 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 			return vfPCIDev, 0, fmt.Errorf("Failed setting MAC for VF %q: %w", volatile["last_state.vf.id"], err)
 		}
 
+		reverter.Add(func() { _ = link.SetVfAddress(volatile["last_state.vf.id"], volatile["last_state.vf.hwaddr"]) })
+
 		// Now that MAC is set on VF, we can enable spoof checking.
 		err = link.SetVfSpoofchk(volatile["last_state.vf.id"], true)
 		if err != nil {
 			return vfPCIDev, 0, fmt.Errorf("Failed enabling spoof check for VF %q: %w", volatile["last_state.vf.id"], err)
 		}
+
+		reverter.Add(func() {
+			_ = link.SetVfSpoofchk(volatile["last_state.vf.id"], util.IsTrue(volatile["last_state.vf.spoofcheck"]))
+		})
 	} else {
 		// Try to reset VF to ensure no previous MAC restriction exists, as some devices require this
 		// before being able to set a new VF MAC or disable spoofchecking. However some devices don't
@@ -799,7 +1529,11 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 			return vfPCIDev, 0, fmt.Errorf("Failed disabling spoof check for VF %q: %w", volatile["last_state.vf.id"], err)
 		}
 
-		// Set MAC on VF if specified (this should be passed through into VM when it is bound to vfio-pci).
+		reverter.Add(func() {
+			_ = link.SetVfSpoofchk(volatile["last_state.vf.id"], util.IsTrue(volatile["last_state.vf.spoofcheck"]))
+		})
+
+		// Set MAC on VF if specified (this should be passed through into VM when it is bound to a VFIO driver).
 		if d.inst.Type() == instancetype.VM {
 			// If no MAC specified in config, use current VF interface MAC.
 			mac := d.config["hwaddr"]
@@ -811,6 +1545,8 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 			if err != nil {
 				return vfPCIDev, 0, fmt.Errorf("Failed setting MAC for VF %q: %w", volatile["last_state.vf.id"], err)
 			}
+
+			reverter.Add(func() { _ = link.SetVfAddress(volatile["last_state.vf.id"], volatile["last_state.vf.hwaddr"]) })
 		}
 	}
 
@@ -830,8 +1566,53 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 		}
 
 		if d.config["acceleration"] != "vdpa" {
-			// Register VF device with vfio-pci driver so it can be passed to VM.
-			err = pcidev.DeviceDriverOverride(vfPCIDev, "vfio-pci")
+			// Non-default drivers require setting the migratable bit.
+			if driver != "vfio-pci" {
+				pfPath, err := os.Readlink(fmt.Sprintf("/sys/class/net/%s/device", vfParent))
+				if err != nil {
+					return vfPCIDev, 0, fmt.Errorf("Failed looking up PF device %q: %w", vfParent, err)
+				}
+
+				ports, err := netlink.DevLinkGetPortList("pci", filepath.Base(pfPath))
+				if err != nil {
+					return vfPCIDev, 0, fmt.Errorf("Failed listing devlink ports of PF %q: %w", vfParent, err)
+				}
+
+				// VF ports only show up in switchdev mode, which live migration requires.
+				var port *netlink.DevlinkPort
+				for _, candidate := range ports {
+					if candidate.VfNumber != nil && int(*candidate.VfNumber) == vfID {
+						port = candidate
+						break
+					}
+				}
+
+				if port == nil {
+					return vfPCIDev, 0, fmt.Errorf("VF device %q has no devlink port, the PF must be in switchdev mode", vfPCIDev.SlotName)
+				}
+
+				if !port.Fn.MigratableSupported {
+					return vfPCIDev, 0, fmt.Errorf("VF device %q is not live-migratable", vfPCIDev.SlotName)
+				}
+
+				volatile["last_state.migratable"] = strconv.FormatBool(port.Fn.Migratable)
+				if !port.Fn.Migratable {
+					err = netlink.DevlinkPortFnSet(port.BusName, port.DeviceName, port.PortIndex, netlink.DevlinkPortFnSetAttrs{
+						FnAttrs:         netlink.DevlinkPortFn{Migratable: true},
+						MigratableValid: true,
+					})
+					if err != nil {
+						return vfPCIDev, 0, fmt.Errorf("Failed making VF device %q live-migratable: %w", vfPCIDev.SlotName, err)
+					}
+
+					reverter.Add(func() {
+						_ = netlink.DevlinkPortFnSet(port.BusName, port.DeviceName, port.PortIndex, netlink.DevlinkPortFnSetAttrs{MigratableValid: true})
+					})
+				}
+			}
+
+			// Register VF device with a VFIO driver so it can be passed to VM.
+			err = pcidev.DeviceDriverOverride(vfPCIDev, driver)
 			if err != nil {
 				return vfPCIDev, 0, fmt.Errorf("Failed overriding driver for VF device %q: %w", vfPCIDev.SlotName, err)
 			}
@@ -847,6 +1628,14 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 		volatile["last_state.pci.driver"] = vfPCIDev.Driver
 	}
 
+	// Bring the representor up.
+	if representor != nil && util.IsFalse(volatile["last_state.representor.up"]) {
+		err = netlink.LinkSetUp(representor)
+		if err != nil {
+			return vfPCIDev, 0, err
+		}
+	}
+
 	reverter.Success()
 
 	return vfPCIDev, pciIOMMUGroup, nil
@@ -854,6 +1643,7 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 
 // networkSRIOVRestoreVF restores SR-IOV VF device settings on parent PF and on VF NIC. Used when removing a VF NIC
 // from an instance. Use volatile data that was stored when the device was first added with networkSRIOVSetupVF().
+// If switchdev is in use, this additionally restores the VF representor.
 // The useSpoofCheck argument controls whether to use the spoof check feature for the VF on the parent device.
 func networkSRIOVRestoreVF(d deviceCommon, useSpoofCheck bool, volatile map[string]string) error {
 	// Retrieve parent interface from config or volatile.
@@ -884,7 +1674,7 @@ func networkSRIOVRestoreVF(d deviceCommon, useSpoofCheck bool, volatile map[stri
 
 	if d.inst.Type() == instancetype.VM {
 		// Before we bind the device back to the host, ensure we restore the original driver info as it
-		// should be currently set to vfio-pci.
+		// should be currently set to a VFIO one.
 		err = pcidev.DeviceSetDriverOverride(vfPCIDev, volatile["last_state.pci.driver"])
 		if err != nil {
 			return err
@@ -895,12 +1685,44 @@ func networkSRIOVRestoreVF(d deviceCommon, useSpoofCheck bool, volatile map[stri
 	// The OS won't let an already bound device be bound again so is safe to call twice.
 	reverter.Add(func() { _ = pcidev.DeviceProbe(vfPCIDev) })
 
-	// Reset VF VLAN if specified
-	if volatile["last_state.vf.vlan"] != "" {
-		link := &ip.Link{Name: parent}
-		err := link.SetVfVlan(volatile["last_state.vf.id"], volatile["last_state.vf.vlan"])
+	representorPort := volatile["last_state.representor"]
+	var representor netlink.Link
+	if representorPort != "" {
+		representor, err = netlink.LinkByName(representorPort)
 		if err != nil {
 			return err
+		}
+
+		// First, bring the representor down.
+		err = netlink.LinkSetDown(representor)
+		if err != nil {
+			return err
+		}
+
+		// Reset the MTU.
+		mtu, err := strconv.Atoi(volatile["last_state.representor.mtu"])
+		if err != nil {
+			return err
+		}
+
+		err = netlink.LinkSetMTU(representor, mtu)
+		if err != nil {
+			return fmt.Errorf("Failed resetting MTU on representor %q: %w", representorPort, err)
+		}
+
+		// Reset VLANs.
+		err = networkSRIOVRestoreRepresentorVLANs(representor, volatile["last_state.representor.pvid"], volatile["last_state.representor.untagged"], volatile["last_state.representor.tagged"])
+		if err != nil {
+			return fmt.Errorf("Failed restoring VLANs on representor %q: %w", representorPort, err)
+		}
+	} else {
+		// Reset VF VLAN if specified
+		if volatile["last_state.vf.vlan"] != "" {
+			link := &ip.Link{Name: parent}
+			err := link.SetVfVlan(volatile["last_state.vf.id"], volatile["last_state.vf.vlan"])
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -924,6 +1746,47 @@ func networkSRIOVRestoreVF(d deviceCommon, useSpoofCheck bool, volatile map[stri
 		}
 	}
 
+	// Reset VF trusted if specified.
+	if volatile["last_state.vf.trusted"] != "" {
+		mode := util.IsTrue(volatile["last_state.vf.trusted"])
+		link := &ip.Link{Name: parent}
+		err := link.SetVfTrusted(volatile["last_state.vf.id"], mode)
+		if err != nil && d.config["security.trusted"] != "" {
+			return err
+		}
+	}
+
+	// Reset migratable bit.
+	if util.IsFalse(volatile["last_state.migratable"]) {
+		pfPath, err := os.Readlink(fmt.Sprintf("/sys/class/net/%s/device", parent))
+		if err != nil {
+			return fmt.Errorf("Failed looking up PF device %q: %w", parent, err)
+		}
+
+		ports, err := netlink.DevLinkGetPortList("pci", filepath.Base(pfPath))
+		if err != nil {
+			return fmt.Errorf("Failed listing devlink ports of PF %q: %w", parent, err)
+		}
+
+		vfID, err := strconv.Atoi(volatile["last_state.vf.id"])
+		if err != nil {
+			return fmt.Errorf("Failed parsing VF index %q: %w", volatile["last_state.vf.id"], err)
+		}
+
+		for _, port := range ports {
+			if port.VfNumber == nil || int(*port.VfNumber) != vfID {
+				continue
+			}
+
+			err = netlink.DevlinkPortFnSet(port.BusName, port.DeviceName, port.PortIndex, netlink.DevlinkPortFnSetAttrs{MigratableValid: true})
+			if err != nil {
+				return fmt.Errorf("Failed resetting VF live migration bit: %w", err)
+			}
+
+			break
+		}
+	}
+
 	// Bind VF device onto the host so that the settings will take effect.
 	err = networkPCIBindWaitInterface(vfPCIDev, volatile["host_name"])
 	if err != nil {
@@ -934,6 +1797,14 @@ func networkSRIOVRestoreVF(d deviceCommon, useSpoofCheck bool, volatile map[stri
 	err = networkRestorePhysicalNIC(volatile["host_name"], volatile)
 	if err != nil {
 		return err
+	}
+
+	// Restore the representor’s link state.
+	if representor != nil && util.IsTrue(volatile["last_state.representor.up"]) {
+		err = netlink.LinkSetUp(representor)
+		if err != nil {
+			return err
+		}
 	}
 
 	reverter.Success()
@@ -980,7 +1851,7 @@ func networkPCIBindWaitInterface(pciDev pcidev.Device, ifName string) error {
 
 // networkSRIOVSetupContainerVFNIC configures the VF NIC interface ready for moving into container.
 // It configures the MAC address and MTU, then brings the interface up.
-func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) error {
+func networkSRIOVSetupContainerVFNIC(hostName string, macPattern string, config map[string]string) error {
 	// Set the MAC address.
 	if config["hwaddr"] != "" {
 		hwaddr, err := net.ParseMAC(config["hwaddr"])
@@ -988,8 +1859,18 @@ func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) 
 			return fmt.Errorf("Failed parsing MAC address %q: %w", config["hwaddr"], err)
 		}
 
+		// Retry a few times as some vendors take a little while to initialize.
 		link := &ip.Link{Name: hostName}
-		err = link.SetAddress(hwaddr)
+
+		for range 10 {
+			err = link.SetAddress(hwaddr)
+			if err == nil {
+				break
+			}
+
+			time.Sleep(500 * time.Millisecond)
+		}
+
 		if err != nil {
 			return fmt.Errorf("Failed setting MAC address %q on %q: %w", config["hwaddr"], hostName, err)
 		}
@@ -1033,7 +1914,7 @@ func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) 
 		}
 
 		// Try using a random MAC address and bringing interface up.
-		randMAC, err := instance.DeviceNextInterfaceHWAddr()
+		randMAC, err := instance.DeviceNextInterfaceHWAddr(macPattern)
 		if err != nil {
 			return fmt.Errorf("Failed generating random MAC for VF %q: %w", hostName, err)
 		}
@@ -1058,7 +1939,7 @@ func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) 
 	return nil
 }
 
-// isIPAvailable checks if address responds to ARP/NDP neighbour probe on the parentInterface.
+// isIPAvailable checks if address responds to ARP/NDP neighbor probe on the parentInterface.
 // Returns true if IP is in use.
 func isIPAvailable(ctx context.Context, address net.IP, parentInterface string) (bool, error) {
 	deadline, ok := ctx.Deadline()
@@ -1091,12 +1972,16 @@ func isIPAvailable(ctx context.Context, address net.IP, parentInterface string) 
 		return false, err
 	}
 
-	conn, _, err := ndp.Listen(networkInterface, ndp.LinkLocal)
+	// Bind by interface index, the name to index cache of the net package can be stale for up to a minute.
+	indexedInterface := *networkInterface
+	indexedInterface.Name = strconv.Itoa(networkInterface.Index)
+
+	conn, _, err := ndp.Listen(&indexedInterface, ndp.LinkLocal)
 	if err != nil {
 		return false, err
 	}
 
-	defer func() { _ = conn.Close() }()
+	defer logger.WarnOnError(conn.Close, "Failed to close connection")
 
 	netipAddr, ok := netip.AddrFromSlice(address)
 	if !ok {
@@ -1108,12 +1993,12 @@ func isIPAvailable(ctx context.Context, address net.IP, parentInterface string) 
 		return false, err
 	}
 
-	neighbourSolicitationMessage := &ndp.NeighborSolicitation{
+	neighborSolicitationMessage := &ndp.NeighborSolicitation{
 		TargetAddress: netipAddr,
 	}
 
 	_ = conn.SetDeadline(deadline)
-	err = conn.WriteTo(neighbourSolicitationMessage, nil, solicitedNodeMulticast)
+	err = conn.WriteTo(neighborSolicitationMessage, nil, solicitedNodeMulticast)
 	if err != nil {
 		return false, err
 	}
@@ -1129,13 +2014,16 @@ func isIPAvailable(ctx context.Context, address net.IP, parentInterface string) 
 		return false, err
 	}
 
-	neighbourAdvertisement, ok := msg.(*ndp.NeighborAdvertisement)
-	if ok && neighbourAdvertisement.TargetAddress == netipAddr {
+	neighborAdvertisement, ok := msg.(*ndp.NeighborAdvertisement)
+	if ok && neighborAdvertisement.TargetAddress == netipAddr {
 		return true, nil
 	}
 
 	return false, nil
 }
+
+// networkVLANListMax bounds a VLAN list to the number of VLAN IDs.
+const networkVLANListMax = 4095
 
 // networkVLANListExpand takes in a list of raw VLAN values (string) that includes
 // different VLAN formats ("number" and "start-end") and convert them into a list of
@@ -1146,6 +2034,11 @@ func networkVLANListExpand(rawVLANValues []string) ([]int, error) {
 		start, count, err := validate.ParseNetworkVLANRange(vlan)
 		if err != nil {
 			return nil, err
+		}
+
+		// There are only so many VLAN IDs.
+		if len(networkVLANList)+count > networkVLANListMax {
+			return nil, fmt.Errorf("Too many VLAN IDs (maximum is %d)", networkVLANListMax)
 		}
 
 		for i := start; i < start+count; i++ {
@@ -1171,7 +2064,7 @@ func pingOverIfaceByName(deadline time.Time, address net.IP, parentInterface str
 		return err
 	}
 
-	defer func() { _ = c.Close() }()
+	defer logger.WarnOnError(c.Close, "Failed to close connection")
 
 	// Honour the caller’s deadline.
 	_ = c.SetDeadline(deadline)
@@ -1189,4 +2082,115 @@ func pingOverIfaceByName(deadline time.Time, address net.IP, parentInterface str
 	}
 
 	return nil
+}
+
+func networkSRIOVSaveRepresentorVLANs(representor netlink.Link) (string, string, string, error) {
+	vlans, err := networkBridgeVLANList()
+	if err != nil {
+		return "", "", "", err
+	}
+
+	entries := vlans[int32(representor.Attrs().Index)]
+	var pvid string
+	var untagged []string
+	var tagged []string
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		atom := strconv.FormatUint(uint64(entry.Vid), 10)
+		isRange := false
+		if entry.Flags&nl.BRIDGE_VLAN_INFO_RANGE_BEGIN != 0 {
+			isRange = true
+			i++
+			if i >= len(entries) || entries[i].Flags&nl.BRIDGE_VLAN_INFO_RANGE_END == 0 || entries[i].Vid <= entry.Vid {
+				return "", "", "", errors.New("Invalid bridge VLAN range")
+			}
+
+			atom = fmt.Sprintf("%s-%d", atom, entries[i].Vid)
+		} else if entry.Flags&nl.BRIDGE_VLAN_INFO_RANGE_END != 0 {
+			return "", "", "", errors.New("Unexpected bridge VLAN end marker")
+		}
+
+		if entry.PortVID() {
+			if isRange || pvid != "" {
+				return "", "", "", errors.New("Invalid PVID")
+			}
+
+			pvid = atom
+		}
+
+		if entry.EngressUntag() {
+			untagged = append(untagged, atom)
+		} else {
+			tagged = append(tagged, atom)
+		}
+	}
+
+	return pvid, strings.Join(untagged, ","), strings.Join(tagged, ","), nil
+}
+
+func networkParseVLAN(vlan string) (uint16, error) {
+	vid, err := strconv.ParseUint(vlan, 10, 16)
+	if err != nil || vid < 1 || vid > 4094 {
+		return 0, fmt.Errorf("Invalid VLAN: %s", vlan)
+	}
+
+	return uint16(vid), nil
+}
+
+func networkSRIOVRestoreRepresentorVLANAtom(representor netlink.Link, pvid string, atom string, untagged bool) error {
+	start, end, isRange := strings.Cut(atom, "-")
+	startVLAN, err := networkParseVLAN(start)
+	if err != nil {
+		return err
+	}
+
+	if isRange {
+		var endVLAN uint16
+		endVLAN, err = networkParseVLAN(end)
+		if err != nil {
+			return err
+		}
+
+		err = netlink.BridgeVlanAddRange(representor, startVLAN, endVLAN, false, untagged, false, true)
+	} else {
+		err = netlink.BridgeVlanAdd(representor, startVLAN, start == pvid, untagged, false, true)
+	}
+
+	return err
+}
+
+func networkSRIOVRestoreRepresentorVLANs(representor netlink.Link, pvid string, untagged string, tagged string) error {
+	err := netlink.BridgeVlanDelRange(representor, 1, 4094, false, false, false, true)
+	if err != nil {
+		return err
+	}
+
+	if untagged != "" {
+		for _, atom := range strings.Split(untagged, ",") {
+			err = networkSRIOVRestoreRepresentorVLANAtom(representor, pvid, atom, true)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if tagged != "" {
+		for _, atom := range strings.Split(tagged, ",") {
+			err = networkSRIOVRestoreRepresentorVLANAtom(representor, pvid, atom, false)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func networkSRIOVSetRepresentorVLAN(representor netlink.Link, vlan uint16) error {
+	err := netlink.BridgeVlanDelRange(representor, 1, 4094, false, false, false, true)
+	if err != nil {
+		return err
+	}
+
+	return netlink.BridgeVlanAdd(representor, vlan, true, true, false, true)
 }

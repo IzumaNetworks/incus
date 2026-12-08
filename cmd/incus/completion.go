@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 func (g *cmdGlobal) cmpClusterGroupNames(toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -265,7 +265,16 @@ func (g *cmdGlobal) cmpImageFingerprintsFromRemote(toComplete string, remote str
 
 func (g *cmdGlobal) cmpInstanceAllKeys() ([]string, cobra.ShellCompDirective) {
 	keys := []string{}
+
 	for k := range instance.InstanceConfigKeysAny {
+		keys = append(keys, k)
+	}
+
+	for k := range instance.InstanceConfigKeysContainer {
+		keys = append(keys, k)
+	}
+
+	for k := range instance.InstanceConfigKeysVM {
 		keys = append(keys, k)
 	}
 
@@ -382,7 +391,7 @@ func (g *cmdGlobal) cmpInstancesAndSnapshots(toComplete string) ([]string, cobra
 		resource := resources[0]
 
 		if strings.Contains(resource.name, instance.SnapshotDelimiter) {
-			instName := strings.SplitN(resource.name, instance.SnapshotDelimiter, 2)[0]
+			instName, _, _ := strings.Cut(resource.name, instance.SnapshotDelimiter)
 			snapshots, _ := resource.server.GetInstanceSnapshotNames(instName)
 			for _, snapshot := range snapshots {
 				results = append(results, fmt.Sprintf("%s/%s", instName, snapshot))
@@ -1036,6 +1045,36 @@ func (g *cmdGlobal) cmpProjects(toComplete string) ([]string, cobra.ShellCompDir
 	return results, cmpDirectives
 }
 
+// cmpProjectNames provides bare project names from the remote found in remoteArg (a positional argument), defaulting to the default remote.
+func (g *cmdGlobal) cmpProjectNames(remoteArg string) ([]string, cobra.ShellCompDirective) {
+	remote, _, err := g.conf.ParseRemote(remoteArg)
+	if err != nil {
+		remote = g.conf.DefaultRemote
+	}
+
+	server, err := g.conf.GetInstanceServer(remote)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveError
+	}
+
+	projects, err := server.GetProjectNames()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveError
+	}
+
+	return projects, cobra.ShellCompDirectiveNoFileComp
+}
+
+// cmpTargetProjectNames provides project names for --target-project, using the remote of the last positional argument (the destination when typed).
+func (g *cmdGlobal) cmpTargetProjectNames(args []string) ([]string, cobra.ShellCompDirective) {
+	remoteArg := ""
+	if len(args) > 0 {
+		remoteArg = args[len(args)-1]
+	}
+
+	return g.cmpProjectNames(remoteArg)
+}
+
 func (g *cmdGlobal) cmpRemotes(toComplete string, includeAll bool) ([]string, cobra.ShellCompDirective) {
 	results := []string{}
 
@@ -1114,7 +1153,7 @@ func (g *cmdGlobal) cmpStoragePoolWithVolume(toComplete string) ([]string, cobra
 		return results, cobra.ShellCompDirectiveNoSpace
 	}
 
-	pool := strings.Split(toComplete, "/")[0]
+	pool, _, _ := strings.Cut(toComplete, "/")
 	volumes, compdir := g.cmpStoragePoolVolumes(pool)
 	if compdir == cobra.ShellCompDirectiveError {
 		return nil, compdir
@@ -1257,6 +1296,31 @@ func (g *cmdGlobal) cmpStoragePoolVolumeProfiles(poolName string, volumeName str
 	}
 
 	return results, cobra.ShellCompDirectiveNoFileComp
+}
+
+func (g *cmdGlobal) cmpStoragePoolVolumeBitmaps(poolName string, volumeName string) ([]string, cobra.ShellCompDirective) {
+	// Parse remote
+	resources, err := g.parseServers(poolName)
+	if err != nil || len(resources) == 0 {
+		return nil, cobra.ShellCompDirectiveError
+	}
+
+	resource := resources[0]
+	client := resource.server
+
+	pool := poolName
+	if strings.Contains(poolName, ":") {
+		pool = strings.Split(poolName, ":")[1]
+	}
+
+	volName, volType := parseVolume("custom", volumeName)
+
+	bitmaps, err := client.GetStorageVolumeBitmapNames(pool, volType, volName)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveError
+	}
+
+	return bitmaps, cobra.ShellCompDirectiveNoFileComp
 }
 
 func (g *cmdGlobal) cmpStoragePoolVolumeSnapshots(poolName string, volumeName string) ([]string, cobra.ShellCompDirective) {

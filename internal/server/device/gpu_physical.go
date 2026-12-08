@@ -12,13 +12,13 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	pcidev "github.com/lxc/incus/v6/internal/server/device/pci"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const gpuDRIDevPath = "/dev/dri"
@@ -35,7 +35,7 @@ type gpuPhysical struct {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *gpuPhysical) validateConfig(instConf instance.ConfigReader) error {
+func (d *gpuPhysical) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -101,7 +101,29 @@ func (d *gpuPhysical) validateConfig(instConf instance.ConfigReader) error {
 		optionalFields = append(optionalFields, "uid", "gid", "mode")
 	}
 
-	err := d.config.Validate(gpuValidationRules(nil, optionalFields))
+	if instConf.Type() == instancetype.VM || instConf.Type() == instancetype.Any {
+		// gendoc:generate(entity=devices, group=gpu_physical, key=nvidia.clique)
+		//
+		// ---
+		//  type: int
+		//  required: no
+		//  shortdesc: NVIDIA GPUDirect P2P clique ID (0 to 15) shared by GPUs allowed to DMA to each other (VM only)
+		optionalFields = append(optionalFields, "nvidia.clique")
+	}
+
+	rules := gpuValidationRules(nil, optionalFields)
+
+	if instConf.Type() == instancetype.VM || instConf.Type() == instancetype.Any {
+		// gendoc:generate(entity=devices, group=gpu_physical, key=rebar.<N>.size)
+		//
+		// ---
+		//  type: string
+		//  required: no
+		//  shortdesc: Size to set resizable BAR `N` to before passing the GPU to the VM, for example `8GiB` (VM only)
+		rebarValidationRules(rules)
+	}
+
+	err := d.config.Validate(rules)
 	if err != nil {
 		return err
 	}
@@ -226,6 +248,17 @@ func (d *gpuPhysical) startContainer() (*deviceConfig.RunConfig, error) {
 			if err != nil {
 				return nil, err
 			}
+
+			if util.IsTrue(d.inst.ExpandedConfig()["nvidia.runtime"]) {
+				if gpu.Nvidia.UUID == "" {
+					return nil, fmt.Errorf("NVIDIA GPU %q is missing its UUID", gpu.PCIAddress)
+				}
+
+				runConf.GPUDevice = append(runConf.GPUDevice, deviceConfig.RunConfigItem{
+					Key:   GPUNvidiaDeviceKey,
+					Value: gpu.Nvidia.UUID,
+				})
+			}
 		}
 	}
 
@@ -322,6 +355,12 @@ func (d *gpuPhysical) startVM() (*deviceConfig.RunConfig, error) {
 	saveData["last_state.pci.slot.name"] = pciDev.SlotName
 	saveData["last_state.pci.driver"] = pciDev.Driver
 
+	// Apply any requested BAR sizes while the device can still be unbound.
+	err = rebarApply(pciDev, d.config, saveData)
+	if err != nil {
+		return nil, err
+	}
+
 	err = d.pciDeviceDriverOverrideIOMMU(pciDev, "vfio-pci", false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to override IOMMU group driver: %w", err)
@@ -332,6 +371,10 @@ func (d *gpuPhysical) startVM() (*deviceConfig.RunConfig, error) {
 			{Key: "devName", Value: d.name},
 			{Key: "pciSlotName", Value: saveData["last_state.pci.slot.name"]},
 		}...)
+
+	if d.config["nvidia.clique"] != "" {
+		runConf.GPUDevice = append(runConf.GPUDevice, deviceConfig.RunConfigItem{Key: "clique", Value: d.config["nvidia.clique"]})
+	}
 
 	err = d.volatileSet(saveData)
 	if err != nil {
@@ -412,15 +455,18 @@ func (d *gpuPhysical) Stop() (*deviceConfig.RunConfig, error) {
 
 // postStop is run after the device is removed from the instance.
 func (d *gpuPhysical) postStop() error {
+	v := d.volatileGet()
+
 	defer func() {
-		_ = d.volatileSet(map[string]string{
+		reset := map[string]string{
 			"last_state.pci.slot.name": "",
 			"last_state.pci.driver":    "",
 			"vgpu.uuid":                "",
-		})
-	}()
+		}
 
-	v := d.volatileGet()
+		rebarVolatileReset(reset)
+		_ = d.volatileSet(reset)
+	}()
 
 	if d.inst.Type() == instancetype.Container {
 		// Remove host files for this device.
@@ -437,7 +483,13 @@ func (d *gpuPhysical) postStop() error {
 			SlotName: v["last_state.pci.slot.name"],
 		}
 
-		err := d.pciDeviceDriverOverrideIOMMU(pciDev, v["last_state.pci.driver"], true)
+		// Put the BARs back to their original sizes while the device is unbound.
+		err := rebarRestore(pciDev, v)
+		if err != nil {
+			return err
+		}
+
+		err = d.pciDeviceDriverOverrideIOMMU(pciDev, v["last_state.pci.driver"], true)
 		if err != nil {
 			return err
 		}

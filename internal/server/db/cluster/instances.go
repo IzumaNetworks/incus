@@ -7,10 +7,10 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/osarch"
+	"github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
 // Code generation directives.
@@ -76,22 +76,29 @@ type InstanceFilter struct {
 	Type    *instancetype.Type
 }
 
-// ToAPI converts the database Instance to API type.
-func (i *Instance) ToAPI(ctx context.Context, tx *sql.Tx, instanceDevices map[int][]Device, profileConfigs map[int]map[string]string, profileDevices map[int][]Device) (*api.Instance, error) {
-	profiles, err := GetInstanceProfiles(ctx, tx, i.ID)
-	if err != nil {
-		return nil, err
+// ToAPI converts the database Instance to API type, the maps hold prefetched data and may be nil.
+func (i *Instance) ToAPI(ctx context.Context, tx *sql.Tx, instanceConfigs map[int]map[string]string, instanceDevices map[int][]Device, instanceProfiles map[int][]Profile, profileConfigs map[int]map[string]string, profileDevices map[int][]Device) (*api.Instance, error) {
+	var err error
+	var profiles []Profile
+
+	if instanceProfiles != nil {
+		profiles = instanceProfiles[i.ID]
+	} else {
+		profiles, err = GetInstanceProfiles(ctx, tx, i.ID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if profileConfigs == nil {
-		profileConfigs, err = GetAllProfileConfigs(ctx, tx)
+		profileConfigs, err = GetReferencedProfileConfigs(ctx, tx, profiles)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if profileDevices == nil {
-		profileDevices, err = GetAllProfileDevices(ctx, tx)
+		profileDevices, err = GetReferencedProfileDevices(ctx, tx, profiles)
 		if err != nil {
 			return nil, err
 		}
@@ -126,12 +133,20 @@ func (i *Instance) ToAPI(ctx context.Context, tx *sql.Tx, instanceDevices map[in
 	apiDevices := DevicesToAPI(devices)
 	expandedDevices := ExpandInstanceDevices(config.NewDevices(apiDevices), apiProfiles)
 
-	config, err := GetInstanceConfig(ctx, tx, i.ID)
-	if err != nil {
-		return nil, err
+	var instanceConfig map[string]string
+	if instanceConfigs != nil {
+		instanceConfig = instanceConfigs[i.ID]
+		if instanceConfig == nil {
+			instanceConfig = map[string]string{}
+		}
+	} else {
+		instanceConfig, err = GetInstanceConfig(ctx, tx, i.ID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	expandedConfig := ExpandInstanceConfig(config, apiProfiles)
+	expandedConfig := ExpandInstanceConfig(instanceConfig, apiProfiles)
 
 	archName, err := osarch.ArchitectureName(i.Architecture)
 	if err != nil {
@@ -141,7 +156,7 @@ func (i *Instance) ToAPI(ctx context.Context, tx *sql.Tx, instanceDevices map[in
 	return &api.Instance{
 		InstancePut: api.InstancePut{
 			Architecture: archName,
-			Config:       config,
+			Config:       instanceConfig,
 			Devices:      apiDevices,
 			Ephemeral:    i.Ephemeral,
 			Profiles:     profileNames,

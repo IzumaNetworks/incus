@@ -1,18 +1,27 @@
 package main
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	config "github.com/lxc/incus/v6/shared/cliconfig"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	config "github.com/lxc/incus/v7/shared/cliconfig"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/uefi"
 )
 
 // Start.
@@ -21,16 +30,16 @@ type cmdStart struct {
 	action *cmdAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStart) Command() *cobra.Command {
+var cmdActionUsage = u.Usage{u.Either(u.Instance.Remote().List(1), u.Sequence(u.Flag("all"), u.RemoteColon.List(0)))}
+
+func (c *cmdStart) command() *cobra.Command {
 	cmdAction := cmdAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command("start")
-	cmd.Use = usage("start", i18n.G("[<remote>:]<instance> [[<remote>:]<instance>...]"))
+	cmd := c.action.command("start")
+	cmd.Use = cli.U("start", cmdActionUsage...)
 	cmd.Short = i18n.G("Start instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Start instances`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Start instances`))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpInstances(toComplete)
@@ -45,16 +54,14 @@ type cmdPause struct {
 	action *cmdAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdPause) Command() *cobra.Command {
+func (c *cmdPause) command() *cobra.Command {
 	cmdAction := cmdAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command("pause")
-	cmd.Use = usage("pause", i18n.G("[<remote>:]<instance> [[<remote>:]<instance>...]"))
+	cmd := c.action.command("pause")
+	cmd.Use = cli.U("pause", cmdActionUsage...)
 	cmd.Short = i18n.G("Pause instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Pause instances`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Pause instances`))
 	cmd.Aliases = []string{"freeze"}
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -70,16 +77,14 @@ type cmdResume struct {
 	action *cmdAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdResume) Command() *cobra.Command {
+func (c *cmdResume) command() *cobra.Command {
 	cmdAction := cmdAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command("resume")
-	cmd.Use = usage("resume", i18n.G("[<remote>:]<instance> [[<remote>:]<instance>...]"))
+	cmd := c.action.command("resume")
+	cmd.Use = cli.U("resume", cmdActionUsage...)
 	cmd.Short = i18n.G("Resume instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Resume instances`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Resume instances`))
 	cmd.Aliases = []string{"unfreeze"}
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -95,16 +100,14 @@ type cmdRestart struct {
 	action *cmdAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdRestart) Command() *cobra.Command {
+func (c *cmdRestart) command() *cobra.Command {
 	cmdAction := cmdAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command("restart")
-	cmd.Use = usage("restart", i18n.G("[<remote>:]<instance> [[<remote>:]<instance>...]"))
+	cmd := c.action.command("restart")
+	cmd.Use = cli.U("restart", cmdActionUsage...)
 	cmd.Short = i18n.G("Restart instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Restart instances`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Restart instances`))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpInstances(toComplete)
@@ -119,16 +122,14 @@ type cmdStop struct {
 	action *cmdAction
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStop) Command() *cobra.Command {
+func (c *cmdStop) command() *cobra.Command {
 	cmdAction := cmdAction{global: c.global}
 	c.action = &cmdAction
 
-	cmd := c.action.Command("stop")
-	cmd.Use = usage("stop", i18n.G("[<remote>:]<instance> [[<remote>:]<instance>...]"))
+	cmd := c.action.command("stop")
+	cmd.Use = cli.U("stop", cmdActionUsage...)
 	cmd.Short = i18n.G("Stop instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Stop instances`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Stop instances`))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpInstances(toComplete)
@@ -140,36 +141,36 @@ func (c *cmdStop) Command() *cobra.Command {
 type cmdAction struct {
 	global *cmdGlobal
 
-	flagAll       bool
-	flagConsole   string
-	flagForce     bool
-	flagStateful  bool
-	flagStateless bool
-	flagTimeout   int
+	flagAll          bool
+	flagConsole      string
+	flagForce        bool
+	flagOverrideBoot string
+	flagStateful     bool
+	flagStateless    bool
+	flagTimeout      int
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdAction) Command(action string) *cobra.Command {
+func (c *cmdAction) command(action string) *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
-	cmd.Flags().BoolVar(&c.flagAll, "all", false, i18n.G("Run against all instances"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAll, "all|a", i18n.G("Run against all instances"))
 
 	switch action {
 	case "stop":
-		cmd.Flags().BoolVar(&c.flagStateful, "stateful", false, i18n.G("Store the instance state"))
+		cli.AddBoolFlag(cmd.Flags(), &c.flagStateful, "stateful", i18n.G("Store the instance state"))
 	case "start":
-		cmd.Flags().BoolVar(&c.flagStateless, "stateless", false, i18n.G("Ignore the instance state"))
+		cli.AddBoolFlag(cmd.Flags(), &c.flagStateless, "stateless", i18n.G("Ignore the instance state"))
+		cli.AddStringFlag(cmd.Flags(), &c.flagOverrideBoot, "override-boot", "", "ask", i18n.G("Attempt to boot a specific boot option (set to `ask` for an interactive choice)"))
 	}
 
 	if slices.Contains([]string{"start", "restart", "stop"}, action) {
-		cmd.Flags().StringVar(&c.flagConsole, "console", "", i18n.G("Immediately attach to the console")+"``")
-		cmd.Flags().Lookup("console").NoOptDefVal = "console"
+		cli.AddStringFlag(cmd.Flags(), &c.flagConsole, "console", "", "console", i18n.G("Immediately attach to the console"))
 	}
 
 	if slices.Contains([]string{"restart", "stop"}, action) {
-		cmd.Flags().BoolVarP(&c.flagForce, "force", "f", false, i18n.G("Force the instance to stop"))
-		cmd.Flags().IntVar(&c.flagTimeout, "timeout", -1, i18n.G("Time to wait for the instance to shutdown cleanly")+"``")
+		cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("Force the instance to stop"))
+		cli.AddIntFlag(cmd.Flags(), &c.flagTimeout, "timeout", i18n.G("Time in seconds to wait for the instance to shutdown cleanly (-1 for the server default of 600, 0 for a forced stop)"), -1)
 	}
 
 	return cmd
@@ -177,18 +178,7 @@ func (c *cmdAction) Command(action string) *cobra.Command {
 
 // doActionAll is a method of the cmdAction structure. It performs a specified action on all instances of a remote resource.
 // It ensures that flags and parameters are appropriately set, and handles any errors that may occur during the process.
-func (c *cmdAction) doActionAll(action string, resource remoteResource) error {
-	if resource.name != "" {
-		// both --all and instance name given.
-		return errors.New(i18n.G("Both --all and instance name given"))
-	}
-
-	remote := resource.remote
-	d, err := c.global.conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
-
+func (c *cmdAction) doActionAll(action string, d incus.InstanceServer) error {
 	// Pause is called freeze, resume is called unfreeze.
 	switch action {
 	case "pause":
@@ -238,7 +228,10 @@ func (c *cmdAction) doActionAll(action string, resource remoteResource) error {
 
 // doAction is a method of the cmdAction structure. It carries out a specified action on an instance,
 // using a given config and instance name. It manages state changes, flag checks, error handling and console attachment.
-func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string) error {
+func (c *cmdAction) doAction(action string, conf *config.Config, p *u.Parsed) error {
+	d := p.RemoteServer
+	instanceName := p.RemoteObject.String
+
 	state := false
 
 	// Pause is called freeze
@@ -260,22 +253,8 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 		return errors.New(i18n.G("--console can't be used while forcing instance shutdown"))
 	}
 
-	remote, name, err := conf.ParseRemote(nameArg)
-	if err != nil {
-		return err
-	}
-
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
-
-	if name == "" {
-		return fmt.Errorf(i18n.G("Must supply instance name for: ")+"\"%s\"", nameArg)
-	}
-
 	if action == "start" {
-		current, _, err := d.GetInstance(name)
+		current, _, err := d.GetInstance(instanceName)
 		if err != nil {
 			return err
 		}
@@ -283,11 +262,98 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 		// "start" for a frozen instance means "unfreeze"
 		if current.StatusCode == api.Frozen {
 			action = "unfreeze"
+			if c.flagOverrideBoot != "" {
+				return errors.New(i18n.G("--override-boot can't be used on frozen instances"))
+			}
 		}
 
 		// Always restore state (if present) unless asked not to
 		if action == "start" && current.Stateful && !c.flagStateless {
 			state = true
+		}
+
+		if c.flagOverrideBoot != "" {
+			// If the user has requested to set the next boot entry, load the available entries and select
+			// the relevant one.
+			bootNext := strings.ToUpper(c.flagOverrideBoot)
+			ask := bootNext == "ASK"
+			entry := uint16(0)
+			if !ask {
+				i, err := strconv.ParseUint(bootNext, 0, 16)
+				if err == nil {
+					entry = uint16(i)
+				} else {
+					var ok bool
+					bootNext, entry, ok = uefi.ParseBootXXXX(bootNext)
+					if !ok || bootNext != "BOOT" {
+						return errors.New(i18n.G("Cannot parse this --override-boot value"))
+					}
+				}
+			}
+
+			vars, err := d.GetInstanceNVRAMGUID(instanceName, uefi.EfiGlobalVariableGuid)
+			if err != nil {
+				return err
+			}
+
+			var bootOptions []uint16
+			data := [][]string{}
+			for name, v := range vars {
+				bootPrefix, i, ok := uefi.ParseBootXXXX(name)
+				if !ok || bootPrefix != "Boot" {
+					continue
+				}
+
+				bootOptions = append(bootOptions, i)
+				if ask {
+					// We received a JSON object unmarshalled as a map, so we convert it back to JSON to
+					// unmarshal it again into our desired type.
+					marshalled, err := json.Marshal(v.Data)
+					if err != nil {
+						// This shouldn’t happen.
+						return fmt.Errorf(i18n.G("Unable to parse %s as valid JSON"), name)
+					}
+
+					var boot uefi.Boot
+					err = json.Unmarshal(marshalled, &boot)
+					if err != nil || len(boot.DevicePaths) == 0 || len(boot.DevicePaths[0]) == 0 {
+						// This shouldn’t happen.
+						return fmt.Errorf(i18n.G("Unable to parse %s as a boot entry"), name)
+					}
+
+					data = append(data, []string{strconv.FormatUint(uint64(i), 10), boot.Description, boot.DevicePaths[0][0]})
+				}
+			}
+
+			if ask {
+				sort.Sort(cli.SortColumnsNaturally(data))
+				err = cli.RenderTable(os.Stdout, "table", []string{i18n.G("ID"), i18n.G("DESCRIPTION"), i18n.G("PATH")}, data, nil)
+				if err != nil {
+					return err
+				}
+
+				i, err := c.global.asker.AskInt(i18n.G("Select next boot entry: "), 0x0000, 0xffff, "", func(i int64) error {
+					if slices.Contains(bootOptions, uint16(i)) {
+						return nil
+					}
+
+					return fmt.Errorf(i18n.G("Unknown boot option %d"), i)
+				})
+				if err != nil {
+					return err
+				}
+
+				entry = uint16(i)
+			} else if !slices.Contains(bootOptions, entry) {
+				return fmt.Errorf(i18n.G("Unknown boot option %d"), entry)
+			}
+
+			b := make([]byte, 2)
+			binary.LittleEndian.PutUint16(b, entry)
+			err = d.UpdateRawInstanceNVRAMGUIDVar(instanceName, uefi.EfiGlobalVariableGuid, "BootNext", b, 7, 0)
+			if err != nil {
+				return fmt.Errorf(i18n.G("Failed setting BootNext: %w"), err)
+			}
 		}
 	}
 
@@ -298,7 +364,7 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 		Stateful: state,
 	}
 
-	op, err := d.UpdateInstanceState(name, req, "")
+	op, err := d.UpdateInstanceState(instanceName, req, "")
 	if err != nil {
 		return err
 	}
@@ -308,7 +374,8 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 		console := cmdConsole{}
 		console.global = c.global
 		console.flagType = c.flagConsole
-		return console.console(d, name)
+		console.withLog = c.flagConsole == "console"
+		return console.console(d, instanceName)
 	}
 
 	progress := cli.ProgressRenderer{
@@ -330,7 +397,7 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 			projectArg = " --project " + conf.ProjectOverride
 		}
 
-		return fmt.Errorf("%s\n"+i18n.G("Try `incus info --show-log %s%s` for more info"), err, nameArg, projectArg)
+		return fmt.Errorf("%s\n"+i18n.G("Try `incus info --show-log %s%s` for more info"), err, formatRemote(conf, p), projectArg)
 	}
 
 	progress.Done("")
@@ -340,11 +407,12 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 		console := cmdConsole{}
 		console.global = c.global
 		console.flagType = c.flagConsole
+		console.withLog = c.flagConsole == "console"
 
-		consoleErr := console.console(d, name)
+		consoleErr := console.console(d, instanceName)
 		if consoleErr != nil {
 			// Check if still running.
-			state, _, err := d.GetInstanceState(name)
+			state, _, err := d.GetInstanceState(instanceName)
 			if err != nil {
 				return err
 			}
@@ -354,73 +422,84 @@ func (c *cmdAction) doAction(action string, conf *config.Config, nameArg string)
 			}
 
 			console.flagShowLog = true
-			return console.console(d, name)
+			return console.console(d, instanceName)
 		}
 	}
 
 	return nil
 }
 
-// Run is a method of the cmdAction structure that implements the execution logic for the given Cobra command.
 // It handles actions on instances (single or all) and manages error handling, console flag restrictions, and batch operations.
-func (c *cmdAction) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
+func (c *cmdAction) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdActionUsage, cmd, args)
+	if err != nil {
+		return err
+	}
 
-	var names []string
+	action := cmd.Name()
+
+	type batchEntry struct {
+		parsed *u.Parsed
+		err    error
+	}
+
+	var batch []batchEntry
 	if c.flagAll {
-		// If no server passed, use current default.
-		if len(args) == 0 {
-			args = []string{fmt.Sprintf("%s:", conf.DefaultRemote)}
+		if parsed[0].BranchID != 1 {
+			return errors.New(i18n.G("Both --all and instance name given"))
 		}
 
-		// Get all the servers.
-		resources, err := c.global.parseServers(args...)
-		if err != nil {
-			return err
-		}
+		parsedRemotes := parsed[0].List[1].List
 
-		for _, resource := range resources {
-			// We don't allow instance names with --all.
-			if resource.name != "" {
-				return errors.New(i18n.G("Both --all and instance name given"))
+		// If no remote passed, use current default.
+		if len(parsedRemotes) == 0 {
+			p, err := u.ParseDefault(u.RemoteColonOpt, c.global.conf)
+			if err != nil {
+				return err
 			}
 
+			parsedRemotes = append(parsedRemotes, p)
+		}
+
+		for _, p := range parsedRemotes {
+			d := p.RemoteServer
+
 			// See if we can use the bulk API.
-			if resource.server.HasExtension("instance_bulk_state_change") {
-				err = c.doActionAll(cmd.Name(), resource)
+			if d.HasExtension("instance_bulk_state_change") {
+				err = c.doActionAll(action, d)
 				if err != nil {
-					return fmt.Errorf("%s: %w", resource.remote, err)
+					return fmt.Errorf("%s: %w", p.RemoteName, err)
 				}
 
 				continue
 			}
 
-			ctslist, err := resource.server.GetInstances(api.InstanceTypeAny)
+			instances, err := d.GetInstances(api.InstanceTypeAny)
 			if err != nil {
 				return err
 			}
 
-			for _, ct := range ctslist {
-				switch cmd.Name() {
+			for _, instance := range instances {
+				switch action {
 				case "start":
-					if ct.StatusCode == api.Running {
+					if instance.StatusCode == api.Running {
 						continue
 					}
 
 				case "stop":
-					if ct.StatusCode == api.Stopped {
+					if instance.StatusCode == api.Stopped {
 						continue
 					}
 				}
-				names = append(names, fmt.Sprintf("%s:%s", resource.remote, ct.Name))
+
+				reparsed := *p
+				reparsed.RemoteObject = u.ParseString(instance.Name)
+				batch = append(batch, batchEntry{&reparsed, nil})
 			}
 		}
 	} else {
-		names = args
-
-		if len(args) == 0 {
-			_ = cmd.Usage()
-			return nil
+		for _, p := range parsed[0].List {
+			batch = append(batch, batchEntry{p, nil})
 		}
 	}
 
@@ -429,37 +508,50 @@ func (c *cmdAction) Run(cmd *cobra.Command, args []string) error {
 			return errors.New(i18n.G("--console can't be used with --all"))
 		}
 
-		if len(names) != 1 {
+		if len(batch) > 1 {
 			return errors.New(i18n.G("--console only works with a single instance"))
 		}
 	}
 
+	if len(batch) > 1 && cmd.Flags().Changed("override-boot") {
+		return errors.New(i18n.G("--override-boot only works with a single instance"))
+	}
+
 	// Run the action for every listed instance
-	results := runBatch(names, func(name string) error { return c.doAction(cmd.Name(), conf, name) })
+	var wg sync.WaitGroup
+	wg.Add(len(batch))
+	for i := range batch {
+		go func(entry *batchEntry) {
+			defer wg.Done()
+			entry.err = c.doAction(action, c.global.conf, entry.parsed)
+		}(&batch[i])
+	}
+
+	wg.Wait()
 
 	// Single instance is easy
-	if len(results) == 1 {
-		return results[0].err
+	if len(batch) == 1 {
+		return batch[0].err
 	}
 
 	// Do fancier rendering for batches
 	success := true
 
-	for _, result := range results {
-		if result.err == nil {
+	for _, entry := range batch {
+		if entry.err == nil {
 			continue
 		}
 
 		success = false
-		msg := fmt.Sprintf(i18n.G("error: %v"), result.err)
-		for _, line := range strings.Split(msg, "\n") {
-			fmt.Fprintf(os.Stderr, "%s: %s\n", result.name, line)
+		msg := fmt.Sprintf(i18n.G("error: %v"), entry.err)
+		for line := range strings.SplitSeq(msg, "\n") {
+			fmt.Fprintf(os.Stderr, "%s: %s\n", formatRemote(c.global.conf, entry.parsed), line)
 		}
 	}
 
 	if !success {
 		fmt.Fprintln(os.Stderr, "")
-		return fmt.Errorf(i18n.G("Some instances failed to %s"), cmd.Name())
+		return fmt.Errorf(i18n.G("Some instances failed to %s"), action)
 	}
 
 	return nil

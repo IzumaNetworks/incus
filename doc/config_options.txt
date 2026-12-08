@@ -45,15 +45,16 @@ User keys can be used in search.
 ```{config:option} attached devices-disk
 :default: "`true`"
 :required: "no"
-:shortdesc: "Only for VMs: Whether the disk is attached or ejected"
+:shortdesc: "Only for VMs: Whether the disk is attached or ejected (only for custom ISO volumes)"
 :type: "bool"
 
 ```
 
 ```{config:option} boot.priority devices-disk
+:default: "`0`"
 :required: "no"
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
 
 ```
 
@@ -73,11 +74,36 @@ User keys can be used in search.
 
 ```
 
+```{config:option} dependent devices-disk
+:default: "`false`"
+:required: "no"
+:shortdesc: "Specifies if the disk is instance dependent"
+:type: "bool"
+A dependent disk ties a custom storage volume to the instance.
+The volume is snapshotted, restored, copied, moved, exported and deleted together with the instance.
+
+A dependent volume cannot be attached to another instance or snapshotted on its own.
+It cannot use `security.shared` or any `snapshots.*` option, and a volume that already has snapshots cannot be made dependent.
+
+When the instance moves to another cluster member, dependent volumes on shared storage are taken over rather than transferred.
+Live migration is not supported with dependent file system volumes.
+```
+
 ```{config:option} initial.* devices-disk
 :required: "no"
 :shortdesc: "Initial volume configuration for instance root disk devices"
 :type: "string"
+For root disk devices, this is used to override the storage pool's default volume
+configuration when creating the instance's root volume.
 
+For custom volumes, only `initial.uid`, `initial.gid`, `initial.mode` and
+`initial.copy` are accepted. The first three are used when auto-creating
+sub-directories inside the custom volume (when the `source` includes a sub-path
+that doesn't exist). `initial.copy` copies the container's existing content at
+`path` into the volume the first time it's used, if the volume is empty.
+
+`initial.uid`, `initial.gid` and `initial.mode` are also used to set the ownership
+and mode of the file system when the `source` is `tmpfs:` or `tmpfs-overlay:`.
 ```
 
 ```{config:option} io.bus devices-disk
@@ -108,7 +134,7 @@ to use `virtiofs` if possible (`migration.stateful` not set to `true` and host s
 :required: "no"
 :shortdesc: "Only for VMs: Override the caching mode for the device"
 :type: "string"
-This controls what bus a disk device should be attached to.
+This controls the caching mode used for the disk device.
 
 For block devices (disks), this is one of:
 - `none` (default)
@@ -123,27 +149,72 @@ For file systems (shared directories or custom volumes), this is one of:
 
 ```{config:option} limits.max devices-disk
 :required: "no"
-:shortdesc: "I/O limit in byte/s or IOPS for both read and write (same as setting both `limits.read` and `limits.write`)"
+:shortdesc: "I/O limit in byte/s and/or IOPS for both read and write (same as setting both `limits.read` and `limits.write`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.burst devices-disk
+:required: "no"
+:shortdesc: "I/O limit in byte/s and/or IOPS that both reads and writes may burst up to (same as setting both `limits.read.burst` and `limits.write.burst`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.burst.length devices-disk
+:default: "`1s`"
+:required: "no"
+:shortdesc: "How long the burst limits may be sustained for (same as setting both `limits.read.burst.length` and `limits.write.burst.length`)"
 :type: "string"
 
 ```
 
 ```{config:option} limits.read devices-disk
 :required: "no"
-:shortdesc: "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) or in IOPS (must be suffixed with `iops`) - see also {ref}`storage-configure-IO`"
+:shortdesc: "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) and/or in IOPS (must be suffixed with `iops`), comma separated when specifying both - see also {ref}`storage-configure-IO`"
+:type: "string"
+
+```
+
+```{config:option} limits.read.burst devices-disk
+:required: "no"
+:shortdesc: "I/O limit in byte/s and/or IOPS that reads may burst up to for `limits.read.burst.length` (only for virtual machines) - see also {ref}`storage-configure-IO`"
+:type: "string"
+
+```
+
+```{config:option} limits.read.burst.length devices-disk
+:default: "`1s`"
+:required: "no"
+:shortdesc: "How long `limits.read.burst` may be sustained for before falling back to the sustained limit"
 :type: "string"
 
 ```
 
 ```{config:option} limits.write devices-disk
 :required: "no"
-:shortdesc: "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) or in IOPS (must be suffixed with `iops`) - see also {ref}`storage-configure-IO`"
+:shortdesc: "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) and/or in IOPS (must be suffixed with `iops`), comma separated when specifying both - see also {ref}`storage-configure-IO`"
+:type: "string"
+
+```
+
+```{config:option} limits.write.burst devices-disk
+:required: "no"
+:shortdesc: "I/O limit in byte/s and/or IOPS that writes may burst up to for `limits.write.burst.length` (only for virtual machines) - see also {ref}`storage-configure-IO`"
+:type: "string"
+
+```
+
+```{config:option} limits.write.burst.length devices-disk
+:default: "`1s`"
+:required: "no"
+:shortdesc: "How long `limits.write.burst` may be sustained for before falling back to the sustained limit"
 :type: "string"
 
 ```
 
 ```{config:option} path devices-disk
-:required: "yes"
+:required: "for file system disks"
 :shortdesc: "Path inside the instance where the disk will be mounted (only for file system disk devices)"
 :type: "string"
 This controls which path inside the instance the disk should be mounted on.
@@ -151,6 +222,8 @@ This controls which path inside the instance the disk should be mounted on.
 With containers, this option supports mounting file system disk devices, and paths and single files within them.
 
 With VMs, this option supports mounting file system disk devices and paths within them. Mounting single files is not supported.
+
+The path is required for file system disks (`/` identifies the root disk). It cannot be set for block or ISO disks attached to VMs.
 ```
 
 ```{config:option} pool devices-disk
@@ -231,7 +304,7 @@ With VMs, this option supports mounting file system disk devices and paths withi
 :default: "``"
 :required: "no"
 :shortdesc: "Only for VMs: Set the disk World Wide Name (only supported on `virtio-scsi` bus)"
-:type: "bool"
+:type: "string"
 
 ```
 
@@ -317,6 +390,44 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```
 
 <!-- config group devices-gpu_mig end -->
+<!-- config group devices-gpu_native_context start -->
+```{config:option} blob.size devices-gpu_native_context
+:default: "2GiB"
+:required: "no"
+:shortdesc: "Size of the host-visible blob memory window for the `virtio-gpu` device"
+:type: "string"
+
+```
+
+```{config:option} id devices-gpu_native_context
+:required: "no"
+:shortdesc: "The DRM card ID of the GPU device"
+:type: "string"
+
+```
+
+```{config:option} pci devices-gpu_native_context
+:required: "no"
+:shortdesc: "The PCI address of the GPU device"
+:type: "string"
+
+```
+
+```{config:option} productid devices-gpu_native_context
+:required: "no"
+:shortdesc: "The product ID of the GPU device"
+:type: "string"
+
+```
+
+```{config:option} vendorid devices-gpu_native_context
+:required: "no"
+:shortdesc: "The vendor ID of the GPU device"
+:type: "string"
+
+```
+
+<!-- config group devices-gpu_native_context end -->
 <!-- config group devices-gpu_physical start -->
 ```{config:option} gid devices-gpu_physical
 :default: "0"
@@ -341,6 +452,13 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} nvidia.clique devices-gpu_physical
+:required: "no"
+:shortdesc: "NVIDIA GPUDirect P2P clique ID (0 to 15) shared by GPUs allowed to DMA to each other (VM only)"
+:type: "int"
+
+```
+
 ```{config:option} pci devices-gpu_physical
 :required: "no"
 :shortdesc: "The PCI address of the GPU device"
@@ -351,6 +469,13 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```{config:option} productid devices-gpu_physical
 :required: "no"
 :shortdesc: "The product ID of the GPU device"
+:type: "string"
+
+```
+
+```{config:option} rebar.<N>.size devices-gpu_physical
+:required: "no"
+:shortdesc: "Size to set resizable BAR `N` to before passing the GPU to the VM, for example `8GiB` (VM only)"
 :type: "string"
 
 ```
@@ -433,6 +558,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} node_guid devices-infiniband
+:defaultdesc: "kernel assigned"
+:required: "no"
+:shortdesc: "The node GUID to assign to the virtual function (8 bytes of hex separated by colons)"
+:type: "string"
+
+```
+
 ```{config:option} parent devices-infiniband
 :defaultdesc: "kernel assigned"
 :required: "no"
@@ -441,12 +574,37 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} port_guid devices-infiniband
+:defaultdesc: "kernel assigned"
+:required: "no"
+:shortdesc: "The port GUID to assign to the virtual function (8 bytes of hex separated by colons)"
+:type: "string"
+
+```
+
 <!-- config group devices-infiniband end -->
 <!-- config group devices-nic_bridged start -->
+```{config:option} attached devices-nic_bridged
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_bridged
+:default: "`skip`"
 :managed: "no"
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
+
+```
+
+```{config:option} connected devices-nic_bridged
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network"
+:type: "bool"
 
 ```
 
@@ -476,7 +634,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```{config:option} ipv4.address devices-nic_bridged
 :managed: "no"
-:shortdesc: "An IPv4 address to assign to the instance through DHCP (can be `none` to restrict all IPv4 traffic when `security.ipv4_filtering` is set)"
+:shortdesc: "An IPv4 address to assign to the instance through DHCP (can be `none` to disable DHCPv4 inside an OCI container and restrict all IPv4 traffic when `security.ipv4_filtering` is set, or a CIDR value to statically configure the address inside an OCI container)"
+:type: "string"
+
+```
+
+```{config:option} ipv4.gateway devices-nic_bridged
+:managed: "no"
+:shortdesc: "IPv4 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)"
 :type: "string"
 
 ```
@@ -497,7 +662,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```{config:option} ipv6.address devices-nic_bridged
 :managed: "no"
-:shortdesc: "An IPv6 address to assign to the instance through DHCP (can be `none` to restrict all IPv6 traffic when `security.ipv6_filtering` is set)"
+:shortdesc: "An IPv6 address to assign to the instance through DHCP (can be `none` to disable DHCPv6 and SLAAC inside an OCI container and restrict all IPv6 traffic when `security.ipv6_filtering` is set, or a CIDR value to statically configure the address inside an OCI container)"
+:type: "string"
+
+```
+
+```{config:option} ipv6.gateway devices-nic_bridged
+:managed: "no"
+:shortdesc: "IPv6 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)"
 :type: "string"
 
 ```
@@ -518,14 +690,42 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```{config:option} limits.egress devices-nic_bridged
 :managed: "no"
-:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.bucket devices-nic_bridged
+:managed: "no"
+:shortdesc: "Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.burst devices-nic_bridged
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`"
 :type: "string"
 
 ```
 
 ```{config:option} limits.ingress devices-nic_bridged
 :managed: "no"
-:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.bucket devices-nic_bridged
+:managed: "no"
+:shortdesc: "Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.burst devices-nic_bridged
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`"
 :type: "string"
 
 ```
@@ -533,6 +733,20 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```{config:option} limits.max devices-nic_bridged
 :managed: "no"
 :shortdesc: "I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.bucket devices-nic_bridged
+:managed: "no"
+:shortdesc: "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.burst devices-nic_bridged
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)"
 :type: "string"
 
 ```
@@ -570,6 +784,21 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```{config:option} parent devices-nic_bridged
 :managed: "yes"
 :shortdesc: "The name of the parent host device (required if specifying the `nictype` directly)"
+:type: "string"
+
+```
+
+```{config:option} queue.discipline devices-nic_bridged
+:managed: "no"
+:shortdesc: "The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set"
+:type: "string"
+
+```
+
+```{config:option} queue.discipline.attach devices-nic_bridged
+:default: "`queue`"
+:managed: "no"
+:shortdesc: "Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)"
 :type: "string"
 
 ```
@@ -659,6 +888,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} vlan.ingress devices-nic_bridged
+:managed: "no"
+:shortdesc: "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)"
+:type: "integer"
+Used for private VLANs where the instance sends on the secondary VLAN (`vlan`) and gets its return traffic on the ingress VLAN.
+Only supported on native Linux bridges.
+```
+
 ```{config:option} vlan.tagged devices-nic_bridged
 :managed: "no"
 :shortdesc: "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic"
@@ -668,6 +905,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_bridged end -->
 <!-- config group devices-nic_ipvlan start -->
+```{config:option} attached devices-nic_ipvlan
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} gvrp devices-nic_ipvlan
 :default: "false"
 :shortdesc: "Register VLAN using GARP VLAN Registration Protocol"
@@ -755,10 +1000,27 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_ipvlan end -->
 <!-- config group devices-nic_macvlan start -->
+```{config:option} attached devices-nic_macvlan
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_macvlan
+:default: "`skip`"
 :managed: "no"
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
+
+```
+
+```{config:option} connected devices-nic_macvlan
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network (VM only)"
+:type: "bool"
 
 ```
 
@@ -841,10 +1103,27 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} attached devices-nic_ovn
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_ovn
+:default: "`skip`"
 :managed: "no"
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
+
+```
+
+```{config:option} connected devices-nic_ovn
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network (requires `acceleration` set to `none`)"
+:type: "bool"
 
 ```
 
@@ -864,9 +1143,17 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} io.bus devices-nic_ovn
+:default: "`virtio`"
+:managed: "no"
+:shortdesc: "Override the bus for the device (can be `virtio` or `usb`, requires `acceleration` set to `none`) (VM only)"
+:type: "string"
+
+```
+
 ```{config:option} ipv4.address devices-nic_ovn
 :managed: "no"
-:shortdesc: "An IPv4 address to assign to the instance through DHCP, `none` can be used to disable IP allocation"
+:shortdesc: "An IPv4 address to assign to the instance through DHCP, `none` can be used to disable IP allocation (or a CIDR value to statically configure the address inside an OCI container)"
 :type: "string"
 
 ```
@@ -874,6 +1161,13 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```{config:option} ipv4.address.external devices-nic_ovn
 :managed: "no"
 :shortdesc: "Select a specific external address (typically from a network forward)"
+:type: "string"
+
+```
+
+```{config:option} ipv4.gateway devices-nic_ovn
+:managed: "no"
+:shortdesc: "IPv4 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)"
 :type: "string"
 
 ```
@@ -894,7 +1188,7 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```{config:option} ipv6.address devices-nic_ovn
 :managed: "no"
-:shortdesc: "An IPv6 address to assign to the instance through DHCP, `none` can be used to disable IP allocation"
+:shortdesc: "An IPv6 address to assign to the instance through DHCP, `none` can be used to disable IP allocation (or a CIDR value to statically configure the address inside an OCI container)"
 :type: "string"
 
 ```
@@ -902,6 +1196,13 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```{config:option} ipv6.address.external devices-nic_ovn
 :managed: "no"
 :shortdesc: "Select a specific external address (typically from a network forward)"
+:type: "string"
+
+```
+
+```{config:option} ipv6.gateway devices-nic_ovn
+:managed: "no"
+:shortdesc: "IPv6 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)"
 :type: "string"
 
 ```
@@ -917,6 +1218,56 @@ With VMs, this option supports mounting file system disk devices and paths withi
 :managed: "no"
 :shortdesc: "Comma-delimited list of IPv6 static routes to route to the NIC and publish on uplink network"
 :type: "string"
+
+```
+
+```{config:option} limits.egress devices-nic_ovn
+:managed: "no"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.bucket devices-nic_ovn
+:managed: "no"
+:shortdesc: "Amount of data in bit that outgoing traffic may send in excess of `limits.egress` (mutually exclusive with `limits.max.bucket`)"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress devices-nic_ovn
+:managed: "no"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.bucket devices-nic_ovn
+:managed: "no"
+:shortdesc: "Amount of data in bit that incoming traffic may send in excess of `limits.ingress` (mutually exclusive with `limits.max.bucket`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max devices-nic_ovn
+:managed: "no"
+:shortdesc: "I/O limit in bit/s for both incoming and outgoing traffic. (same as setting both limits.ingress and limits.egress / mutually exclusive with limits.ingress and limits.egress)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.bucket devices-nic_ovn
+:managed: "no"
+:shortdesc: "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket` / mutually exclusive with them)"
+:type: "string"
+
+```
+
+```{config:option} limits.priority devices-nic_ovn
+:default: "100"
+:managed: "no"
+:shortdesc: "The priority for outgoing traffic, to be used by the kernel queuing discipline to prioritize network packets"
+:type: "integer"
 
 ```
 
@@ -989,6 +1340,30 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} security.ipv4_filtering devices-nic_ovn
+:default: "false"
+:managed: "no"
+:shortdesc: "Prevent the instance from spoofing another instance's IPv4 address (enables `security.mac_filtering`)"
+:type: "bool"
+
+```
+
+```{config:option} security.ipv6_filtering devices-nic_ovn
+:default: "false"
+:managed: "no"
+:shortdesc: "Prevent the instance from spoofing another instance's IPv6 address (enables `security.mac_filtering`)"
+:type: "bool"
+
+```
+
+```{config:option} security.mac_filtering devices-nic_ovn
+:default: "false"
+:managed: "no"
+:shortdesc: "Prevent the instance from spoofing another instance's MAC address"
+:type: "bool"
+
+```
+
 ```{config:option} security.promiscuous devices-nic_ovn
 :default: "false"
 :managed: "no"
@@ -1006,9 +1381,26 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_ovn end -->
 <!-- config group devices-nic_p2p start -->
-```{config:option} boot.priotiry devices-nic_p2p
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+```{config:option} attached devices-nic_p2p
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
+```{config:option} boot.priority devices-nic_p2p
+:default: "`skip`"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
+
+```
+
+```{config:option} connected devices-nic_p2p
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network"
+:type: "bool"
 
 ```
 
@@ -1046,19 +1438,61 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```
 
 ```{config:option} limits.egress devices-nic_p2p
-:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.bucket devices-nic_p2p
+:managed: "no"
+:shortdesc: "Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.burst devices-nic_p2p
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`"
 :type: "string"
 
 ```
 
 ```{config:option} limits.ingress devices-nic_p2p
-:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.bucket devices-nic_p2p
+:managed: "no"
+:shortdesc: "Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.burst devices-nic_p2p
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`"
 :type: "string"
 
 ```
 
 ```{config:option} limits.max devices-nic_p2p
 :shortdesc: "I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.bucket devices-nic_p2p
+:managed: "no"
+:shortdesc: "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.burst devices-nic_p2p
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)"
 :type: "string"
 
 ```
@@ -1083,6 +1517,19 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} queue.discipline devices-nic_p2p
+:shortdesc: "The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set"
+:type: "string"
+
+```
+
+```{config:option} queue.discipline.attach devices-nic_p2p
+:default: "`queue`"
+:shortdesc: "Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)"
+:type: "string"
+
+```
+
 ```{config:option} queue.tx.length devices-nic_p2p
 :shortdesc: "The transmit queue length for the NIC"
 :type: "integer"
@@ -1091,14 +1538,24 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_p2p end -->
 <!-- config group devices-nic_physical start -->
+```{config:option} attached devices-nic_physical
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_physical
+:default: "`skip`"
 :managed: "no"
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
 
 ```
 
 ```{config:option} gvrp devices-nic_physical
+:condition: "container"
 :default: "false"
 :managed: "no"
 :shortdesc: "Register VLAN using GARP VLAN Registration Protocol"
@@ -1107,6 +1564,7 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```
 
 ```{config:option} hwaddr devices-nic_physical
+:condition: "container"
 :default: "randomly assigned"
 :managed: "no"
 :shortdesc: "The MAC address of the new interface"
@@ -1115,6 +1573,7 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```
 
 ```{config:option} mtu devices-nic_physical
+:condition: "container"
 :default: "MTU of the parent device"
 :managed: "no"
 :shortdesc: "The Maximum Transmit Unit (MTU) of the new interface"
@@ -1145,14 +1604,48 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```
 
 ```{config:option} vlan devices-nic_physical
+:condition: "container"
 :managed: "no"
 :shortdesc: "The VLAN ID to attach to"
 :type: "integer"
 
 ```
 
+```{config:option} vlan.ingress devices-nic_physical
+:condition: "container"
+:managed: "no"
+:shortdesc: "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)"
+:type: "integer"
+Used for private VLANs where the instance sends on the untagged VLAN (`vlan`) and gets its return traffic on the ingress VLAN.
+Only supported when the parent is a native Linux bridge.
+```
+
+```{config:option} vlan.tagged devices-nic_physical
+:condition: "container"
+:managed: "no"
+:shortdesc: "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic"
+:type: "integer"
+
+```
+
 <!-- config group devices-nic_physical end -->
 <!-- config group devices-nic_routed start -->
+```{config:option} attached devices-nic_routed
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
+```{config:option} connected devices-nic_routed
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network"
+:type: "bool"
+
+```
+
 ```{config:option} gvrp devices-nic_routed
 :default: "false"
 :shortdesc: "Register VLAN using GARP VLAN Registration Protocol"
@@ -1276,19 +1769,61 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 ```
 
 ```{config:option} limits.egress devices-nic_routed
-:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.bucket devices-nic_routed
+:managed: "no"
+:shortdesc: "Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`"
+:type: "string"
+
+```
+
+```{config:option} limits.egress.burst devices-nic_routed
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`"
 :type: "string"
 
 ```
 
 ```{config:option} limits.ingress devices-nic_routed
-:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.bucket devices-nic_routed
+:managed: "no"
+:shortdesc: "Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress.burst devices-nic_routed
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`"
 :type: "string"
 
 ```
 
 ```{config:option} limits.max devices-nic_routed
 :shortdesc: "I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.bucket devices-nic_routed
+:managed: "no"
+:shortdesc: "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max.burst devices-nic_routed
+:managed: "no"
+:shortdesc: "I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)"
 :type: "string"
 
 ```
@@ -1319,9 +1854,56 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} queue.discipline devices-nic_routed
+:shortdesc: "The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set"
+:type: "string"
+
+```
+
+```{config:option} queue.discipline.attach devices-nic_routed
+:default: "`queue`"
+:shortdesc: "Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)"
+:type: "string"
+
+```
+
 ```{config:option} queue.tx.length devices-nic_routed
 :shortdesc: "The transmit queue length for the NIC"
 :type: "integer"
+
+```
+
+```{config:option} security.acls devices-nic_routed
+:shortdesc: "Comma-separated list of network ACLs to apply"
+:type: "string"
+
+```
+
+```{config:option} security.acls.default.egress.action devices-nic_routed
+:default: "reject"
+:shortdesc: "Action to use for egress traffic that doesn't match any ACL rule"
+:type: "string"
+
+```
+
+```{config:option} security.acls.default.egress.logged devices-nic_routed
+:default: "false"
+:shortdesc: "Whether to log egress traffic that doesn't match any ACL rule"
+:type: "bool"
+
+```
+
+```{config:option} security.acls.default.ingress.action devices-nic_routed
+:default: "reject"
+:shortdesc: "Action to use for ingress traffic that doesn't match any ACL rule (`reject` drops ingress traffic)"
+:type: "string"
+
+```
+
+```{config:option} security.acls.default.ingress.logged devices-nic_routed
+:default: "false"
+:shortdesc: "Whether to log ingress traffic that doesn't match any ACL rule"
+:type: "bool"
 
 ```
 
@@ -1339,10 +1921,26 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 <!-- config group devices-nic_routed end -->
 <!-- config group devices-nic_sriov start -->
+```{config:option} attached devices-nic_sriov
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_sriov
+:default: "`skip`"
 :managed: "no"
-:shortdesc: "Boot priority for VMs (higher value boots first)"
-:type: "integer"
+:shortdesc: "Boot priority for VMs (higher value boots first), `skip` to skip"
+:type: "string"
+
+```
+
+```{config:option} failover devices-nic_sriov
+:required: "no"
+:shortdesc: "Failover bridge to use when live-migrating the NIC"
+:type: "string"
 
 ```
 
@@ -1384,11 +1982,47 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} pci devices-nic_sriov
+:required: "no"
+:shortdesc: "The PCI address of the parent host device"
+:type: "string"
+
+```
+
+```{config:option} productid devices-nic_sriov
+:required: "no"
+:shortdesc: "The product ID of the parent host device"
+:type: "string"
+
+```
+
 ```{config:option} security.mac_filtering devices-nic_sriov
 :default: "false"
 :managed: "no"
 :shortdesc: "Prevent the instance from spoofing another instance's MAC address"
 :type: "bool"
+
+```
+
+```{config:option} security.trusted devices-nic_sriov
+:default: "false, if supported by parent device"
+:managed: "no"
+:shortdesc: "Allows the instance to configure the NIC in ways that may negatively impact security."
+:type: "bool"
+
+```
+
+```{config:option} variant devices-nic_sriov
+:required: "no"
+:shortdesc: "VFIO variant to use (registers the NIC with the generic `vfio-pci` driver if unset, or with `mlx5_vfio_pci` if set to `mlx5`)"
+:type: "string"
+
+```
+
+```{config:option} vendorid devices-nic_sriov
+:required: "no"
+:shortdesc: "The vendor ID of the parent host device"
+:type: "string"
 
 ```
 
@@ -1404,6 +2038,21 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 ```{config:option} address devices-pci
 :required: "yes"
 :shortdesc: "PCI address of the device"
+:type: "string"
+
+```
+
+```{config:option} firmware devices-pci
+:default: "true"
+:required: "no"
+:shortdesc: "Whether to expose the device's option ROM to the VM"
+:type: "bool"
+
+```
+
+```{config:option} rebar.<N>.size devices-pci
+:required: "no"
+:shortdesc: "Size to set resizable BAR `N` to before passing the device to the VM (for example `8GiB`)"
 :type: "string"
 
 ```
@@ -1451,7 +2100,7 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 ```{config:option} nat devices-proxy
 :default: "`false`"
 :required: "no"
-:shortdesc: "Whether to optimize proxying via NAT (requires that the instance NIC has a static IP address)"
+:shortdesc: "Whether to optimize proxying via NAT"
 :type: "bool"
 
 ```
@@ -1515,6 +2164,18 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} limits.read devices-unix-char-block
+:shortdesc: "I/O limit in byte/s and/or IOPS (comma separated) for read operations"
+:type: "string"
+
+```
+
+```{config:option} limits.write devices-unix-char-block
+:shortdesc: "I/O limit in byte/s and/or IOPS (comma separated) for write operations"
+:type: "string"
+
+```
+
 ```{config:option} major devices-unix-char-block
 :default: "device on host"
 :shortdesc: "Device major number"
@@ -1575,6 +2236,12 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 :default: "0660"
 :shortdesc: "Mode of the device in the instance"
 :type: "int"
+
+```
+
+```{config:option} pci devices-unix-hotplug
+:shortdesc: "The PCI address of a USB controller to monitor"
+:type: "string"
 
 ```
 
@@ -1680,6 +2347,12 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} requirements.cdrom_cloud_init image-requirements
+:shortdesc: "If set to `true`, indicates that the VM requires a `cloud-init:config` disk be present every time `cloud-init` should be run."
+:type: "bool"
+
+```
+
 ```{config:option} requirements.cgroup image-requirements
 :shortdesc: "If set to `v1`, indicates that the image requires the host to run cgroup v1."
 :type: "string"
@@ -1704,14 +2377,18 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
-```{config:option} requirements.vm_driver image-requirements
-:defaultdesc: "`qemu`"
-:shortdesc: "VM driver the image is built for"
+<!-- config group image-requirements end -->
+<!-- config group image-volume start -->
+```{config:option} volume.size_hint image-volume
+:shortdesc: "Size of the cached image volume"
 :type: "string"
-Each VM driver boots a different image format, so an image only serves instances of its driver.
+Size of the cached image volume. For a container image on a block backed storage pool, it is used
+when it is smaller than the pool's `volume.size` (or the default size). For a virtual machine image,
+it is used when it is larger than that size, so the volume doesn't need a resize after unpacking.
+It is ignored if invalid or smaller than the image file, and doesn't affect instance volume sizes.
 ```
 
-<!-- config group image-requirements end -->
+<!-- config group image-volume end -->
 <!-- config group instance-boot start -->
 ```{config:option} boot.autorestart instance-boot
 :liveupdate: "no"
@@ -1724,7 +2401,7 @@ If set to `true` will attempt up to 10 restarts over a 1 minute period upon unex
 :liveupdate: "no"
 :shortdesc: "Whether to always start the instance when the daemon starts"
 :type: "bool"
-If set to `false`, restore the last state.
+If unset or set to `last-state`, restores the last state.
 ```
 
 ```{config:option} boot.autostart.delay instance-boot
@@ -1732,15 +2409,17 @@ If set to `false`, restore the last state.
 :liveupdate: "no"
 :shortdesc: "Delay after starting the instance"
 :type: "integer"
-The number of seconds to wait after the instance started before starting the next one.
+The number of seconds to wait after the instance started before starting the next one in its project.
 ```
 
 ```{config:option} boot.autostart.priority instance-boot
-:defaultdesc: "0"
 :liveupdate: "no"
 :shortdesc: "What order to start the instances in"
 :type: "integer"
 The instance with the highest value is started first.
+Instances without a priority set will be started (with some parallelism) ahead of
+instances with a priority set.
+The order only applies within a project, projects are started in parallel.
 ```
 
 ```{config:option} boot.host_shutdown_action instance-boot
@@ -1761,12 +2440,32 @@ Valid values are: `stop`, `force-stop` or `stateful-stop`
 Number of seconds to wait for the instance to shut down before it is force-stopped.
 ```
 
+```{config:option} boot.kernel.cmdline instance-boot
+:condition: "virtual machine"
+:liveupdate: "no"
+:shortdesc: "Command-line arguments to pass to the kernel"
+:type: "string"
+This overrides the command line passed to a kernel booted directly from the configuration volume.
+```
+
+```{config:option} boot.pxe instance-boot
+:condition: "virtual machine"
+:defaultdesc: "no"
+:liveupdate: "no"
+:shortdesc: "Whether to enable PXE boot"
+:type: "bool"
+This controls IPv4 and IPv6 PXE support in the UEFI firmware of the virtual machine.
+
+The option is read when the virtual machine starts and must be set on the instance itself, a value inherited from a profile is ignored.
+```
+
 ```{config:option} boot.stop.priority instance-boot
 :defaultdesc: "0"
 :liveupdate: "no"
 :shortdesc: "What order to shut down the instances in"
 :type: "integer"
 The instance with the highest value is shut down first.
+The order only applies within a project, projects are shut down in parallel.
 ```
 
 <!-- config group instance-boot end -->
@@ -1876,7 +2575,7 @@ For virtual machines, set this option to `true` to set the name and MTU of the d
 
 ```{config:option} cluster.evacuate instance-miscellaneous
 :defaultdesc: "`auto`"
-:liveupdate: "no"
+:liveupdate: "yes"
 :shortdesc: "What to do when evacuating the instance"
 :type: "string"
 The `cluster.evacuate` provides control over how instances are handled when a cluster member is being
@@ -1890,6 +2589,9 @@ Available Modes:
       enabled and for which all its devices can be migrated as well.
   - `live-migrate`: Instances are live-migrated to another server. This means the instance remains running
      and operational during the migration process, ensuring minimal disruption.
+  - `refresh-migrate`: Instances are migrated to another server through a series of incremental
+     transfers, keeping the instance running until the last one. This isn't a live migration, but the
+     downtime is limited to the final transfer. Only supported for containers.
   - `migrate`: In this mode, instances are migrated to another server in the cluster. The migration
      process will not be live, meaning there will be a brief downtime for the instance during the
      migration.
@@ -1925,21 +2627,21 @@ Specify the kernel modules as a comma-separated list.
 ```
 
 ```{config:option} smbios11.* instance-miscellaneous
-:liveupdate: "yes"
+:liveupdate: "no"
 :shortdesc: "Free-form `SMBIOS Type 11` key/value"
 :type: "string"
 `SMBIOS Type 11` configuration keys.
 ```
 
 ```{config:option} systemd.credential-binary.* instance-miscellaneous
-:liveupdate: "yes"
+:liveupdate: "yes (containers only)"
 :shortdesc: "Systemd credential key/value, where value is Base64 encoded"
 :type: "string"
 Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines. The value is Base64 encoded.
 ```
 
 ```{config:option} systemd.credential.* instance-miscellaneous
-:liveupdate: "yes"
+:liveupdate: "yes (containers only)"
 :shortdesc: "Systemd credential key/value"
 :type: "string"
 Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines.
@@ -1950,16 +2652,6 @@ Systemd credential key/value pair passed as a read-only bind mount in containers
 :shortdesc: "Free-form user key/value storage"
 :type: "string"
 User keys can be used in search.
-```
-
-```{config:option} vm.driver instance-miscellaneous
-:condition: "virtual machine"
-:defaultdesc: "`qemu`"
-:liveupdate: "no"
-:shortdesc: "VM driver that runs the instance"
-:type: "string"
-The VM driver (VMM) that runs the virtual machine, for example `qemu` or `k7d`.
-Set it when creating the instance. It can't be changed afterwards and can't be set in a profile.
 ```
 
 <!-- config group instance-miscellaneous end -->
@@ -2003,15 +2695,42 @@ The specified version expression is used to set `libnvidia-container NVIDIA_REQU
 ```{config:option} oci.cwd instance-oci
 :condition: "OCI container"
 :liveupdate: "no"
-:shortdesc: "OCI container working directory"
+:shortdesc: "Working directory"
 :type: "string"
 Override the working directory of an OCI container.
+```
+
+```{config:option} oci.dns.domain instance-oci
+:condition: "OCI container"
+:liveupdate: "no"
+:shortdesc: "DNS domain"
+:type: "string"
+Domain name for `resolv.conf`.
+When set, the domain name received over DHCP is ignored.
+```
+
+```{config:option} oci.dns.nameservers instance-oci
+:condition: "OCI container"
+:liveupdate: "no"
+:shortdesc: "DNS name servers"
+:type: "string"
+Comma-separated list of name server addresses for `resolv.conf`.
+When set, name servers received over DHCP are ignored.
+```
+
+```{config:option} oci.dns.search instance-oci
+:condition: "OCI container"
+:liveupdate: "no"
+:shortdesc: "DNS search domains"
+:type: "string"
+Comma-separated list of search domains for `resolv.conf`.
+When set, search domains received over DHCP are ignored.
 ```
 
 ```{config:option} oci.entrypoint instance-oci
 :condition: "OCI container"
 :liveupdate: "no"
-:shortdesc: "OCI container entry point"
+:shortdesc: "Entry point"
 :type: "string"
 Override the entry point of an OCI container.
 ```
@@ -2019,7 +2738,7 @@ Override the entry point of an OCI container.
 ```{config:option} oci.gid instance-oci
 :condition: "OCI container"
 :liveupdate: "no"
-:shortdesc: "OCI container GID"
+:shortdesc: "Process GID"
 :type: "string"
 Override the GID of the process run in an OCI container.
 ```
@@ -2027,15 +2746,31 @@ Override the GID of the process run in an OCI container.
 ```{config:option} oci.uid instance-oci
 :condition: "OCI container"
 :liveupdate: "no"
-:shortdesc: "OCI container UID"
+:shortdesc: "Process UID"
 :type: "string"
 Override the UID of the process run in an OCI container.
 ```
 
 <!-- config group instance-oci end -->
 <!-- config group instance-raw start -->
-```{config:option} raw.apparmor instance-raw
+```{config:option} initial.nvram-binary.<GUID>.<name> instance-raw
+:condition: "virtual machine"
 :liveupdate: "yes"
+:shortdesc: "Base64-encoded NVRAM variable value to set when generating the NVRAM, optionally prefixed by its attributes"
+:type: "blob"
+Base64-encoded variable value to set when generating the NVRAM, optionally prefixed by `<attributes>:`, with `<attributes>` an integer.
+```
+
+```{config:option} initial.nvram.<GUID>.<name> instance-raw
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Dissected NVRAM variable value to set when generating the NVRAM"
+:type: "blob"
+
+```
+
+```{config:option} raw.apparmor instance-raw
+:liveupdate: "yes (containers only)"
 :shortdesc: "AppArmor profile entries"
 :type: "blob"
 The specified entries are appended to the generated profile.
@@ -2121,6 +2856,7 @@ See {ref}`instance-options-qemu` for more information.
 :shortdesc: "Which CPUs to expose to the instance"
 :type: "string"
 A number or a specific range of CPUs to expose to the instance.
+For virtual machines, a CPU topology of the form `sockets=2,cores=4,threads=2` may also be provided.
 
 See {ref}`instance-options-limits-cpu` for more information.
 ```
@@ -2138,7 +2874,7 @@ See {ref}`instance-options-limits-cpu-container` for more information.
 ```
 
 ```{config:option} limits.cpu.nodes instance-resource-limits
-:liveupdate: "yes"
+:liveupdate: "yes (containers only)"
 :shortdesc: "Which NUMA nodes to place the instance CPUs on"
 :type: "string"
 A comma-separated list of NUMA node IDs or ranges to place the instance CPUs on.
@@ -2161,7 +2897,7 @@ See {ref}`instance-options-limits-cpu-container` for more information.
 
 ```{config:option} limits.disk.priority instance-resource-limits
 :defaultdesc: "`5` (medium)"
-:liveupdate: "yes"
+:liveupdate: "yes (containers only)"
 :shortdesc: "Priority of the instance's I/O requests"
 :type: "integer"
 Controls how much priority to give to the instance's I/O requests when under load.
@@ -2237,7 +2973,7 @@ If it is `soft`, the instance can exceed its memory limit when extra host memory
 ```{config:option} limits.memory.hotplug instance-resource-limits
 :condition: "virtual machine"
 :defaultdesc: "`true`"
-:liveupdate: "yes"
+:liveupdate: "no"
 :shortdesc: "Control upper limit for hotplugged memory or disable memory hotplug."
 :type: "string"
 If this option is set to `false`, disable memory hotplug entirely.
@@ -2274,6 +3010,8 @@ The default value of 0 means no adjustment to the Out Of Memory score.
 When set to `true` or `false`, it controls whether the container is likely to get some of
 its memory swapped by the kernel. Alternatively, it can be set to a bytes value which will
 then allow the container to make use of additional memory through swap.
+
+Support for this is limited on cgroup2 systems due to lack of swap priority control.
 ```
 
 ```{config:option} limits.memory.swap.priority instance-resource-limits
@@ -2284,6 +3022,8 @@ then allow the container to make use of additional memory through swap.
 :type: "integer"
 Specify an integer between 0 and 10.
 The higher the value, the less likely the instance is to be swapped to disk.
+
+This currently doesn't have any effect on cgroup2 systems.
 ```
 
 ```{config:option} limits.processes instance-resource-limits
@@ -2297,12 +3037,108 @@ If left empty, no limit is set.
 
 <!-- config group instance-resource-limits end -->
 <!-- config group instance-security start -->
+```{config:option} initial.secureboot.db instance-security
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Initial authorized signature database entries to enroll when generating the NVRAM (PEM certificate and signature bundle)"
+:type: "string"
+This option accepts signatures armored with `SIGNATURE` in addition to certificates.
+```
+
+```{config:option} initial.secureboot.dbt instance-security
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Initial authorized timestamp signature database certificates to enroll when generating the NVRAM (PEM certificate bundle)"
+:type: "string"
+
+```
+
+```{config:option} initial.secureboot.dbx instance-security
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Initial forbidden signature database entries to enroll when generating the NVRAM (PEM certificate and signature bundle)"
+:type: "string"
+This option accepts signatures armored with `SIGNATURE` in addition to certificates.
+```
+
+```{config:option} initial.secureboot.kek instance-security
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Initial key exchange keys to enroll when generating the NVRAM (PEM certificate bundle)"
+:type: "string"
+
+```
+
+```{config:option} initial.secureboot.mok instance-security
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Initial machine owner key entries to enroll when generating the NVRAM (PEM certificate and signature bundle)"
+:type: "string"
+This option accepts signatures armored with `SIGNATURE` in addition to certificates.
+```
+
+```{config:option} initial.secureboot.pk instance-security
+:condition: "virtual machine"
+:liveupdate: "yes"
+:shortdesc: "Initial platform key to enroll when generating the NVRAM (PEM certificate)"
+:type: "string"
+
+```
+
 ```{config:option} security.agent.metrics instance-security
 :condition: "virtual machine"
 :defaultdesc: "`true`"
-:liveupdate: "no"
+:liveupdate: "yes"
 :shortdesc: "Whether the `incus-agent` is queried for state information and metrics"
 :type: "bool"
+
+```
+
+```{config:option} security.bpffs.delegate_attachs instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF attach types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.delegate_cmds instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF command types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.delegate_maps instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF map types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.delegate_progs instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF program types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.path instance-security
+:condition: "unprivileged container"
+:defaultdesc: "`/sys/fs/bpf`"
+:liveupdate: "no"
+:shortdesc: "The path to mount the BPF file system at"
+:type: "string"
+The specified path must exist in the container.
+The BPF file system is only mounted if any of the `security.bpffs.delegate_*` options are set.
+See {ref}`bpf-tokens` for more information.
 
 ```
 
@@ -2317,7 +3153,7 @@ When enabling this option, set {config:option}`instance-security:security.secure
 
 ```{config:option} security.guestapi instance-security
 :defaultdesc: "`true`"
-:liveupdate: "no"
+:liveupdate: "yes"
 :shortdesc: "Whether `/dev/incus` is present in the instance"
 :type: "bool"
 See {ref}`dev-incus` for more information.
@@ -2335,9 +3171,9 @@ See {ref}`dev-incus` for more information.
 ```{config:option} security.idmap.base instance-security
 :condition: "unprivileged container"
 :liveupdate: "no"
-:shortdesc: "The base host ID to use for the allocation"
+:shortdesc: "The base host ID to use for the ID map"
 :type: "integer"
-Setting this option overrides auto-detection.
+The range can be shared by other containers using the same base and can't be combined with `security.idmap.isolated`.
 ```
 
 ```{config:option} security.idmap.isolated instance-security
@@ -2367,12 +3203,13 @@ If specified, the idmap used for this instance is unique among instances that ha
 ```
 
 ```{config:option} security.nesting instance-security
-:condition: "container"
-:defaultdesc: "`false`"
-:liveupdate: "yes"
-:shortdesc: "Whether to support running Incus (nested) inside the instance"
+:defaultdesc: "`false` (containers), `true` (VMs)"
+:liveupdate: "yes (containers only)"
+:shortdesc: "Whether to allow nesting inside of the instance"
 :type: "bool"
-
+For containers, this controls whether Incus (nested) can be run inside of the instance.
+For virtual machines, setting this to `false` disables nested virtualization (turns off the `svm` and `vmx` CPU flags).
+Explicitly setting this to `true` on a virtual machine also makes it use non-shared memory (allowing transparent huge pages) unless a device requires shared memory, see {ref}`performance-tuning-vm-memory`.
 ```
 
 ```{config:option} security.privileged instance-security
@@ -2401,6 +3238,14 @@ If specified, the idmap used for this instance is unique among instances that ha
 Set this option to `true` to prevent the instance's file system from being UID/GID shifted on startup.
 ```
 
+```{config:option} security.protection.start instance-security
+:defaultdesc: "`false`"
+:liveupdate: "yes"
+:shortdesc: "Prevents the instance from being started"
+:type: "bool"
+
+```
+
 ```{config:option} security.secureboot instance-security
 :condition: "virtual machine"
 :defaultdesc: "`true`"
@@ -2408,6 +3253,50 @@ Set this option to `true` to prevent the instance's file system from being UID/G
 :shortdesc: "Whether UEFI secure boot is enforced with the default Microsoft keys"
 :type: "bool"
 When disabling this option, consider enabling {config:option}`instance-security:security.csm`.
+```
+
+```{config:option} security.selinux.domain instance-security
+:condition: "container or virtual machine"
+:defaultdesc: "auto-detected (`container_init_t` or `spc_t` for containers, `qemu_t` or `svirt_t` for VMs)"
+:liveupdate: "no"
+:shortdesc: "SELinux process domain override"
+:type: "string"
+Override the SELinux process domain for the instance.
+```
+
+```{config:option} security.selinux.label_rootfs instance-security
+:condition: "container"
+:defaultdesc: "`auto`"
+:liveupdate: "no"
+:shortdesc: "SELinux rootfs labeling mode (auto, always, never)"
+:type: "string"
+Control SELinux rootfs labeling behavior.
+The default (`auto`) will label rootfs files if it is required. Labeling will be skipped
+only if `security.selinux.level` is explicitly set for the instance, it is not started for
+the first time and the persisted SELinux context is still valid.
+Setting to `always` will label rootfs files on every start and `never` will never touch any
+file labels in the rootfs.
+```
+
+```{config:option} security.selinux.level instance-security
+:condition: "container or virtual machine"
+:defaultdesc: "auto-generated"
+:liveupdate: "no"
+:shortdesc: "SELinux MCS level override"
+:type: "string"
+Override the SELinux MCS level for the instance.
+This key must only be set on individual instances, never on profiles,
+since using the same MCS level across instances breaks isolation.
+Values set via profiles are ignored.
+```
+
+```{config:option} security.selinux.type instance-security
+:condition: "container or virtual machine"
+:defaultdesc: "auto-detected (`container_file_t` for containers, `qemu_image_t` or `svirt_image_t` for VMs)"
+:liveupdate: "no"
+:shortdesc: "SELinux file type override"
+:type: "string"
+Override the SELinux file type used for labeling instance storage.
 ```
 
 ```{config:option} security.sev instance-security
@@ -2571,20 +3460,40 @@ This system call allows setting a limited subset of restricted extended attribut
 This system call can be used to get cgroup-based resource usage information.
 ```
 
+```{config:option} security.tags instance-security
+:liveupdate: "yes"
+:shortdesc: "Comma-separated list of security tags for the authorization backend"
+:type: "string"
+Tags are made of lowercase letters, digits, dots, dashes and underscores and are at most 64 characters long.
+They are exposed to the authorization backend but don't affect Incus' own authorization decisions.
+```
+
 <!-- config group instance-security end -->
 <!-- config group instance-snapshots start -->
 ```{config:option} snapshots.expiry instance-snapshots
 :liveupdate: "no"
-:shortdesc: "When snapshots are to be deleted"
+:shortdesc: "When newly created snapshots are to be deleted"
 :type: "string"
 Specify an expression like `1M 2H 3d 4w 5m 6y`.
+
+This value is used to compute the expiry date of newly created snapshots.
+It is added to the current time when a snapshot is taken, and the resulting timestamp is stored as that snapshot's individual expiry date.
+Changing this value only affects snapshots created after the change; the expiry date of existing snapshots is not modified.
+
+The supported units are `S` (seconds), `M` (minutes), `H` (hours), `d` (days), `w` (weeks), `m` (months) and `y` (years).
 ```
 
 ```{config:option} snapshots.expiry.manual instance-snapshots
 :liveupdate: "no"
-:shortdesc: "When snapshots are to be deleted (for those not created through scheduling)"
+:shortdesc: "When newly created snapshots are to be deleted (for those not created through scheduling)"
 :type: "string"
 Specify an expression like `1M 2H 3d 4w 5m 6y`.
+
+This value is used to compute the expiry date of newly created snapshots that are not created through scheduling.
+It is added to the current time when a snapshot is taken, and the resulting timestamp is stored as that snapshot's individual expiry date.
+Changing this value only affects snapshots created after the change; the expiry date of existing snapshots is not modified.
+
+See {config:option}`instance-snapshots:snapshots.expiry` for the supported units.
 ```
 
 ```{config:option} snapshots.pattern instance-snapshots
@@ -2631,6 +3540,12 @@ The disk quota is applied the next time the instance starts.
 
 ```
 
+```{config:option} volatile.<name>.failover.host_name instance-volatile
+:shortdesc: "Network device name on the host for the failover interface"
+:type: "string"
+
+```
+
 ```{config:option} volatile.<name>.host_name instance-volatile
 :shortdesc: "Network device name on the host"
 :type: "string"
@@ -2667,6 +3582,18 @@ The original MAC that was used when moving a physical device into an instance.
 Comma-separated list of the last used IP addresses of the network device.
 ```
 
+```{config:option} volatile.<name>.last_state.kind instance-volatile
+:shortdesc: "Network device original kind"
+:type: "string"
+The kind of physical device that was moved into an instance.
+```
+
+```{config:option} volatile.<name>.last_state.migratable instance-volatile
+:shortdesc: "NIC original migratable capability"
+:type: "string"
+The original NIC migratable capability
+```
+
 ```{config:option} volatile.<name>.last_state.mtu instance-volatile
 :shortdesc: "Network device original MTU"
 :type: "string"
@@ -2689,6 +3616,48 @@ The parent host device used when allocating a PCI device to an instance.
 :shortdesc: "PCI parent slot name"
 :type: "string"
 The parent host device PCI slot name.
+```
+
+```{config:option} volatile.<name>.last_state.rebar.<N>.size instance-volatile
+:shortdesc: "PCI original resizable BAR size"
+:type: "string"
+The original size in bytes of resizable BAR `N` of the PCI device.
+```
+
+```{config:option} volatile.<name>.last_state.representor instance-volatile
+:shortdesc: "Representor name"
+:type: "string"
+The representor port name
+```
+
+```{config:option} volatile.<name>.last_state.representor.mtu instance-volatile
+:shortdesc: "Representor original MTU"
+:type: "string"
+The original representor MTU
+```
+
+```{config:option} volatile.<name>.last_state.representor.pvid instance-volatile
+:shortdesc: "Representor original PVID"
+:type: "string"
+The original representor PVID
+```
+
+```{config:option} volatile.<name>.last_state.representor.tagged instance-volatile
+:shortdesc: "Representor original tagged VLANs"
+:type: "string"
+The original representor tagged VLANs
+```
+
+```{config:option} volatile.<name>.last_state.representor.untagged instance-volatile
+:shortdesc: "Representor original untagged VLANs"
+:type: "string"
+The original representor untagged VLANs
+```
+
+```{config:option} volatile.<name>.last_state.representor.up instance-volatile
+:shortdesc: "Representor original state"
+:type: "string"
+The original representor state
 ```
 
 ```{config:option} volatile.<name>.last_state.usb.bus instance-volatile
@@ -2731,6 +3700,12 @@ The parent host device used when allocating a VF into an instance.
 :shortdesc: "SR-IOV virtual function original spoof check setting"
 :type: "string"
 The original spoof check setting used when moving a VF into an instance.
+```
+
+```{config:option} volatile.<name>.last_state.vf.trusted instance-volatile
+:shortdesc: "SR-IOV virtual function original trusted setting"
+:type: "string"
+The original trusted setting used when moving a VF into an instance.
 ```
 
 ```{config:option} volatile.<name>.last_state.vf.vlan instance-volatile
@@ -2825,21 +3800,15 @@ The cluster member that the instance lived on before evacuation.
 
 ```
 
-```{config:option} volatile.k7d.paused instance-volatile
-:shortdesc: "Whether the k7d VM's vCPUs are paused"
+```{config:option} volatile.last_state.agent instance-volatile
+:shortdesc: "Last recorded instance agent state"
+:type: "string"
+
+```
+
+```{config:option} volatile.last_state.agent.once instance-volatile
+:shortdesc: "Whether the agent has been seen at least once since last boot"
 :type: "bool"
-
-```
-
-```{config:option} volatile.k7d.sandbox_id instance-volatile
-:shortdesc: "k7d identity of the instance"
-:type: "string"
-The project-scoped identity Incus gives k7d for the instance. It stays stable across renames.
-```
-
-```{config:option} volatile.k7d.vm_id instance-volatile
-:shortdesc: "k7d VM identifier of the current boot"
-:type: "string"
 
 ```
 
@@ -2880,9 +3849,15 @@ The instance generation UUID changes whenever the instance's place in time moves
 It is globally unique across all servers and projects.
 ```
 
-```{config:option} volatile.vm.definition instance-volatile
-:shortdesc: "QEMU VM definition name (used for migration between versions)"
+```{config:option} volatile.vm.boot_state instance-volatile
+:shortdesc: "JSON encoded VM properties used during live migration and other state restoration."
 :type: "string"
+
+```
+
+```{config:option} volatile.vm.needs_reset instance-volatile
+:shortdesc: "Indicates that the VM needs a full reset on next reboot"
+:type: "bool"
 
 ```
 
@@ -3024,6 +3999,14 @@ User keys can be used in search.
 
 ```
 
+```{config:option} bgp.peers.NAME.interface network_bridge-bgp
+:condition: "BGP server"
+:defaultdesc: "-"
+:shortdesc: "Interface name for BGP unnumbered peering (alternative to the peer address)"
+:type: "string"
+
+```
+
 ```{config:option} bgp.peers.NAME.password network_bridge-bgp
 :condition: "BGP server"
 :defaultdesc: "- (no password)"
@@ -3034,17 +4017,44 @@ User keys can be used in search.
 
 <!-- config group network_bridge-bgp end -->
 <!-- config group network_bridge-common start -->
+```{config:option} bgp.communities network_bridge-common
+:condition: "BGP server"
+:default: "-"
+:scope: "global"
+:shortdesc: "Comma-separated BGP communities to attach to advertised prefixes"
+:type: "string"
+
+```
+
+```{config:option} bgp.ipv4.instances network_bridge-common
+:condition: "BGP server"
+:default: "`false`"
+:shortdesc: "Whether to advertise a /32 route for the IPv4 address of each running instance"
+:type: "bool"
+
+```
+
 ```{config:option} bgp.ipv4.nexthop network_bridge-common
 :condition: "BGP server"
 :default: "local address"
+:scope: "local"
 :shortdesc: "Override the next-hop for advertised prefixes"
 :type: "string"
+
+```
+
+```{config:option} bgp.ipv6.instances network_bridge-common
+:condition: "BGP server"
+:default: "`false`"
+:shortdesc: "Whether to advertise a /128 route for the IPv6 address of each running instance"
+:type: "bool"
 
 ```
 
 ```{config:option} bgp.ipv6.nexthop network_bridge-common
 :condition: "BGP server"
 :default: "local address"
+:scope: "local"
 :shortdesc: "Override the next-hop for advertised prefixes"
 :type: "string"
 
@@ -3082,11 +4092,27 @@ User keys can be used in search.
 
 ```
 
+```{config:option} bridge.multicast_snooping network_bridge-common
+:condition: "native bridge"
+:default: "`true`"
+:shortdesc: "Whether to enable multicast snooping on the bridge"
+:type: "bool"
+
+```
+
 ```{config:option} dns.domain network_bridge-common
 :condition: "-"
 :default: "`incus`"
 :shortdesc: "Domain to advertise to DHCP clients and use for DNS resolution"
 :type: "string"
+Set to `none` to not advertise a domain and resolve instance names without one.
+```
+
+```{config:option} dns.include_hosts network_bridge-common
+:condition: "-"
+:default: "`true`"
+:shortdesc: "Whether to serve records from the host's `/etc/hosts` file"
+:type: "bool"
 
 ```
 
@@ -3111,7 +4137,7 @@ User keys can be used in search.
 :default: "-"
 :shortdesc: "Full comma-separated domain search list, defaulting to `dns.domain` value"
 :type: "string"
-
+Set to `none` to not advertise a search list.
 ```
 
 ```{config:option} dns.zone.forward network_bridge-common
@@ -3165,7 +4191,7 @@ User keys can be used in search.
 ```{config:option} ipv4.dhcp.gateway network_bridge-common
 :condition: "IPv4 DHCP"
 :default: "IPv4 address"
-:shortdesc: "Address of the gateway for the subnet"
+:shortdesc: "Address of the gateway for the subnet (use `none` to turn off gateway announcement)"
 :type: "string"
 
 ```
@@ -3213,7 +4239,7 @@ User keys can be used in search.
 ```{config:option} ipv4.nat.order network_bridge-common
 :condition: "IPv4 address"
 :default: "`before`"
-:shortdesc: "Whether to add the required NAT rules before or after any pre-existing rules"
+:shortdesc: "Whether to add the required NAT rules before or after any pre-existing rules (no effect with the `nftables` firewall driver)"
 :type: "string"
 
 ```
@@ -3309,7 +4335,7 @@ User keys can be used in search.
 ```{config:option} ipv6.nat.order network_bridge-common
 :condition: "IPv6 address"
 :default: "`before`"
-:shortdesc: "Whether to add the required NAT rules before or after any pre-existing rules"
+:shortdesc: "Whether to add the required NAT rules before or after any pre-existing rules (no effect with the `nftables` firewall driver)"
 :type: "string"
 
 ```
@@ -3319,6 +4345,14 @@ User keys can be used in search.
 :default: "-"
 :shortdesc: "Comma-separated list of IPv6 ranges to use for child OVN network routers (FIRST-LAST format)"
 :type: "string"
+
+```
+
+```{config:option} ipv6.ra network_bridge-common
+:condition: "IPv6 address"
+:default: "`true`"
+:shortdesc: "Whether to send IPv6 router advertisements"
+:type: "bool"
 
 ```
 
@@ -3484,21 +4518,21 @@ User keys can be used in search.
 <!-- config group network_integration-ovn start -->
 ```{config:option} ovn.ca_cert network_integration-ovn
 :scope: "global"
-:shortdesc: "OVN SSL certificate authority for the inter-connection database"
+:shortdesc: "OVN SSL certificate authorities for the inter-connection database (PEM bundle)"
 :type: "string"
 
 ```
 
 ```{config:option} ovn.client_cert network_integration-ovn
 :scope: "global"
-:shortdesc: "OVN SSL client certificate"
+:shortdesc: "OVN SSL client certificate (PEM bundle)"
 :type: "string"
 
 ```
 
 ```{config:option} ovn.client_key network_integration-ovn
 :scope: "global"
-:shortdesc: "OVN SSL client key"
+:shortdesc: "OVN SSL client key (PEM private key)"
 :type: "string"
 
 ```
@@ -3590,6 +4624,7 @@ User keys can be used in search.
 
 ```{config:option} parent network_macvlan-common
 :condition: "-"
+:scope: "local"
 :shortdesc: "Parent interface to create macvlan NICs on"
 :type: "string"
 
@@ -3610,7 +4645,16 @@ User keys can be used in search.
 
 <!-- config group network_macvlan-common end -->
 <!-- config group network_ovn-common start -->
+```{config:option} bgp.communities network_ovn-common
+:condition: "BGP server"
+:default: "-"
+:shortdesc: "Comma-separated BGP communities to attach to advertised prefixes"
+:type: "string"
+
+```
+
 ```{config:option} bridge.external_interfaces network_ovn-common
+:scope: "local"
 :shortdesc: "Comma-separated list of unconfigured network interfaces to include in the bridge"
 :type: "string"
 
@@ -3629,11 +4673,25 @@ User keys can be used in search.
 
 ```
 
+```{config:option} bridge.multicast_relay network_ovn-common
+:default: "`false`"
+:shortdesc: "Whether to relay multicast traffic through the network's logical router"
+:type: "bool"
+
+```
+
+```{config:option} bridge.multicast_snooping network_ovn-common
+:default: "`true`"
+:shortdesc: "Whether to enable multicast snooping on the virtual network"
+:type: "bool"
+
+```
+
 ```{config:option} dns.domain network_ovn-common
 :default: "`incus`"
 :shortdesc: "Domain to advertise to DHCP clients and use for DNS resolution"
 :type: "string"
-
+Set to `none` to not advertise a domain and register instance names without one.
 ```
 
 ```{config:option} dns.mode network_ovn-common
@@ -3654,7 +4712,7 @@ User keys can be used in search.
 ```{config:option} dns.search network_ovn-common
 :shortdesc: "Full comma-separated domain search list, defaulting to `dns.domain` value"
 :type: "string"
-
+Set to `none` to not advertise a search list.
 ```
 
 ```{config:option} dns.zone.forward network_ovn-common
@@ -3699,6 +4757,14 @@ User keys can be used in search.
 
 ```
 
+```{config:option} ipv4.dhcp.gateway network_ovn-common
+:condition: "IPv4 DHCP"
+:default: "IPv4 address"
+:shortdesc: "Address of the gateway for the subnet (use `none` to turn off gateway announcement)"
+:type: "string"
+
+```
+
 ```{config:option} ipv4.dhcp.ranges network_ovn-common
 :condition: "IPv4 DHCP"
 :default: "all addresses"
@@ -3732,7 +4798,7 @@ User keys can be used in search.
 
 ```{config:option} ipv4.nat.address network_ovn-common
 :condition: "IPv4 address"
-:shortdesc: "The source address used for outbound traffic from the network (requires uplink `ovn.ingress_mode=routed`)"
+:shortdesc: "The source address used for outbound traffic from the network"
 :type: "string"
 
 ```
@@ -3779,8 +4845,16 @@ User keys can be used in search.
 
 ```{config:option} ipv6.nat.address network_ovn-common
 :condition: "IPv6 address"
-:shortdesc: "The source address used for outbound traffic from the network (requires uplink `ovn.ingress_mode=routed`)"
+:shortdesc: "The source address used for outbound traffic from the network"
 :type: "string"
+
+```
+
+```{config:option} ipv6.ra network_ovn-common
+:condition: "IPv6 address"
+:default: "`true`"
+:shortdesc: "Whether to send IPv6 router advertisements"
+:type: "bool"
 
 ```
 
@@ -3788,6 +4862,12 @@ User keys can be used in search.
 :shortdesc: "Uplink network to use for external network access or `none` to keep isolated"
 :type: "string"
 
+```
+
+```{config:option} parent network_ovn-common
+:shortdesc: "Parent OVN network whose logical router and uplink to share"
+:type: "string"
+The parent can be an OVN network of the same project or one shared from the default project through `restricted.networks.access`.
 ```
 
 ```{config:option} security.acls network_ovn-common
@@ -3924,6 +5004,14 @@ User keys can be used in search.
 
 ```
 
+```{config:option} bgp.peers.NAME.interface network_physical-bgp
+:condition: "BGP server"
+:defaultdesc: "-"
+:shortdesc: "Interface name for BGP unnumbered peering (alternative to the peer address)"
+:type: "string"
+
+```
+
 ```{config:option} bgp.peers.NAME.password network_physical-bgp
 :condition: "BGP server"
 :defaultdesc: "- (no password)"
@@ -3951,6 +5039,7 @@ User keys can be used in search.
 
 ```{config:option} parent network_physical-common
 :condition: "-"
+:scope: "local"
 :shortdesc: "Existing interface to use for network"
 :type: "string"
 
@@ -3959,6 +5048,20 @@ User keys can be used in search.
 ```{config:option} vlan network_physical-common
 :condition: "-"
 :shortdesc: "The VLAN ID to attach to"
+:type: "integer"
+
+```
+
+```{config:option} vlan.ingress network_physical-common
+:condition: "Parent must be an existing bridge"
+:shortdesc: "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan`)"
+:type: "integer"
+Used for private VLANs where instances send on the untagged VLAN (`vlan`) and get their return traffic on the ingress VLAN.
+```
+
+```{config:option} vlan.tagged network_physical-common
+:condition: "Parent must be an existing bridge"
+:shortdesc: "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic"
 :type: "integer"
 
 ```
@@ -4058,6 +5161,14 @@ User keys can be used in search.
 
 <!-- config group network_physical-ovn end -->
 <!-- config group network_sriov-common start -->
+```{config:option} failover network_sriov-common
+:condition: "-"
+:scope: "local"
+:shortdesc: "Failover bridge to use when live-migrating `sriov` NICs"
+:type: "string"
+
+```
+
 ```{config:option} mtu network_sriov-common
 :condition: "-"
 :shortdesc: "The MTU of the new interface"
@@ -4067,6 +5178,7 @@ User keys can be used in search.
 
 ```{config:option} parent network_sriov-common
 :condition: "-"
+:scope: "local"
 :shortdesc: "Parent interface to create `sriov` NICs on"
 :type: "string"
 
@@ -4075,6 +5187,12 @@ User keys can be used in search.
 ```{config:option} user.* network_sriov-common
 :condition: "-"
 :shortdesc: "User-provided free-form key/value pairs"
+:type: "string"
+
+```
+
+```{config:option} variant network_sriov-common
+:shortdesc: "VFIO variant to use (registers `sriov` NICs with the generic `vfio-pci` driver if unset, or with `mlx5_vfio_pci` if set to `mlx5`)"
 :type: "string"
 
 ```
@@ -4088,6 +5206,13 @@ User keys can be used in search.
 
 <!-- config group network_sriov-common end -->
 <!-- config group network_zone-common start -->
+```{config:option} dns.contact network_zone-common
+:required: "no"
+:shortdesc: "Admin contact email for DNS server"
+:type: "string"
+
+```
+
 ```{config:option} dns.nameservers network_zone-common
 :required: "no"
 :shortdesc: "Comma-separated list of DNS server FQDNs (for NS records)"
@@ -4139,7 +5264,7 @@ This setting applies to both images and image aliases.
 :initialvaluedesc: "`false`"
 :shortdesc: "Whether to use a separate set of networks for the project"
 :type: "bool"
-
+This feature requires the server to be configured for OVN.
 ```
 
 ```{config:option} features.networks.zones project-features
@@ -4163,7 +5288,7 @@ This setting applies to both images and image aliases.
 :initialvaluedesc: "`true`"
 :shortdesc: "Whether to use a separate set of storage buckets for the project"
 :type: "bool"
-
+When disabled, the project shares the buckets of the `default` project.
 ```
 
 ```{config:option} features.storage.volumes project-features
@@ -4171,7 +5296,7 @@ This setting applies to both images and image aliases.
 :initialvaluedesc: "`true`"
 :shortdesc: "Whether to use a separate set of storage volumes for the project"
 :type: "bool"
-
+When disabled, the project shares the storage volumes of the `default` project.
 ```
 
 <!-- config group project-features end -->
@@ -4249,10 +5374,18 @@ To temporarily remove the restrictions, you can disable this option instead of c
 Possible values are `allow` or `block`.
 ```
 
+```{config:option} restricted.backups.servers project-restricted
+:shortdesc: "Servers that backups can be imported from"
+:type: "string"
+Specify a comma-delimited list of servers (`host` or `host:port`, as they appear in the URL) from which backups can be imported.
+If this option is not set, a restricted project can't import backups from a URL.
+```
+
 ```{config:option} restricted.cluster.groups project-restricted
 :shortdesc: "Cluster groups that can be targeted"
 :type: "string"
 If specified, this option prevents targeting cluster groups other than the provided ones.
+When a single group is listed, instances created without a target are placed in that group.
 ```
 
 ```{config:option} restricted.cluster.target project-restricted
@@ -4295,7 +5428,7 @@ When set to `allow`, {config:option}`instance-security:security.nesting` can be 
 Possible values are `unprivileged`, `isolated`, and `allow`.
 
 - When set to `unprivileged`, this option prevents setting {config:option}`instance-security:security.privileged` to `true`.
-- When set to `isolated`, this option prevents setting {config:option}`instance-security:security.privileged` and {config:option}`instance-security:security.idmap.isolated` to `true`.
+- When set to `isolated`, this option prevents setting {config:option}`instance-security:security.privileged` to `true` and {config:option}`instance-security:security.idmap.isolated` to `false`.
 - When set to `allow`, there is no restriction.
 ```
 
@@ -4341,6 +5474,8 @@ Possible values are `allow`, `block`, or `managed`.
 - When set to `block`, this option prevents using all network devices.
 - When set to `managed`, this option allows using network devices only if `network=` is set.
 - When set to `allow`, there is no restriction on which network devices can be used.
+
+Unless set to `allow`, the `host_name` option of network devices can't be set.
 ```
 
 ```{config:option} restricted.devices.pci project-restricted
@@ -4397,11 +5532,23 @@ This option specifies the host GID ranges that are allowed in the instance's {co
 This option specifies the host UID ranges that are allowed in the instance's {config:option}`instance-raw:raw.idmap` setting.
 ```
 
+```{config:option} restricted.images.servers project-restricted
+:shortdesc: "Which image servers (HTTP host) are allowed for us in this project"
+:type: "string"
+Specify a comma-delimited list of image servers domains that are allowed for use in this project.
+If this option is not set, all image servers are accessible.
+```
+
 ```{config:option} restricted.networks.access project-restricted
 :shortdesc: "Which network names are allowed for use in this project"
 :type: "string"
 Specify a comma-delimited list of network names that are allowed for use in this project.
 If this option is not set, all networks are accessible.
+
+In restricted projects with {config:option}`project-features:features.networks` enabled,
+the listed networks from the default project are shared into the project and their names
+can't be used for the project's own networks. A shared OVN network can be the `parent` of
+the project's own OVN networks.
 
 Note that this setting depends on the {config:option}`project-restricted:restricted.devices.nic` setting.
 ```
@@ -4418,6 +5565,7 @@ Specify a comma-delimited list of network integrations that can be used by netwo
 :type: "string"
 Specify a comma-delimited list of network subnets from the uplink networks that are allocated for use in this project.
 Use the form `<uplink>:<subnet>`.
+Host-side routes on bridged NICs must fall within the subnets listed for their network.
 ```
 
 ```{config:option} restricted.networks.uplinks project-restricted
@@ -4440,12 +5588,27 @@ Specify a comma-delimited list of network zones that can be used (or something u
 
 ```
 
+```{config:option} restricted.storage-pools.access project-restricted
+:shortdesc: "Which storage pool names are allowed for use in this project"
+:type: "string"
+Specify a comma-delimited list of storage pool names that are allowed for use in this project.
+If this option is not set, all storage pools are accessible.
+```
+
 ```{config:option} restricted.virtual-machines.lowlevel project-restricted
 :defaultdesc: "`block`"
 :shortdesc: "Whether to prevent using low-level VM options"
 :type: "string"
 Possible values are `allow` or `block`.
 When set to `allow`, low-level VM options like {config:option}`instance-raw:raw.qemu`, `volatile.*`, etc. can be used.
+```
+
+```{config:option} restricted.virtual-machines.nesting project-restricted
+:defaultdesc: "`allow`"
+:shortdesc: "Whether to prevent using nested virtualization"
+:type: "string"
+Possible values are `allow` or `block`.
+When set to `block`, {config:option}`instance-security:security.nesting` must be set to `false` on all virtual machines, turning off nested virtualization.
 ```
 
 <!-- config group project-restricted end -->
@@ -4488,6 +5651,15 @@ Possible values are `bzip2`, `gzip`, `lz4`, `lzma`, `xz`, `zstd` or `none`.
 Specify the number of days after which the unused cached image expires.
 ```
 
+```{config:option} network.hwaddr_pattern project-specific
+:scope: "global"
+:shortdesc: "MAC address template"
+:type: "string"
+Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+Every `x` in the template will be replaced by a random character in `0`–`f`.
+Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
+```
+
 ```{config:option} user.* project-specific
 :shortdesc: "User-provided free-form key/value pairs"
 :type: "string"
@@ -4523,6 +5695,20 @@ Possible values are `DNS-01` and `HTTP-01`.
 ```{config:option} acme.domain server-acme
 :scope: "global"
 :shortdesc: "Domain for which the certificate is issued"
+:type: "string"
+Comma separated list of domains, wildcard domains (`*.example.com`) require the `DNS-01` challenge.
+```
+
+```{config:option} acme.eab.hmac server-acme
+:scope: "global"
+:shortdesc: "HMAC key for External Account Binding"
+:type: "string"
+
+```
+
+```{config:option} acme.eab.kid server-acme
+:scope: "global"
+:shortdesc: "Key identifier for External Account Binding"
 :type: "string"
 
 ```
@@ -4567,7 +5753,95 @@ DNS resolvers to use for performing (recursive) `CNAME` resolving and apex domai
 ```
 
 <!-- config group server-acme end -->
+<!-- config group server-authorization start -->
+```{config:option} authorization.client.default server-authorization
+:scope: "global"
+:shortdesc: "Authorization driver for clients without a more specific class route"
+:type: "string"
+Routes clients that do not match a more specific class to an authorization driver.
+Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+```
+
+```{config:option} authorization.client.oidc server-authorization
+:scope: "global"
+:shortdesc: "Authorization driver for OIDC-authenticated clients"
+:type: "string"
+Routes OIDC-authenticated clients to an authorization driver.
+Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+```
+
+```{config:option} authorization.client.tls server-authorization
+:scope: "global"
+:shortdesc: "Authorization driver for unrestricted TLS clients"
+:type: "string"
+Routes clients using an unrestricted client certificate to an authorization driver.
+Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+```
+
+```{config:option} authorization.client.tls-restricted server-authorization
+:scope: "global"
+:shortdesc: "Authorization driver for restricted TLS clients"
+:type: "string"
+Routes clients using a restricted (project-scoped) client certificate to an authorization driver.
+Possible values are `allow`, `deny`, `tls`, `openfga` and `scriptlet`.
+```
+
+```{config:option} authorization.client.unix server-authorization
+:scope: "global"
+:shortdesc: "Authorization driver for local (`unix` socket) clients"
+:type: "string"
+Routes local clients connecting over the `unix` socket to an authorization driver.
+Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+```
+
+```{config:option} authorization.openfga.api.token server-authorization
+:scope: "global"
+:shortdesc: "API token of the OpenFGA server"
+:type: "string"
+
+```
+
+```{config:option} authorization.openfga.api.url server-authorization
+:scope: "global"
+:shortdesc: "URL of the OpenFGA server"
+:type: "string"
+
+```
+
+```{config:option} authorization.openfga.store.id server-authorization
+:scope: "global"
+:shortdesc: "ID of the OpenFGA permission store"
+:type: "string"
+
+```
+
+```{config:option} authorization.openfga.tls.identifier server-authorization
+:defaultdesc: "`name`"
+:scope: "global"
+:shortdesc: "Certificate attribute used as the OpenFGA user for TLS clients"
+:type: "string"
+When a TLS client is authorized by OpenFGA, this selects the certificate
+attribute used as the OpenFGA user: `fingerprint` or `name`.
+```
+
+```{config:option} authorization.scriptlet server-authorization
+:scope: "global"
+:shortdesc: "Authorization scriptlet"
+:type: "string"
+When using scriptlet-based authorization, this option stores the scriptlet.
+```
+
+<!-- config group server-authorization end -->
 <!-- config group server-cluster start -->
+```{config:option} cluster.healing_delay server-cluster
+:defaultdesc: "`0`"
+:scope: "global"
+:shortdesc: "Delay between detecting an offline cluster member and evacuating it"
+:type: "integer"
+Specify the number of seconds to wait between an offline cluster member being detected and its evacuation.
+The `cluster-member-offline` event is sent at the start of that delay, giving external tooling time to power off the member.
+```
+
 ```{config:option} cluster.healing_threshold server-cluster
 :defaultdesc: "`0`"
 :scope: "global"
@@ -4632,7 +5906,8 @@ Specify the number of seconds after which an unresponsive member is considered o
 :scope: "global"
 :shortdesc: "Maximum number of instances to move during one re-balancing run"
 :type: "integer"
-
+Only virtual machines that can be live-migrated are moved.
+A re-balancing run stops once this number of instances has been moved.
 ```
 
 ```{config:option} cluster.rebalance.cooldown server-cluster
@@ -4640,7 +5915,8 @@ Specify the number of seconds after which an unresponsive member is considered o
 :scope: "global"
 :shortdesc: "Amount of time during which an instance will not be moved again"
 :type: "string"
-
+An instance moved by a re-balancing run is not considered again until this amount of time has passed.
+The value is a sequence of space-separated `<integer><unit>` fields, with the unit being one of `S`, `M`, `H`, `d`, `w`, `m` or `y`.
 ```
 
 ```{config:option} cluster.rebalance.interval server-cluster
@@ -4648,7 +5924,8 @@ Specify the number of seconds after which an unresponsive member is considered o
 :scope: "global"
 :shortdesc: "How often (in minutes) to consider re-balancing things. 0 to disable (default)"
 :type: "integer"
-
+On every run, the cluster leader scores each online cluster member by averaging its memory usage and its 1-minute load average relative to its CPU count, both as percentages.
+Members are compared per CPU architecture, and virtual machines are live-migrated from the most loaded member to less loaded ones.
 ```
 
 ```{config:option} cluster.rebalance.threshold server-cluster
@@ -4656,7 +5933,8 @@ Specify the number of seconds after which an unresponsive member is considered o
 :scope: "global"
 :shortdesc: "Percentage load difference between most and least busy server needed to trigger a migration"
 :type: "integer"
-
+The difference is the gap between the scores of the most and least loaded servers, as a percentage of the score of the most loaded one.
+This must be a number between `10` and `100`.
 ```
 
 <!-- config group server-cluster end -->
@@ -4732,6 +6010,13 @@ If enabled, the `Access-Control-Allow-Credentials` HTTP header value is set to `
 
 ```
 
+```{config:option} core.https_allowed_websocket_origin server-core
+:scope: "global"
+:shortdesc: "Allowed `Origin` values for WebSocket connections"
+:type: "string"
+
+```
+
 ```{config:option} core.https_trusted_proxy server-core
 :scope: "global"
 :shortdesc: "Trusted servers to provide the client's address"
@@ -4785,6 +6070,15 @@ If this option is not specified, the daemon falls back to the `NO_PROXY` environ
 
 ```
 
+```{config:option} core.shutdown_action server-core
+:defaultdesc: "`shutdown`"
+:scope: "global"
+:shortdesc: "Action to perform on server shutdown"
+:type: "string"
+Specify the action to take when the daemon is being shut down.
+Supported values are `shutdown` (stop all instances) and `evacuate` (attempt to evacuate the clustered server).
+```
+
 ```{config:option} core.shutdown_timeout server-core
 :defaultdesc: "`5`"
 :scope: "global"
@@ -4813,7 +6107,10 @@ Set this option to `true` to enable the syslog unixgram socket to receive log me
 :scope: "global"
 :shortdesc: "Whether to automatically trust clients signed by the CA"
 :type: "bool"
-
+This only applies when a `server.ca` file is present.
+When enabled, any valid client certificate issued by the CA and not listed in `ca.crl` is trusted without being added to the trust store.
+Such certificates get full access to the server unless they are added to the trust store as restricted certificates.
+When disabled, certificates issued by the CA still need to be added to the trust store.
 ```
 
 <!-- config group server-core end -->
@@ -4890,7 +6187,7 @@ Specify the protocol, name or IP and port. For example `tcp://syslog01.int.examp
 
 ```{config:option} logging.NAME.target.ca_cert server-logging
 :scope: "global"
-:shortdesc: "CA certificate for the server"
+:shortdesc: "CA certificates for the server (PEM bundle)"
 :type: "string"
 
 ```
@@ -4958,7 +6255,7 @@ The events can be any combination of `lifecycle`, `logging`, and `network-acl`.
 <!-- config group server-loki start -->
 ```{config:option} loki.api.ca_cert server-loki
 :scope: "global"
-:shortdesc: "CA certificate for the Loki server"
+:shortdesc: "CA certificates for the Loki server (PEM bundle)"
 :type: "string"
 
 ```
@@ -5018,13 +6315,6 @@ The events can be any combination of `lifecycle`, `logging`, and `network-acl`.
 
 <!-- config group server-loki end -->
 <!-- config group server-miscellaneous start -->
-```{config:option} authorization.scriptlet server-miscellaneous
-:scope: "global"
-:shortdesc: "Authorization scriptlet"
-:type: "string"
-When using scriptlet-based authorization, this option stores the scriptlet.
-```
-
 ```{config:option} backups.compression_algorithm server-miscellaneous
 :defaultdesc: "`gzip`"
 :scope: "global"
@@ -5049,6 +6339,16 @@ container instead, using more system resources but reducing the impact
 of a crash.
 ```
 
+```{config:option} instances.migration.bwlimit server-miscellaneous
+:defaultdesc: "`128MiB` (QEMU default)"
+:scope: "global"
+:shortdesc: "Bandwidth limit for virtual machine live migrations"
+:type: "string"
+The upper limit to be placed on the bandwidth used by the memory and state
+transfer of each virtual machine live migration.
+When unset, the QEMU default of 128MiB/s (about 1Gbit/s) applies.
+```
+
 ```{config:option} instances.nic.host_name server-miscellaneous
 :defaultdesc: "`random`"
 :scope: "global"
@@ -5068,10 +6368,28 @@ When using custom automatic instance placement logic, this option stores the scr
 See {ref}`clustering-instance-placement-scriptlet` for more information.
 ```
 
+```{config:option} instances.tpm.platform_cert server-miscellaneous
+:scope: "global"
+:shortdesc: "Platform CA certificate used to provision TPM Endorsement Keys (PEM bundle)"
+:type: "string"
+PEM encoded platform CA certificate used to sign the Endorsement
+Key and platform certificate of newly created TPM devices.
+Must be set together with `instances.tpm.platform_key`.
+```
+
+```{config:option} instances.tpm.platform_key server-miscellaneous
+:scope: "global"
+:shortdesc: "Private key for the TPM platform CA certificate (PEM private key)"
+:type: "string"
+PEM encoded private key matching `instances.tpm.platform_cert`.
+Used to sign the Endorsement Key and platform certificate of newly
+created TPM devices.
+```
+
 ```{config:option} network.ovn.ca_cert server-miscellaneous
 :defaultdesc: "Content of `/etc/ovn/ovn-central.crt` if present"
 :scope: "global"
-:shortdesc: "OVN SSL certificate authority"
+:shortdesc: "OVN SSL certificate authorities (PEM bundle)"
 :type: "string"
 
 ```
@@ -5079,7 +6397,7 @@ See {ref}`clustering-instance-placement-scriptlet` for more information.
 ```{config:option} network.ovn.client_cert server-miscellaneous
 :defaultdesc: "Content of `/etc/ovn/cert_host` if present"
 :scope: "global"
-:shortdesc: "OVN SSL client certificate"
+:shortdesc: "OVN SSL client certificate (PEM bundle)"
 :type: "string"
 
 ```
@@ -5087,7 +6405,7 @@ See {ref}`clustering-instance-placement-scriptlet` for more information.
 ```{config:option} network.ovn.client_key server-miscellaneous
 :defaultdesc: "Content of `/etc/ovn/key_host` if present"
 :scope: "global"
-:shortdesc: "OVN SSL client key"
+:shortdesc: "OVN SSL client key (PEM private key)"
 :type: "string"
 
 ```
@@ -5132,21 +6450,21 @@ Specify the volume using the syntax `POOL/VOLUME`.
 
 ```{config:option} storage.linstor.ca_cert server-miscellaneous
 :scope: "global"
-:shortdesc: "LINSTOR SSL certificate authority"
+:shortdesc: "LINSTOR SSL certificate authorities (PEM bundle)"
 :type: "string"
 
 ```
 
 ```{config:option} storage.linstor.client_cert server-miscellaneous
 :scope: "global"
-:shortdesc: "LINSTOR SSL client certificate"
+:shortdesc: "LINSTOR SSL client certificate (PEM bundle)"
 :type: "string"
 
 ```
 
 ```{config:option} storage.linstor.client_key server-miscellaneous
 :scope: "global"
-:shortdesc: "LINSTOR SSL client key"
+:shortdesc: "LINSTOR SSL client key (PEM private key)"
 :type: "string"
 
 ```
@@ -5165,20 +6483,40 @@ Specify the volume using the syntax `POOL/VOLUME`.
 Set this option to the name of the local LINSTOR satellite node, should it be different from the Incus server name.
 ```
 
+```{config:option} storage.logs_volume server-miscellaneous
+:scope: "local"
+:shortdesc: "Volume to use to store instance log directories"
+:type: "string"
+Specify the volume using the syntax `POOL/VOLUME`.
+```
+
 <!-- config group server-miscellaneous end -->
+<!-- config group server-network start -->
+```{config:option} network.hwaddr_pattern server-network
+:defaultdesc: "`10:66:6a:xx:xx:xx`"
+:scope: "global"
+:shortdesc: "MAC address template"
+:type: "string"
+Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+Every `x` in the template will be replaced by a random character in `0`–`f`.
+Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
+```
+
+<!-- config group server-network end -->
 <!-- config group server-oidc start -->
 ```{config:option} oidc.audience server-oidc
 :scope: "global"
 :shortdesc: "Expected audience value for the application"
 :type: "string"
 This value is required by some providers.
+Opaque access tokens are rejected when set as the audience can't be verified on those.
 ```
 
 ```{config:option} oidc.claim server-oidc
 :scope: "global"
 :shortdesc: "OpenID Connect claim to use as the username"
 :type: "string"
-
+Note that the claim must be contained in the access token or, for opaque access tokens, in the ID token.
 ```
 
 ```{config:option} oidc.client.id server-oidc
@@ -5203,30 +6541,15 @@ This value is required by some providers.
 ```
 
 <!-- config group server-oidc end -->
-<!-- config group server-openfga start -->
-```{config:option} openfga.api.token server-openfga
-:scope: "global"
-:shortdesc: "API token of the OpenFGA server"
-:type: "string"
-
-```
-
-```{config:option} openfga.api.url server-openfga
-:scope: "global"
-:shortdesc: "URL of the OpenFGA server"
-:type: "string"
-
-```
-
-```{config:option} openfga.store.id server-openfga
-:scope: "global"
-:shortdesc: "ID of the OpenFGA permission store"
-:type: "string"
-
-```
-
-<!-- config group server-openfga end -->
 <!-- config group storage_btrfs-common start -->
+```{config:option} btrfs.create_options storage_btrfs-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Additional options to pass to `mkfs.btrfs` when creating the pool"
+:type: "string"
+
+```
+
 ```{config:option} btrfs.mount_options storage_btrfs-common
 :default: "`user_subvol_rm_allowed`"
 :scope: "global"
@@ -5340,12 +6663,22 @@ This value is required by some providers.
 
 ```
 
+```{config:option} ceph.rbd.backend storage_ceph-common
+:default: "`krbd`"
+:scope: "global"
+:shortdesc: "Whether to use the RBD kernel driver (`krbd`) or `librbd` through `qemu-nbd` (`librbd`)"
+:type: "string"
+
+```
+
 ```{config:option} ceph.rbd.clone_copy storage_ceph-common
 :default: "`true`"
 :scope: "global"
 :shortdesc: "Whether to use RBD lightweight clones rather than full dataset copies"
 :type: "bool"
-
+When disabled, new volumes are still cloned from their source but flattened in the
+background right after creation, so the source can only be fully removed once that
+has completed.
 ```
 
 ```{config:option} ceph.rbd.du storage_ceph-common
@@ -5496,10 +6829,10 @@ This value is required by some providers.
 
 ```
 
-```{config:option} cephobject.radosgw.endpoint_cert_file storage_cephobject-common
+```{config:option} cephobject.radosgw.endpoint_cert storage_cephobject-common
 :default: "-"
 :scope: "global"
-:shortdesc: "Path to the file containing the TLS client certificate to use for endpoint communication"
+:shortdesc: "TLS certificate (PEM bundle) to trust for endpoint communication"
 :type: "string"
 
 ```
@@ -5572,6 +6905,13 @@ This value is required by some providers.
 
 ```
 
+```{config:option} linstor.raw.* storage_linstor-common
+:scope: "global"
+:shortdesc: "Extra LINSTOR properties to set. For example, `BCache/PoolName` is encoded as `linstor.raw.BCache/PoolName`."
+:type: "string"
+
+```
+
 ```{config:option} linstor.resource_group.name storage_linstor-common
 :default: "`incus`"
 :scope: "global"
@@ -5600,6 +6940,14 @@ This value is required by some providers.
 :default: "`incus-volume-`"
 :scope: "global"
 :shortdesc: "The prefix to use for the internal names of LINSTOR-managed volumes. Cannot be updated after the storage pool is created"
+:type: "string"
+
+```
+
+```{config:option} source storage_linstor-common
+:default: "`incus`"
+:scope: "global"
+:shortdesc: "LINSTOR storage pool name. Alias for `linstor.resource_group.name`. Use either either one or the other or make sure they have the same value."
 :type: "string"
 
 ```
@@ -5663,9 +7011,9 @@ This value is required by some providers.
 ```
 
 ```{config:option} size storage_lvm-common
-:default: "auto (20% of free disk space, >= 5 GiB and <= 30 GiB)"
+:default: "auto (20% of free disk space, >= 5 GiB and <= 30 GiB) for `lvm`."
 :scope: "local"
-:shortdesc: "Size of the storage pool when creating loop-based pools (in bytes, suffixes supported, can be increased to grow storage pool). Not usable with `lvmcluster`."
+:shortdesc: "Storage pool size (in bytes, suffixes supported, can be increased to grow storage pool). `lvmcluster` pools: cannot set at creation, but can be updated."
 :type: "string"
 
 ```
@@ -5770,6 +7118,14 @@ This value is required by some providers.
 
 <!-- config group storage_truenas-common end -->
 <!-- config group storage_volume_btrfs-common start -->
+```{config:option} btrfs.compression storage_volume_btrfs-common
+:condition: "appropriate driver"
+:default: "same as `volume.btrfs.compression`"
+:shortdesc: "Compression algorithm to set on the volume, mapping to the Btrfs `compression` property (for example `zstd`, `lzo`, `zlib` or `none`)"
+:type: "string"
+
+```
+
 ```{config:option} initial.gid storage_volume_btrfs-common
 :condition: "custom volume with content type `filesystem`"
 :default: "same as `volume.initial.gid` or `0`"
@@ -5791,6 +7147,14 @@ This value is required by some providers.
 :default: "same as `volume.initial.uid` or `0`"
 :shortdesc: "UID of the volume owner in the instance"
 :type: "int"
+
+```
+
+```{config:option} migration.follow_instance storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "`false`"
+:shortdesc: "Move the volume along with the virtual machine it's attached to when it moves to another cluster member"
+:type: "bool"
 
 ```
 
@@ -5831,7 +7195,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_btrfs-common
@@ -5839,7 +7203,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_btrfs-common
@@ -5860,6 +7224,14 @@ This value is required by some providers.
 
 <!-- config group storage_volume_btrfs-common end -->
 <!-- config group storage_volume_ceph-common start -->
+```{config:option} block.create_options storage_volume_ceph-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.create_options`"
+:shortdesc: "Additional options to pass to the file system creation tool when formatting the volume"
+:type: "string"
+
+```
+
 ```{config:option} block.filesystem storage_volume_ceph-common
 :condition: "block-based volume with content type `filesystem`"
 :default: "same as `volume.block.filesystem`"
@@ -5937,7 +7309,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_ceph-common
@@ -5945,7 +7317,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_ceph-common
@@ -6027,7 +7399,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_cephfs-common
@@ -6035,7 +7407,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_cephfs-common
@@ -6080,6 +7452,14 @@ This value is required by some providers.
 
 ```
 
+```{config:option} migration.follow_instance storage_volume_dir-common
+:condition: "custom volume"
+:default: "`false`"
+:shortdesc: "Move the volume along with the virtual machine it's attached to when it moves to another cluster member"
+:type: "bool"
+
+```
+
 ```{config:option} security.shared storage_volume_dir-common
 :condition: "custom block volume"
 :default: "same as `volume.security.shared` or `false`"
@@ -6117,7 +7497,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_dir-common
@@ -6125,7 +7505,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_dir-common
@@ -6146,6 +7526,14 @@ This value is required by some providers.
 
 <!-- config group storage_volume_dir-common end -->
 <!-- config group storage_volume_linstor-common start -->
+```{config:option} block.create_options storage_volume_linstor-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.create_options`"
+:shortdesc: "Additional options to pass to the file system creation tool when formatting the volume"
+:type: "string"
+
+```
+
 ```{config:option} block.filesystem storage_volume_linstor-common
 :condition: "block-based volume with content type `filesystem`"
 :default: "same as `volume.block.filesystem`"
@@ -6210,6 +7598,13 @@ This value is required by some providers.
 
 ```
 
+```{config:option} linstor.raw.* storage_volume_linstor-common
+:scope: "global"
+:shortdesc: "Extra LINSTOR properties to set. For example, `BCache/PoolName` is encoded as `linstor.raw.BCache/PoolName`."
+:type: "string"
+
+```
+
 ```{config:option} linstor.remove_snapshots storage_volume_linstor-common
 :condition: "-"
 :default: "same as `volume.linstor.remove_snapshots` or `false`"
@@ -6255,7 +7650,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_linstor-common
@@ -6263,7 +7658,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_linstor-common
@@ -6284,6 +7679,14 @@ This value is required by some providers.
 
 <!-- config group storage_volume_linstor-common end -->
 <!-- config group storage_volume_lvm-common start -->
+```{config:option} block.create_options storage_volume_lvm-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.create_options`"
+:shortdesc: "Additional options to pass to the file system creation tool when formatting the volume"
+:type: "string"
+
+```
+
 ```{config:option} block.filesystem storage_volume_lvm-common
 :condition: "block-based volume with content type `filesystem`"
 :default: "same as `volume.block.filesystem`"
@@ -6298,6 +7701,15 @@ This value is required by some providers.
 :shortdesc: "Mount options for block-backed file system volumes"
 :type: "string"
 
+```
+
+```{config:option} block.type storage_volume_lvm-common
+:condition: "`lvmcluster` driver, VM or custom volume with content type `block`"
+:default: "same as `volume.block.type` or `qcow2`"
+:shortdesc: "Type of the block volume"
+:type: "string"
+Possible values are `qcow2` and `raw`.
+The type cannot be changed after the volume is created.
 ```
 
 ```{config:option} initial.gid storage_volume_lvm-common
@@ -6324,8 +7736,16 @@ This value is required by some providers.
 
 ```
 
+```{config:option} lvm.snapshots.chunk_size storage_volume_lvm-common
+:condition: "pool without a thin pool"
+:default: "same as `volume.lvm.snapshots.chunk_size` or LVM's default (4KiB)"
+:shortdesc: "Copy-on-write chunk size of new snapshots (power of two between 4KiB and 512KiB)"
+:type: "string"
+
+```
+
 ```{config:option} lvm.stripes storage_volume_lvm-common
-:condition: "-"
+:condition: "pool not using a thin pool (`lvm.use_thinpool=false` or `lvmcluster` driver)"
 :default: "same as `volume.lvm.stripes`"
 :shortdesc: "Number of stripes to use for new volumes (or thin pool volume)"
 :type: "string"
@@ -6333,10 +7753,27 @@ This value is required by some providers.
 ```
 
 ```{config:option} lvm.stripes.size storage_volume_lvm-common
-:condition: "-"
+:condition: "pool not using a thin pool (`lvm.use_thinpool=false` or `lvmcluster` driver)"
 :default: "same as `volume.lvm.stripes.size`"
 :shortdesc: "Size of stripes to use (at least 4096 bytes and multiple of 512 bytes)"
 :type: "string"
+
+```
+
+```{config:option} lvmcluster.remove_snapshots storage_volume_lvm-common
+:condition: "`lvmcluster` driver"
+:default: "same as `volume.lvmcluster.remove_snapshots` or `false`"
+:shortdesc: "Remove snapshots as needed"
+:type: "bool"
+Only the most recent snapshot of a `qcow2` volume can be restored.
+When this option is enabled, restoring an older snapshot deletes all the snapshots taken after it.
+```
+
+```{config:option} migration.follow_instance storage_volume_lvm-common
+:condition: "custom volume"
+:default: "`false`"
+:shortdesc: "Move the volume along with the virtual machine it's attached to when it moves to another cluster member"
+:type: "bool"
 
 ```
 
@@ -6376,7 +7813,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_lvm-common
@@ -6384,7 +7821,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_lvm-common
@@ -6405,6 +7842,14 @@ This value is required by some providers.
 
 <!-- config group storage_volume_lvm-common end -->
 <!-- config group storage_volume_truenas-common start -->
+```{config:option} block.create_options storage_volume_truenas-common
+:condition: "-"
+:default: "same as `volume.block.create_options`"
+:shortdesc: "Additional options to pass to the file system creation tool when formatting the volume"
+:type: "string"
+
+```
+
 ```{config:option} block.filesystem storage_volume_truenas-common
 :condition: "-"
 :default: "same as `volume.block.filesystem`"
@@ -6482,7 +7927,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_truenas-common
@@ -6490,7 +7935,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_truenas-common
@@ -6535,6 +7980,14 @@ This value is required by some providers.
 
 <!-- config group storage_volume_truenas-common end -->
 <!-- config group storage_volume_zfs-common start -->
+```{config:option} block.create_options storage_volume_zfs-common
+:condition: "block-based volume with content type `filesystem` (`zfs.block_mode` enabled)"
+:default: "same as `volume.block.create_options`"
+:shortdesc: "Additional options to pass to the file system creation tool when formatting the volume"
+:type: "string"
+
+```
+
 ```{config:option} block.filesystem storage_volume_zfs-common
 :condition: "block-based volume with content type `filesystem` (`zfs.block_mode` enabled)"
 :default: "same as `volume.block.filesystem`"
@@ -6575,6 +8028,14 @@ This value is required by some providers.
 
 ```
 
+```{config:option} migration.follow_instance storage_volume_zfs-common
+:condition: "custom volume"
+:default: "`false`"
+:shortdesc: "Move the volume along with the virtual machine it's attached to when it moves to another cluster member"
+:type: "bool"
+
+```
+
 ```{config:option} security.shared storage_volume_zfs-common
 :condition: "custom block volume"
 :default: "same as `volume.security.shared` or `false`"
@@ -6612,7 +8073,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.expiry.manual storage_volume_zfs-common
@@ -6620,7 +8081,7 @@ This value is required by some providers.
 :default: "same as `volume.snapshot.expiry.manual`"
 :shortdesc: "{{snapshot_expiry_format}}"
 :type: "string"
-
+{{snapshot_expiry_detail}}
 ```
 
 ```{config:option} snapshots.pattern storage_volume_zfs-common

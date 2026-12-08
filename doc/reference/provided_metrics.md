@@ -13,6 +13,8 @@ The following instance metrics are provided:
 
 * - Metric
   - Description
+* - `incus_boot_time_seconds`
+  - Unix timestamp when the guest was booted
 * - `incus_cpu_effective_total`
   - Total number of effective CPUs
 * - `incus_cpu_seconds_total{cpu="<cpu>", mode="<mode>"}`
@@ -89,6 +91,25 @@ The following instance metrics are provided:
   - Amount of transmitted packets on a given interface
 * - `incus_procs_total`
   - Number of running processes
+* - `incus_time_seconds`
+  - Current time from guest in seconds since epoch
+```
+
+## Project metrics
+
+The following project metrics are provided:
+
+```{list-table}
+   :header-rows: 1
+
+* - Metric
+  - Description
+* - `incus_project_resources_total{project="<project>",resource="<resource>"}`
+  - Current count of resources in a project
+* - `incus_project_limit{project="<project>",resource="<resource>"}`
+  - Configured limit for a resource in a project (-1 if unlimited)
+* - `incus_project_usage{project="<project>",resource="<resource>"}`
+  - Current usage of a limited resource in a project
 ```
 
 ## Internal metrics
@@ -100,6 +121,14 @@ The following internal metrics are provided:
 
 * - Metric
   - Description
+* - `incus_cluster_member{member="<member>",architecture="<arch>",failure_domain="<domain>"}`
+  - Information about a cluster member (always `1`)
+* - `incus_cluster_member_group{member="<member>",group="<group>"}`
+  - Set to `1` for every cluster group the member belongs to
+* - `incus_cluster_member_role{member="<member>",role="<role>"}`
+  - Set to `1` for every role the cluster member holds
+* - `incus_cluster_member_status{member="<member>",status="<status>"}`
+  - Whether the cluster member is in the given status (`1` or `0`)
 * - `incus_go_alloc_bytes_total`
   - Total number of bytes allocated (even if freed)
 * - `incus_go_alloc_bytes`
@@ -148,6 +177,10 @@ The following internal metrics are provided:
   - Number of bytes obtained from system
 * - `incus_operations_total`
   - Number of running operations
+* - `incus_storage_pool_size_bytes{pool="<pool>",driver="<driver>"}`
+  - Total space of the storage pool (in bytes)
+* - `incus_storage_pool_used_bytes{pool="<pool>",driver="<driver>"}`
+  - Used space of the storage pool (in bytes)
 * - `incus_uptime_seconds`
   - Daemon uptime (in seconds)
 * - `incus_warnings_total`

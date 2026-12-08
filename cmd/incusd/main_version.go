@@ -5,8 +5,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/version"
+	"github.com/lxc/incus/v7/internal/version"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdVersion struct {
@@ -17,7 +17,7 @@ func (c *cmdVersion) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "version"
 	cmd.Short = "Show the server version"
-	cmd.Long = cli.FormatSection("Description",
+	cmd.Long = cli.FormatSection("Description:",
 		`Show the server version`)
 
 	cmd.RunE = c.run

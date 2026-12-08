@@ -3,10 +3,10 @@ package main
 import (
 	"slices"
 
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 var networkOVNChassis *bool
@@ -17,7 +17,7 @@ func networkUpdateOVNChassis(s *state.State, heartbeatData *cluster.APIHeartbeat
 	hasOVNChassis := false
 	localOVNChassis := false
 	for _, n := range heartbeatData.Members {
-		if slices.Contains(n.Roles, db.ClusterRoleOVNChassis) {
+		if slices.Contains(n.Roles, string(db.ClusterRoleOVNChassis)) {
 			if n.Address == localAddress {
 				localOVNChassis = true
 			}

@@ -4,20 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
-	bgpAPI "github.com/osrg/gobgp/v3/api"
-	bgpPacket "github.com/osrg/gobgp/v3/pkg/packet/bgp"
-	bgpServer "github.com/osrg/gobgp/v3/pkg/server"
-	"google.golang.org/protobuf/types/known/anypb"
+	bgpAPI "github.com/osrg/gobgp/v4/api"
+	bgpAPIutil "github.com/osrg/gobgp/v4/pkg/apiutil"
+	bgpConfig "github.com/osrg/gobgp/v4/pkg/config/oc"
+	bgpPacket "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	bgpServer "github.com/osrg/gobgp/v4/pkg/server"
 
-	"github.com/lxc/incus/v6/internal/ports"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
+	"github.com/lxc/incus/v7/internal/ports"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 // Server represents a BGP server instance.
@@ -38,14 +42,26 @@ type path struct {
 	owner   string
 	prefix  net.IPNet
 	nexthop net.IP
+
+	communities []uint32
 }
 
 type peer struct {
 	address  net.IP
+	iface    string
 	asn      uint32
 	password string
 	holdtime uint64
 	count    int
+}
+
+// peerKey returns the map key for a peer (its address or interface name).
+func peerKey(address net.IP, iface string) string {
+	if address != nil {
+		return address.String()
+	}
+
+	return iface
 }
 
 // NewServer returns a new server instance.
@@ -57,9 +73,6 @@ func NewServer() *Server {
 	}
 
 	return s
-}
-
-func (s *Server) setup() {
 }
 
 // Start sets up the BGP listener.
@@ -74,8 +87,19 @@ func (s *Server) start(address string, asn uint32, routerID net.IP) error {
 		return errors.New("BGP listener is already running")
 	}
 
+	// Setup the logger.
+	logHandler := logger.NewSlogHandler(func(lvl logger.SlogLevel, msg string, ctx, attrs logger.Ctx) {
+		if slices.Contains([]logger.SlogLevel{logger.SlogDebug, logger.SlogInfo}, lvl) {
+			return
+		}
+
+		logger.Warn("bgp: "+msg, ctx)
+	})
+	logLevel := &slog.LevelVar{}
+	logLevel.Set(slog.LevelWarn)
+
 	// Spawn the BGP goroutines.
-	s.bgp = bgpServer.NewBgpServer(bgpServer.LoggerOption(&logWrapper{logger.Log}))
+	s.bgp = bgpServer.NewBgpServer(bgpServer.LoggerOption(slog.New(logHandler), logLevel))
 	go s.bgp.Serve()
 
 	// Get the address and port.
@@ -120,7 +144,7 @@ func (s *Server) start(address string, asn uint32, routerID net.IP) error {
 	// Add existing paths.
 	s.paths = map[string]path{}
 	for _, path := range oldPaths {
-		err := s.addPrefix(path.prefix, path.nexthop, path.owner)
+		err := s.addPrefix(path.prefix, path.nexthop, path.owner, path.communities)
 		if err != nil {
 			return err
 		}
@@ -132,11 +156,14 @@ func (s *Server) start(address string, asn uint32, routerID net.IP) error {
 
 	// Add existing peers.
 	s.peers = map[string]peer{}
-	for _, peer := range oldPeers {
-		err := s.addPeer(peer.address, peer.asn, peer.password, peer.holdtime)
+	for peerName, peer := range oldPeers {
+		err := s.addPeer(peer.address, peer.iface, peer.asn, peer.password, peer.holdtime)
 		if err != nil {
 			return err
 		}
+
+		// Preserve the reference count for shared peers.
+		s.peers[peerName] = peer
 	}
 
 	// Record the address.
@@ -160,7 +187,7 @@ func (s *Server) stop() error {
 
 	// Remove all the peers.
 	for _, peer := range s.peers {
-		err := s.removePeer(peer.address)
+		err := s.removePeer(peer.address, peer.iface)
 		if err != nil {
 			return err
 		}
@@ -227,18 +254,18 @@ func (s *Server) configure(address string, asn uint32, routerID net.IP) error {
 }
 
 // AddPrefix adds a new prefix to the BGP server.
-func (s *Server) AddPrefix(subnet net.IPNet, nexthop net.IP, owner string) error {
+func (s *Server) AddPrefix(subnet net.IPNet, nexthop net.IP, owner string, communities []uint32) error {
 	// Locking.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.addPrefix(subnet, nexthop, owner)
+	return s.addPrefix(subnet, nexthop, owner, communities)
 }
 
-func (s *Server) addPrefix(subnet net.IPNet, nexthop net.IP, owner string) error {
+func (s *Server) addPrefix(subnet net.IPNet, nexthop net.IP, owner string, communities []uint32) error {
 	// Check for an existing entry.
 	for _, path := range s.paths {
-		if path.owner != owner || path.prefix.String() != subnet.String() || path.nexthop.String() != nexthop.String() {
+		if path.owner != owner || path.prefix.String() != subnet.String() || path.nexthop.String() != nexthop.String() || !slices.Equal(path.communities, communities) {
 			continue
 		}
 
@@ -249,36 +276,80 @@ func (s *Server) addPrefix(subnet net.IPNet, nexthop net.IP, owner string) error
 	prefixLen, _ := subnet.Mask.Size()
 	prefix := subnet.IP.String()
 
-	nlri, _ := anypb.New(&bgpAPI.IPAddressPrefix{
+	nlri := &bgpAPI.NLRI{Nlri: &bgpAPI.NLRI_Prefix{Prefix: &bgpAPI.IPAddressPrefix{
 		Prefix:    prefix,
 		PrefixLen: uint32(prefixLen),
-	})
+	}}}
 
-	aOrigin, _ := anypb.New(&bgpAPI.OriginAttribute{
+	aOrigin := &bgpAPI.Attribute_Origin{Origin: &bgpAPI.OriginAttribute{
 		Origin: 0,
-	})
+	}}
+
+	aCommunities := &bgpAPI.Attribute_Communities{Communities: &bgpAPI.CommunitiesAttribute{
+		Communities: communities,
+	}}
 
 	// Add the prefix to the server.
 	var pathUUID string
 	if s.bgp != nil {
 		if subnet.IP.To4() != nil {
 			// IPv4 prefix.
-			aNextHop, _ := anypb.New(&bgpAPI.NextHopAttribute{
-				NextHop: nexthop.String(),
-			})
+			family := &bgpAPI.Family{
+				Afi:  bgpAPI.Family_AFI_IP,
+				Safi: bgpAPI.Family_SAFI_UNICAST,
+			}
 
-			resp, err := s.bgp.AddPath(context.Background(), &bgpAPI.AddPathRequest{
-				Path: &bgpAPI.Path{
-					Family: &bgpAPI.Family{Afi: bgpAPI.Family_AFI_IP, Safi: bgpAPI.Family_SAFI_UNICAST},
-					Nlri:   nlri,
-					Pattrs: []*anypb.Any{aOrigin, aNextHop},
+			aNextHop := &bgpAPI.Attribute_NextHop{NextHop: &bgpAPI.NextHopAttribute{
+				NextHop: nexthop.String(),
+			}}
+
+			pattrs := []*bgpAPI.Attribute{
+				{
+					Attr: aOrigin,
 				},
+				{
+					Attr: aNextHop,
+				},
+			}
+
+			if len(communities) > 0 {
+				pattrs = append(pattrs, &bgpAPI.Attribute{Attr: aCommunities})
+			}
+
+			path := &bgpAPI.Path{
+				Family: family,
+				Nlri:   nlri,
+				Pattrs: pattrs,
+			}
+
+			utilNlri, err := bgpAPIutil.GetNativeNlri(path)
+			if err != nil {
+				return err
+			}
+
+			utilAttrs, err := bgpAPIutil.GetNativePathAttributes(path)
+			if err != nil {
+				return err
+			}
+
+			utilPath := &bgpAPIutil.Path{
+				Family: bgpPacket.NewFamily(bgpPacket.AFI_IP, bgpPacket.SAFI_UNICAST),
+				Nlri:   utilNlri,
+				Attrs:  utilAttrs,
+			}
+
+			resp, err := s.bgp.AddPath(bgpAPIutil.AddPathRequest{
+				Paths: []*bgpAPIutil.Path{utilPath},
 			})
 			if err != nil {
 				return err
 			}
 
-			pathUUID = string(resp.Uuid)
+			if len(resp) != 1 {
+				return errors.New("Expected single response from AddPath")
+			}
+
+			pathUUID = string(resp[0].UUID.String())
 		} else {
 			// IPv6 prefix.
 			family := &bgpAPI.Family{
@@ -286,24 +357,59 @@ func (s *Server) addPrefix(subnet net.IPNet, nexthop net.IP, owner string) error
 				Safi: bgpAPI.Family_SAFI_UNICAST,
 			}
 
-			v6Attrs, _ := anypb.New(&bgpAPI.MpReachNLRIAttribute{
+			v6Attrs := &bgpAPI.Attribute_MpReach{MpReach: &bgpAPI.MpReachNLRIAttribute{
 				Family:   family,
 				NextHops: []string{nexthop.String()},
-				Nlris:    []*anypb.Any{nlri},
-			})
+				Nlris:    []*bgpAPI.NLRI{nlri},
+			}}
 
-			resp, err := s.bgp.AddPath(context.Background(), &bgpAPI.AddPathRequest{
-				Path: &bgpAPI.Path{
-					Family: family,
-					Nlri:   nlri,
-					Pattrs: []*anypb.Any{aOrigin, v6Attrs},
+			pattrs := []*bgpAPI.Attribute{
+				{
+					Attr: aOrigin,
 				},
+				{
+					Attr: v6Attrs,
+				},
+			}
+
+			if len(communities) > 0 {
+				pattrs = append(pattrs, &bgpAPI.Attribute{Attr: aCommunities})
+			}
+
+			path := &bgpAPI.Path{
+				Family: family,
+				Nlri:   nlri,
+				Pattrs: pattrs,
+			}
+
+			utilNlri, err := bgpAPIutil.GetNativeNlri(path)
+			if err != nil {
+				return err
+			}
+
+			utilAttrs, err := bgpAPIutil.GetNativePathAttributes(path)
+			if err != nil {
+				return err
+			}
+
+			utilPath := &bgpAPIutil.Path{
+				Family: bgpPacket.NewFamily(bgpPacket.AFI_IP6, bgpPacket.SAFI_UNICAST),
+				Nlri:   utilNlri,
+				Attrs:  utilAttrs,
+			}
+
+			resp, err := s.bgp.AddPath(bgpAPIutil.AddPathRequest{
+				Paths: []*bgpAPIutil.Path{utilPath},
 			})
 			if err != nil {
 				return err
 			}
 
-			pathUUID = string(resp.Uuid)
+			if len(resp) != 1 {
+				return errors.New("Expected single response from AddPath")
+			}
+
+			pathUUID = string(resp[0].UUID.String())
 		}
 	} else {
 		// Generate a dummy UUID.
@@ -312,9 +418,10 @@ func (s *Server) addPrefix(subnet net.IPNet, nexthop net.IP, owner string) error
 
 	// Add path to the map.
 	s.paths[pathUUID] = path{
-		prefix:  subnet,
-		nexthop: nexthop,
-		owner:   owner,
+		prefix:      subnet,
+		nexthop:     nexthop,
+		owner:       owner,
+		communities: communities,
 	}
 
 	return nil
@@ -378,8 +485,13 @@ func (s *Server) removePrefix(subnet net.IPNet, nexthop net.IP) error {
 func (s *Server) removePrefixByUUID(pathUUID string) error {
 	// Remove it from the BGP server.
 	if s.bgp != nil {
-		err := s.bgp.DeletePath(context.Background(), &bgpAPI.DeletePathRequest{Uuid: []byte(pathUUID)})
-		if err != nil && err.Error() != "can't find a specified path" {
+		nativeUUID, err := uuid.Parse(pathUUID)
+		if err != nil {
+			return err
+		}
+
+		err = s.bgp.DeletePath(bgpAPIutil.DeletePathRequest{UUIDs: []uuid.UUID{nativeUUID}})
+		if err != nil && !strings.HasPrefix(err.Error(), "can't find a specified path") {
 			return err
 		}
 	}
@@ -391,40 +503,50 @@ func (s *Server) removePrefixByUUID(pathUUID string) error {
 }
 
 // AddPeer adds a new BGP peer.
-func (s *Server) AddPeer(address net.IP, asn uint32, password string, holdTime uint64) error {
+func (s *Server) AddPeer(address net.IP, iface string, asn uint32, password string, holdTime uint64) error {
 	// Locking.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.addPeer(address, asn, password, holdTime)
+	return s.addPeer(address, iface, asn, password, holdTime)
 }
 
-func (s *Server) addPeer(address net.IP, asn uint32, password string, holdTime uint64) error {
+func (s *Server) addPeer(address net.IP, iface string, asn uint32, password string, holdTime uint64) error {
+	peerName := peerKey(address, iface)
+
 	// Look for an existing peer.
-	bgpPeer, bgpPeerExists := s.peers[address.String()]
+	bgpPeer, bgpPeerExists := s.peers[peerName]
 	if bgpPeerExists {
 		if bgpPeer.asn != asn {
-			return fmt.Errorf("Peer %q already used but with differing ASN (%d vs %d)", address, asn, bgpPeer.asn)
+			return fmt.Errorf("Peer %q already used but with differing ASN (%d vs %d)", peerName, asn, bgpPeer.asn)
 		}
 
 		if bgpPeer.password != password {
-			return fmt.Errorf("Peer %q already used but with a different password", address)
+			return fmt.Errorf("Peer %q already used but with a different password", peerName)
 		}
 
 		// Reuse the existing entry.
 		bgpPeer.count++
-		s.peers[address.String()] = bgpPeer
+		s.peers[peerName] = bgpPeer
 		return nil
+	}
+
+	// Setup the peer configuration (unnumbered peers use the interface name).
+	conf := &bgpAPI.PeerConf{
+		PeerAsn:      asn,
+		AuthPassword: password,
+	}
+
+	if address != nil {
+		conf.NeighborAddress = address.String()
+	} else {
+		conf.NeighborInterface = iface
 	}
 
 	// Setup the configuration.
 	n := &bgpAPI.Peer{
 		// Peer information.
-		Conf: &bgpAPI.PeerConf{
-			NeighborAddress: address.String(),
-			PeerAsn:         uint32(asn),
-			AuthPassword:    password,
-		},
+		Conf: conf,
 
 		// Allow for 120s offline before route removal.
 		GracefulRestart: &bgpAPI.GracefulRestart{
@@ -451,12 +573,13 @@ func (s *Server) addPeer(address net.IP, asn uint32, password string, holdTime u
 	// Setup peer for dual-stack.
 	n.AfiSafis = make([]*bgpAPI.AfiSafi, 0)
 	for _, f := range []string{"ipv4-unicast", "ipv6-unicast"} {
-		rf, err := bgpPacket.GetRouteFamily(f)
+		rf, err := bgpPacket.GetFamily(f)
 		if err != nil {
 			return err
 		}
 
-		afi, safi := bgpPacket.RouteFamilyToAfiSafi(rf)
+		afi := rf.Afi()
+		safi := rf.Safi()
 		family := &bgpAPI.Family{
 			Afi:  bgpAPI.Family_Afi(afi),
 			Safi: bgpAPI.Family_Safi(safi),
@@ -474,6 +597,16 @@ func (s *Server) addPeer(address net.IP, asn uint32, password string, holdTime u
 
 	// Add the peer.
 	if s.bgp != nil {
+		// The API path doesn't resolve unnumbered peers, do it ourselves.
+		if address == nil {
+			neighborAddress, err := bgpConfig.GetIPv6LinkLocalNeighborAddress(iface)
+			if err != nil {
+				return err
+			}
+
+			n.State = &bgpAPI.PeerState{NeighborAddress: neighborAddress}
+		}
+
 		err := s.bgp.AddPeer(context.Background(), &bgpAPI.AddPeerRequest{Peer: n})
 		if err != nil {
 			return err
@@ -483,10 +616,11 @@ func (s *Server) addPeer(address net.IP, asn uint32, password string, holdTime u
 	// Add the peer to the list.
 	if bgpPeerExists {
 		bgpPeer.count++
-		s.peers[address.String()] = bgpPeer
+		s.peers[peerName] = bgpPeer
 	} else {
-		s.peers[address.String()] = peer{
+		s.peers[peerName] = peer{
 			address:  address,
+			iface:    iface,
 			asn:      asn,
 			password: password,
 			holdtime: holdTime,
@@ -498,24 +632,33 @@ func (s *Server) addPeer(address net.IP, asn uint32, password string, holdTime u
 }
 
 // RemovePeer removes a prefix from the BGP server.
-func (s *Server) RemovePeer(address net.IP) error {
+func (s *Server) RemovePeer(address net.IP, iface string) error {
 	// Locking.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.removePeer(address)
+	return s.removePeer(address, iface)
 }
 
-func (s *Server) removePeer(address net.IP) error {
+func (s *Server) removePeer(address net.IP, iface string) error {
+	peerName := peerKey(address, iface)
+
 	// Find the peer.
-	bgpPeer, bgpPeerExists := s.peers[address.String()]
+	bgpPeer, bgpPeerExists := s.peers[peerName]
 	if !bgpPeerExists {
 		return ErrPeerNotFound
 	}
 
 	// Remove the peer from the BGP server.
 	if s.bgp != nil && bgpPeer.count == 1 {
-		err := s.bgp.DeletePeer(context.Background(), &bgpAPI.DeletePeerRequest{Address: address.String()})
+		req := &bgpAPI.DeletePeerRequest{}
+		if address != nil {
+			req.Address = address.String()
+		} else {
+			req.Interface = iface
+		}
+
+		err := s.bgp.DeletePeer(context.Background(), req)
 		if err != nil {
 			return err
 		}
@@ -524,11 +667,11 @@ func (s *Server) removePeer(address net.IP) error {
 	// Update peer list.
 	if bgpPeer.count == 1 {
 		// Delete the peer.
-		delete(s.peers, address.String())
+		delete(s.peers, peerName)
 	} else {
 		// Decrease refcount.
 		bgpPeer.count--
-		s.peers[address.String()] = bgpPeer
+		s.peers[peerName] = bgpPeer
 	}
 
 	return nil

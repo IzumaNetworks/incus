@@ -7,30 +7,29 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"sync"
 
-	"github.com/gorilla/mux"
+	"github.com/cowsql/go-cowsql/cluster/membership"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/filter"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/filter"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Lock to prevent concurrent storage pools creation.
@@ -66,12 +65,12 @@ var storagePoolCmd = APIEndpoint{
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -96,13 +95,17 @@ var storagePoolCmd = APIEndpoint{
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/storage-pools/local",
-//                "/1.0/storage-pools/remote"
-//              ]
+//            example:
+//              - /1.0/storage-pools/local
+//              - /1.0/storage-pools/remote
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -120,12 +123,12 @@ var storagePoolCmd = APIEndpoint{
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -150,8 +153,14 @@ var storagePoolCmd = APIEndpoint{
 //            description: List of storage pools
 //            items:
 //              $ref: "#/definitions/StoragePool"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -182,7 +191,7 @@ func storagePoolsGet(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Load the project limits.
-		hiddenPoolNames, err = project.HiddenStoragePools(ctx, tx, request.ProjectParam(r))
+		hiddenPoolNames, err = project.HiddenStoragePools(ctx, tx, request.ProjectParam(r), poolNames)
 		if err != nil {
 			return err
 		}
@@ -229,7 +238,8 @@ func storagePoolsGet(d *Daemon, r *http.Request) response.Response {
 
 			// If no member is specified and the daemon is clustered, we omit the node-specific fields.
 			if s.ServerClustered {
-				for _, key := range db.NodeSpecificStorageConfig {
+				nodeSpecificConfig := db.NodeSpecificStorageConfig(pool.Driver().Info().Name)
+				for _, key := range nodeSpecificConfig {
 					delete(poolAPI.Config, key)
 				}
 			} else {
@@ -278,12 +288,12 @@ func storagePoolsGet(d *Daemon, r *http.Request) response.Response {
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: storage
 //	    description: Storage pool
@@ -291,12 +301,16 @@ func storagePoolsGet(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/StoragePoolsPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
@@ -376,8 +390,9 @@ func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
 	if targetNode != "" {
 		// A targetNode was specified, let's just define the node's storage without actually creating it.
 		// The only legal key values for the storage config are the ones in NodeSpecificStorageConfig.
+		nodeSpecificConfig := db.NodeSpecificStorageConfig(req.Driver)
 		for key := range req.Config {
-			if !slices.Contains(db.NodeSpecificStorageConfig, key) {
+			if !slices.Contains(nodeSpecificConfig, key) {
 				return response.SmartError(fmt.Errorf("Config key %q may not be used as member-specific key", key))
 			}
 		}
@@ -415,9 +430,6 @@ func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
 			if err != nil {
 				logger.Error("Failed to add storage pool to authorizer", logger.Ctx{"name": req.Name, "error": err})
 			}
-
-			// Send out the lifecycle event.
-			s.Events.SendLifecycle(api.ProjectDefaultName, lc)
 		}
 
 		return resp
@@ -438,7 +450,7 @@ func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if we're clustered.
-	count, err := cluster.Count(s)
+	count, err := membership.Count(d.gateway)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -450,6 +462,9 @@ func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.InternalError(err)
 		}
+
+		// Send out the lifecycle event.
+		s.Events.SendLifecycle(api.ProjectDefaultName, lc)
 	} else {
 		// Create new single node storage pool.
 		err = storagePoolCreateGlobal(r.Context(), s, req, clientType)
@@ -481,8 +496,9 @@ func storagePoolPartiallyCreated(pool *api.StoragePool) bool {
 
 	// If the pool has global config keys, then it has previously been created by having its global config
 	// inserted, and this means it is partialled created.
+	nodeSpecificConfig := db.NodeSpecificStorageConfig(pool.Driver)
 	for key := range pool.Config {
-		if !slices.Contains(db.NodeSpecificStorageConfig, key) {
+		if !slices.Contains(nodeSpecificConfig, key) {
 			return true
 		}
 	}
@@ -494,9 +510,15 @@ func storagePoolPartiallyCreated(pool *api.StoragePool) bool {
 // Accepts an optional existing pool record, which will exist when performing subsequent re-create attempts.
 func storagePoolsPostCluster(ctx context.Context, s *state.State, pool *api.StoragePool, req api.StoragePoolsPost, clientType clusterRequest.ClientType) error {
 	// Check that no node-specific config key has been defined.
+	nodeSpecificConfig := db.NodeSpecificStorageConfig(req.Driver)
+	creationDisallowedConfig := storagePools.DisallowedStorageConfigForCreation(req.Driver)
 	for key := range req.Config {
-		if slices.Contains(db.NodeSpecificStorageConfig, key) {
+		if slices.Contains(nodeSpecificConfig, key) {
 			return fmt.Errorf("Config key %q is cluster member specific", key)
+		}
+
+		if slices.Contains(creationDisallowedConfig, key) {
+			return fmt.Errorf("Config key %q is not allowed during creation", key)
 		}
 	}
 
@@ -580,7 +602,8 @@ func storagePoolsPostCluster(ctx context.Context, s *state.State, pool *api.Stor
 	logger.Debug("Created storage pool on local cluster member", logger.Ctx{"pool": req.Name})
 
 	// Strip node specific config keys from config. Very important so we don't forward node-specific config.
-	for _, k := range db.NodeSpecificStorageConfig {
+	nodeSpecificConfig = db.NodeSpecificStorageConfig(req.Driver)
+	for _, k := range nodeSpecificConfig {
 		delete(req.Config, k)
 	}
 
@@ -667,16 +690,21 @@ func storagePoolsPostCluster(ctx context.Context, s *state.State, pool *api.Stor
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: poolName
+//	    description: Storage pool name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	responses:
 //	  "200":
 //	    description: Storage pool
@@ -698,8 +726,14 @@ func storagePoolsPostCluster(ctx context.Context, s *state.State, pool *api.Stor
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/StoragePool"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func storagePoolGet(d *Daemon, r *http.Request) response.Response {
@@ -711,22 +745,19 @@ func storagePoolGet(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
-	poolName, err := url.PathUnescape(mux.Vars(r)["poolName"])
+	poolName, err := pathVar(r, "poolName")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	memberSpecific := false
-	if request.QueryParam(r, "target") != "" {
-		memberSpecific = true
-	}
+	memberSpecific := request.QueryParam(r, "target") != ""
 
 	var hiddenPoolNames []string
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
 		// Load the project limits.
-		hiddenPoolNames, err = project.HiddenStoragePools(ctx, tx, request.ProjectParam(r))
+		hiddenPoolNames, err = project.HiddenStoragePools(ctx, tx, request.ProjectParam(r), []string{poolName})
 		if err != nil {
 			return err
 		}
@@ -767,7 +798,8 @@ func storagePoolGet(d *Daemon, r *http.Request) response.Response {
 
 	// If no member is specified and the daemon is clustered, we omit the node-specific fields.
 	if s.ServerClustered && !memberSpecific {
-		for _, key := range db.NodeSpecificStorageConfig {
+		nodeSpecificConfig := db.NodeSpecificStorageConfig(pool.Driver().Info().Name)
+		for _, key := range nodeSpecificConfig {
 			delete(poolAPI.Config, key)
 		}
 	} else {
@@ -792,16 +824,21 @@ func storagePoolGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: poolName
+//	    description: Storage pool name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: storage pool
 //	    description: Storage pool configuration
@@ -815,6 +852,10 @@ func storagePoolGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -828,7 +869,7 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
-	poolName, err := url.PathUnescape(mux.Vars(r)["poolName"])
+	poolName, err := pathVar(r, "poolName")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -848,11 +889,13 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 	// Duplicate config for etag modification and generation.
 	etagConfig := localUtil.CopyConfig(pool.Driver().Config())
 
+	nodeSpecificConfig := db.NodeSpecificStorageConfig(pool.Driver().Info().Name)
+
 	// If no target node is specified and the daemon is clustered, we omit the node-specific fields so that
 	// the e-tag can be generated correctly. This is because the GET request used to populate the request
 	// will also remove node-specific keys when no target is specified.
 	if targetNode == "" && s.ServerClustered {
-		for _, key := range db.NodeSpecificStorageConfig {
+		for _, key := range nodeSpecificConfig {
 			delete(etagConfig, key)
 		}
 	}
@@ -878,7 +921,7 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 		if targetNode == "" {
 			// If no target is specified, then ensure only non-node-specific config keys are changed.
 			for k := range req.Config {
-				if slices.Contains(db.NodeSpecificStorageConfig, k) {
+				if slices.Contains(nodeSpecificConfig, k) {
 					return response.BadRequest(fmt.Errorf("Config key %q is cluster member specific", k))
 				}
 			}
@@ -887,7 +930,7 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 
 			// If a target is specified, then ensure only node-specific config keys are changed.
 			for k, v := range req.Config {
-				if !slices.Contains(db.NodeSpecificStorageConfig, k) && curConfig[k] != v {
+				if !slices.Contains(nodeSpecificConfig, k) && curConfig[k] != v {
 					return response.BadRequest(fmt.Errorf("Config key %q may not be used as cluster member specific key", k))
 				}
 			}
@@ -896,7 +939,7 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 
 	clientType := clusterRequest.UserAgentClientType(r.Header.Get("User-Agent"))
 
-	response := doStoragePoolUpdate(s, pool, req, targetNode, clientType, r.Method, s.ServerClustered)
+	resp = doStoragePoolUpdate(s, pool, req, targetNode, clientType, r.Method, s.ServerClustered)
 
 	requestor := request.CreateRequestor(r)
 
@@ -905,9 +948,12 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 		ctx["target"] = targetNode
 	}
 
-	s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.StoragePoolUpdated.Event(pool.Name(), requestor, ctx))
+	// Send a single update event when the server is clustered.
+	if !s.ServerClustered || (s.ServerClustered && clientType == clusterRequest.ClientTypeNormal) {
+		s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.StoragePoolUpdated.Event(pool.Name(), requestor, ctx))
+	}
 
-	return response
+	return resp
 }
 
 // swagger:operation PATCH /1.0/storage-pools/{poolName} storage storage_pool_patch
@@ -922,16 +968,21 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: poolName
+//	    description: Storage pool name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: storage pool
 //	    description: Storage pool configuration
@@ -945,6 +996,10 @@ func storagePoolPut(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -966,8 +1021,9 @@ func doStoragePoolUpdate(s *state.State, pool storagePools.Pool, req api.Storage
 		// If non-node specific config being updated via "put" method in cluster, then merge the current
 		// node-specific network config with the submitted config to allow validation.
 		// This allows removal of non-node specific keys when they are absent from request config.
+		nodeSpecificConfig := db.NodeSpecificStorageConfig(pool.Driver().Info().Name)
 		for k, v := range pool.Driver().Config() {
-			if slices.Contains(db.NodeSpecificStorageConfig, k) {
+			if slices.Contains(nodeSpecificConfig, k) {
 				req.Config[k] = v
 			}
 		}
@@ -988,18 +1044,22 @@ func doStoragePoolUpdate(s *state.State, pool storagePools.Pool, req api.Storage
 		return response.BadRequest(err)
 	}
 
-	// Notify the other nodes, unless this is itself a notification.
+	// Notify the online members, the others apply the new config when mounting the pool on startup.
 	if clustered && clientType != clusterRequest.ClientTypeNotifier && targetNode == "" {
-		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAll)
+		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
 			return response.SmartError(err)
 		}
 
 		sendPool := req
 		sendPool.Config = make(map[string]string)
+		driverName := pool.Driver().Info().Name
+		nodeSpecificConfig := db.NodeSpecificStorageConfig(driverName)
+		clusterWideConfig := storagePools.ClusterWideStorageConfig(driverName)
 		for k, v := range req.Config {
 			// Don't forward node specific keys (these will be merged in on recipient node).
-			if slices.Contains(db.NodeSpecificStorageConfig, k) {
+			// Don't forward cluster wide keys as performing operation on one node is enough.
+			if slices.Contains(nodeSpecificConfig, k) || slices.Contains(clusterWideConfig, k) {
 				continue
 			}
 
@@ -1032,11 +1092,16 @@ func doStoragePoolUpdate(s *state.State, pool storagePools.Pool, req api.Storage
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: poolName
+//	    description: Storage pool name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -1044,12 +1109,16 @@ func doStoragePoolUpdate(s *state.State, pool storagePools.Pool, req api.Storage
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func storagePoolDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	poolName, err := url.PathUnescape(mux.Vars(r)["poolName"])
+	poolName, err := pathVar(r, "poolName")
 	if err != nil {
 		return response.SmartError(err)
 	}

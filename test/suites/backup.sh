@@ -97,7 +97,7 @@ EOF
         # Recover container and custom volume that isn't mounted.
         incus init testimage c1
         incus storage volume create "${poolName}" vol1_test
-        incus storage volume attach "${poolName}" vol1_test c1 /mnt
+        incus storage volume attach "${poolName}" vol1_test c1 vol1_test /mnt
         incus start c1
         incus exec c1 --project test -- mount | grep /mnt
         echo "hello world" | incus exec c1 --project test -- tee /mnt/test.txt
@@ -108,7 +108,7 @@ EOF
 
         incus storage volume snapshot create "${poolName}" vol1_test snap0
         incus storage volume show "${poolName}" vol1_test
-        incus storage volume snapshot show "${poolName}" vol1_test/snap0
+        incus storage volume snapshot show "${poolName}" vol1_test snap0
 
         # Remove container DB records and symlink.
         incus admin sql global "PRAGMA foreign_keys=ON; DELETE FROM instances WHERE name='c1'"
@@ -136,7 +136,7 @@ EOF
         ! ls "${INCUS_DIR}/containers/test_c1" || false
         ! incus info c1 || false
         ! incus storage volume show "${poolName}" container/c1 || false
-        ! incus storage volume snapshot show "${poolName}" container/c1/snap0 || false
+        ! incus storage volume snapshot show "${poolName}" container/c1 snap0 || false
 
         if [ "$poolDriver" != "dir" ] && [ "$poolDriver" != "btrfs" ] && [ "$poolDriver" != "cephfs" ]; then
             ! ls "${INCUS_DIR}/storage-pools/${poolName}/containers/test_c1" || false
@@ -145,7 +145,7 @@ EOF
 
         # Check custom volume appears removed.
         ! incus storage volume show "${poolName}" vol1_test || false
-        ! incus storage volume snapshot show "${poolName}" vol1_test/snap0 || false
+        ! incus storage volume snapshot show "${poolName}" vol1_test snap0 || false
 
         # Shutdown Incus so pools are unmounted.
         shutdown_incus "${INCUS_DIR}"
@@ -175,13 +175,13 @@ EOF
 
         # Check custom volume record exists with snapshot.
         incus storage volume show "${poolName}" vol1_test
-        incus storage volume snapshot show "${poolName}" vol1_test/snap0
+        incus storage volume snapshot show "${poolName}" vol1_test snap0
 
         # Check snapshot exists and container can be started.
         incus info c1 | grep snap0
         incus storage volume ls "${poolName}"
         incus storage volume show "${poolName}" container/c1
-        incus storage volume snapshot show "${poolName}" container/c1/snap0
+        incus storage volume snapshot show "${poolName}" container/c1 snap0
         incus start c1
         incus exec c1 --project test -- hostname
 
@@ -292,11 +292,6 @@ EOF
 }
 
 test_bucket_recover() {
-    if ! command -v "minio" > /dev/null 2>&1; then
-        echo "==> SKIP: Skip bucket recovery test due to missing minio"
-        return
-    fi
-
     (
         set -e
 
@@ -312,14 +307,6 @@ test_bucket_recover() {
         # Create storage bucket
         incus storage bucket create "${poolName}" "${bucketName}"
 
-        # Create storage bucket keys
-        key1=$(incus storage bucket key create "${poolName}" "${bucketName}" key1 --role admin)
-        key2=$(incus storage bucket key create "${poolName}" "${bucketName}" key2 --role read-only)
-        key1_accessKey=$(echo "$key1" | awk '/^Access key/ { print $3 }')
-        key1_secretKey=$(echo "$key1" | awk '/^Secret key/ { print $3 }')
-        key2_accessKey=$(echo "$key2" | awk '/^Access key/ { print $3 }')
-        key2_secretKey=$(echo "$key2" | awk '/^Secret key/ { print $3 }')
-
         # Remove bucket from global DB
         incus admin sql global "delete from storage_buckets where name = '${bucketName}'"
 
@@ -332,18 +319,6 @@ EOF
 
         # Verify bucket is recovered
         incus storage bucket ls "${poolName}" --format compact | grep "${bucketName}"
-
-        # Verify bucket key with role admin is recovered
-        recoveredKey1=$(incus storage bucket key show "${poolName}" "${bucketName}" "${key1_accessKey}")
-        echo "${recoveredKey1}" | grep "role: admin"
-        echo "${recoveredKey1}" | grep "access-key: ${key1_accessKey}"
-        echo "${recoveredKey1}" | grep "secret-key: ${key1_secretKey}"
-
-        # Verify bucket key with role read-only is recovered
-        recoveredKey2=$(incus storage bucket key show "${poolName}" "${bucketName}" "${key2_accessKey}")
-        echo "${recoveredKey2}" | grep "role: read-only"
-        echo "${recoveredKey2}" | grep "access-key: ${key2_accessKey}"
-        echo "${recoveredKey2}" | grep "secret-key: ${key2_secretKey}"
     )
 }
 
@@ -390,6 +365,10 @@ test_backup_import_with_project() {
     fi
 
     incus export c1 "${INCUS_DIR}/c1.tar.gz" --instance-only
+
+    # Export without backup.yaml in the tarball, relying on the index config.
+    incus export c1 "${INCUS_DIR}/c1-noconfig.tar" --instance-only --compression none
+    tar --delete -f "${INCUS_DIR}/c1-noconfig.tar" backup/container/backup.yaml
     incus delete --force c1
 
     # import backup, and ensure it's valid and runnable
@@ -398,6 +377,13 @@ test_backup_import_with_project() {
     incus start c1
     incus delete --force c1
     rm "${INCUS_DIR}/c1.tar.gz"
+
+    # import backup relying on the config embedded in the index
+    incus import "${INCUS_DIR}/c1-noconfig.tar"
+    incus info c1
+    incus start c1
+    incus delete --force c1
+    rm "${INCUS_DIR}/c1-noconfig.tar"
 
     if [ "$incus_backend" = "btrfs" ] || [ "$incus_backend" = "zfs" ]; then
         incus import "${INCUS_DIR}/c1-optimized.tar.gz"
@@ -413,17 +399,38 @@ test_backup_import_with_project() {
         incus export c2 "${INCUS_DIR}/c2-optimized.tar.gz" --optimized-storage
     fi
 
+    incus config set c2 user.foo=bar
+    incus config device override c2 root user.foo=bar
     incus export c2 "${INCUS_DIR}/c2.tar.gz"
     incus delete --force c2
 
     incus import "${INCUS_DIR}/c2.tar.gz"
-    incus import "${INCUS_DIR}/c2.tar.gz" c3
+    incus import "${INCUS_DIR}/c2.tar.gz" c3 -c user.foo= -c user.bar=baz -d root,user.foo= -d root,user.bar=baz
     incus info c2 | grep snap0
     incus info c3 | grep snap0
+
+    # check the config and device overrides
+    [ "$(incus config get c2 user.foo)" = "bar" ]
+    [ "$(incus config device get c2 root user.foo)" = "bar" ]
+    [ "$(incus config get c3 user.foo)" = "" ]
+    [ "$(incus config get c3 user.bar)" = "baz" ]
+    [ "$(incus config device get c3 root user.foo)" = "" ]
+    [ "$(incus config device get c3 root user.bar)" = "baz" ]
     incus start c2
     incus start c3
     incus stop c2 --force
     incus stop c3 --force
+
+    # Import into a restricted project, the volatile keys of the backup get regenerated.
+    incus project create "$project-restricted" -c restricted=true -c restricted.snapshots=allow -c features.images=false
+    incus profile device add default root disk path="/" pool="incustest-$(basename "${INCUS_DIR}")" --project "$project-restricted"
+    incus import "${INCUS_DIR}/c2.tar.gz" --project "$project-restricted"
+    incus info c2 --project "$project-restricted" | grep snap0
+    incus start c2 --project "$project-restricted"
+    incus stop c2 --project "$project-restricted" --force
+    incus snapshot restore c2 snap0 --project "$project-restricted"
+    incus delete c2 --project "$project-restricted"
+    incus project delete "$project-restricted"
 
     if [ "$#" -ne 0 ]; then
         # Import into different project (before deleting earlier import).
@@ -519,6 +526,11 @@ test_backup_import_with_project() {
     incus import "${INCUS_DIR}/c3.tar.gz" -s pool_2
 
     incus rm -f c3
+
+    # Import from stdin
+    incus import - -s pool_2 < "${INCUS_DIR}/c3.tar.gz"
+    incus rm -f c3
+
     rm "${INCUS_DIR}/c3.tar.gz"
 
     # Reset default storage pool
@@ -618,6 +630,9 @@ test_backup_export_with_project() {
 
     incus export c1-foo "${INCUS_DIR}/c1-foo.tar.gz"
 
+    # Export to stdout
+    incus export c1-foo - > /dev/null
+
     incus delete --force c1-foo
     rm "${INCUS_DIR}/c1-foo.tar.gz"
 
@@ -714,7 +729,7 @@ test_backup_volume_export_with_project() {
     incus storage volume create "${custom_vol_pool}" testvol
 
     # Attach storage volume to the test container and start.
-    incus storage volume attach "${custom_vol_pool}" testvol c1 /mnt
+    incus storage volume attach "${custom_vol_pool}" testvol c1 testvol /mnt
     incus start c1
 
     # Create file on the custom volume.
@@ -805,13 +820,13 @@ test_backup_volume_export_with_project() {
     incus storage volume import "${custom_vol_pool}" "${INCUS_DIR}/testvol.tar.gz"
     incus storage volume ls "${custom_vol_pool}"
     incus storage volume get "${custom_vol_pool}" testvol user.foo | grep -Fx "post-test-snap1"
-    incus storage volume snapshot show "${custom_vol_pool}" testvol/test-snap0
+    incus storage volume snapshot show "${custom_vol_pool}" testvol test-snap0
     incus storage volume get "${custom_vol_pool}" testvol/test-snap0 user.foo | grep -Fx "test-snap0"
     incus storage volume get "${custom_vol_pool}" testvol/test-snap1 user.foo | grep -Fx "test-snap1"
 
     incus storage volume import "${custom_vol_pool}" "${INCUS_DIR}/testvol.tar.gz" testvol2
-    incus storage volume attach "${custom_vol_pool}" testvol c1 /mnt
-    incus storage volume attach "${custom_vol_pool}" testvol2 c1 /mnt2
+    incus storage volume attach "${custom_vol_pool}" testvol c1 testvol /mnt
+    incus storage volume attach "${custom_vol_pool}" testvol2 c1 testvol2 /mnt2
     incus start c1
     incus exec c1 --project "$project" -- stat /mnt/test
     incus exec c1 --project "$project" -- stat /mnt2/test
@@ -824,6 +839,39 @@ test_backup_volume_export_with_project() {
         incus storage volume delete "${custom_vol_pool}" testvol --project "$project-b"
         incus storage volume delete "${custom_vol_pool}" testvol2 --project "$project-b"
     fi
+
+    # Test import from a URL.
+    port="$(local_tcp_port)"
+    python3 -m http.server --bind 127.0.0.1 --directory "${INCUS_DIR}" "${port}" > /dev/null 2>&1 &
+    http_pid=$!
+    while ! curl -s -o /dev/null "http://127.0.0.1:${port}/"; do
+        sleep 0.1
+    done
+
+    incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/testvol.tar.gz" testvol3
+    incus storage volume get "${custom_vol_pool}" testvol3 user.foo | grep -Fx "post-test-snap1"
+    incus storage volume get "${custom_vol_pool}" testvol3/test-snap0 user.foo | grep -Fx "test-snap0"
+    incus storage volume delete "${custom_vol_pool}" testvol3
+    ! incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/missing.tar.gz" testvol3 || false
+
+    if [ "${project}" != "default" ]; then
+        # Downloads are bounded by the project's disk budget.
+        disk_usage="$(incus query "/1.0/projects/${project}-b/state" | jq -r .resources.disk.usage)"
+        incus project set "$project-b" limits.disk="$((disk_usage + 10))B"
+        incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/testvol.tar.gz" testvol3 --project "$project-b" 2>&1 | grep -F "exceeding quota"
+        incus project unset "$project-b" limits.disk
+
+        # Restricted projects only import from their allowed servers.
+        incus project set "$project-b" restricted=true
+        incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/testvol.tar.gz" testvol3 --project "$project-b" 2>&1 | grep -F "isn't allowed in this project"
+        incus project set "$project-b" restricted.backups.servers="127.0.0.1:${port}"
+        incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/testvol.tar.gz" testvol3 --project "$project-b"
+        incus storage volume delete "${custom_vol_pool}" testvol3 --project "$project-b"
+        incus project unset "$project-b" restricted.backups.servers
+        incus project unset "$project-b" restricted
+    fi
+
+    kill "${http_pid}"
 
     # Test optimized import.
     if [ "$incus_backend" = "btrfs" ] || [ "$incus_backend" = "zfs" ]; then
@@ -838,8 +886,8 @@ test_backup_volume_export_with_project() {
         incus storage volume get "${custom_vol_pool}" testvol/test-snap1 user.foo | grep -Fx "test-snap1"
 
         incus storage volume import "${custom_vol_pool}" "${INCUS_DIR}/testvol-optimized.tar.gz" testvol2
-        incus storage volume attach "${custom_vol_pool}" testvol c1 /mnt
-        incus storage volume attach "${custom_vol_pool}" testvol2 c1 /mnt2
+        incus storage volume attach "${custom_vol_pool}" testvol c1 testvol /mnt
+        incus storage volume attach "${custom_vol_pool}" testvol2 c1 testvol2 /mnt2
         incus start c1
         incus exec c1 --project "$project" -- stat /mnt/test
         incus exec c1 --project "$project" -- stat /mnt2/test
@@ -856,10 +904,15 @@ test_backup_volume_export_with_project() {
         rm "${INCUS_DIR}/testvol-optimized.tar.gz"
     fi
 
+    # Export to stdout / import from stdin
+    incus storage volume detach "${custom_vol_pool}" testvol2 c1
+    incus storage volume rm "${custom_vol_pool}" testvol2
+    incus storage volume import "${custom_vol_pool}" - testvol2 < "${INCUS_DIR}/testvol.tar.gz"
+    incus storage volume export "${custom_vol_pool}" testvol2 - > /dev/null
+
     # Clean up.
     rm -rf "${INCUS_DIR}/non-optimized/"* "${INCUS_DIR}/optimized/"*
     incus storage volume detach "${custom_vol_pool}" testvol c1
-    incus storage volume detach "${custom_vol_pool}" testvol2 c1
     incus storage volume rm "${custom_vol_pool}" testvol
     incus storage volume rm "${custom_vol_pool}" testvol2
     incus rm -f c1

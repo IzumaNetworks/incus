@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -15,13 +16,15 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osinfo"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // RBDFormatPrefix is the prefix used in disk paths to identify RBD.
@@ -49,7 +52,7 @@ func DiskParseRBDFormat(rbd string) (string, string, map[string]string, error) {
 
 	// Parse options.
 	opts := make(map[string]string)
-	for _, o := range strings.Split(rawOpts, ":") {
+	for o := range strings.SplitSeq(rawOpts, ":") {
 		k, v, isValid := strings.Cut(o, "=")
 		if !isValid {
 			return "", "", nil, fmt.Errorf("Invalid rbd format, bad option: %q", o)
@@ -162,7 +165,28 @@ func DiskMount(srcPath string, dstPath string, recursive bool, propagation strin
 
 	// Remount bind mounts in readonly mode if requested
 	if readonly && flags&unix.MS_BIND == unix.MS_BIND {
+		// A bind remount replaces all the mount flags, so keep nosuid, nodev and noexec from the source.
+		var st *unix.Statfs_t
+
+		st, err = linux.StatVFS(dstPath)
+		if err != nil {
+			return fmt.Errorf("Unable to get mount flags of %q: %w", dstPath, err)
+		}
+
 		flags = unix.MS_RDONLY | unix.MS_BIND | unix.MS_REMOUNT
+
+		if st.Flags&unix.ST_NOSUID != 0 {
+			flags |= unix.MS_NOSUID
+		}
+
+		if st.Flags&unix.ST_NODEV != 0 {
+			flags |= unix.MS_NODEV
+		}
+
+		if st.Flags&unix.ST_NOEXEC != 0 {
+			flags |= unix.MS_NOEXEC
+		}
+
 		err = unix.Mount("", dstPath, fsName, uintptr(flags), "")
 		if err != nil {
 			return fmt.Errorf("Unable to mount %q in readonly mode: %w", dstPath, err)
@@ -178,7 +202,30 @@ func DiskMount(srcPath string, dstPath string, recursive bool, propagation strin
 	return nil
 }
 
-// DiskMountClear unmounts and removes the mount path used for disk shares.
+// DiskMountSetNoSuid sets nosuid on an existing mount, keeping its other flags, so a setuid file on
+// the source can't be run through the staging path by a host user who can reach it.
+func DiskMountSetNoSuid(mntPath string, recursive bool) error {
+	fd, err := unix.Open(mntPath, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("Failed to open %q: %w", mntPath, err)
+	}
+
+	defer func() { _ = unix.Close(fd) }()
+
+	flags := uint(unix.AT_EMPTY_PATH)
+	if recursive {
+		flags |= unix.AT_RECURSIVE
+	}
+
+	err = unix.MountSetattr(fd, "", flags, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NOSUID})
+	if err != nil {
+		return fmt.Errorf("Failed to set nosuid on %q: %w", mntPath, err)
+	}
+
+	return nil
+}
+
+// DiskMountClear unmounts and removes a staging mount path.
 func DiskMountClear(mntPath string) error {
 	if util.PathExists(mntPath) {
 		if linux.IsMountPoint(mntPath) {
@@ -204,7 +251,8 @@ func diskCephRbdMap(clusterName string, userName string, poolName string, volume
 		"--cluster", clusterName,
 		"--pool", poolName,
 		"map",
-		volumeName)
+		volumeName,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -225,12 +273,13 @@ again:
 	_, err := subprocess.RunCommand(
 		"rbd",
 		"unmap",
-		unmapImageName)
+		unmapImageName,
+	)
 	if err != nil {
-		var runError subprocess.RunError
-		if errors.As(err, &runError) {
-			var exitError *exec.ExitError
-			if errors.As(runError.Unwrap(), &exitError) {
+		runError, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runError.Unwrap())
+			if ok {
 				if exitError.ExitCode() == 22 {
 					// EINVAL (already unmapped)
 					return nil
@@ -288,22 +337,26 @@ func diskCephfsOptions(clusterName string, userName string, fsName string, fsPat
 	return srcPath, fsOptions, nil
 }
 
-// DiskVMVirtiofsdStart starts a new virtiofsd process.
-// If the idmaps slice is supplied then the proxy process is run inside a user namespace using the supplied maps.
-// Returns UnsupportedError error if the host system or instance does not support virtiosfd, returns normal error
-// type if process cannot be started for other reasons.
-// Returns revert function and listener file handle on success.
-func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath string, pidPath string, logPath string, sharePath string, idmaps []idmap.Entry, cacheOption string) (func(), net.Listener, error) {
-	reverter := revert.New()
-	defer reverter.Fail()
-
-	if !filepath.IsAbs(sharePath) {
-		return nil, nil, fmt.Errorf("Share path not absolute: %q", sharePath)
+func virtiofsdHasFeature(cmd string, feature string) bool {
+	output, err := subprocess.RunCommand(cmd, "--print-capabilities")
+	if err != nil {
+		return false
 	}
 
-	// Remove old socket if needed.
-	_ = os.Remove(socketPath)
+	var caps struct {
+		Features []string `json:"features"`
+	}
 
+	err = json.Unmarshal([]byte(output), &caps)
+	if err != nil {
+		return false
+	}
+
+	return slices.Contains(caps.Features, feature)
+}
+
+// DiskVMVirtiofsSupported checks whether the instance can use virtiofs and returns the path to virtiofsd.
+func DiskVMVirtiofsSupported(inst instance.Instance) (string, error) {
 	// Locate virtiofsd.
 	cmd, err := exec.LookPath("virtiofsd")
 	if err != nil {
@@ -317,15 +370,40 @@ func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath st
 	}
 
 	if cmd == "" {
-		return nil, nil, ErrMissingVirtiofsd
+		return "", ErrMissingVirtiofsd
 	}
 
 	if util.IsTrue(inst.ExpandedConfig()["migration.stateful"]) {
-		return nil, nil, UnsupportedError{"Stateful migration unsupported"}
+		return "", UnsupportedError{"Stateful migration unsupported"}
 	}
 
 	if util.IsTrue(inst.ExpandedConfig()["security.sev"]) || util.IsTrue(inst.ExpandedConfig()["security.sev.policy.es"]) {
-		return nil, nil, UnsupportedError{"SEV unsupported"}
+		return "", UnsupportedError{"SEV unsupported"}
+	}
+
+	return cmd, nil
+}
+
+// DiskVMVirtiofsdStart starts a new virtiofsd process.
+// If the idmaps slice is supplied then the proxy process is run inside a user namespace using the supplied maps.
+// Returns UnsupportedError error if the host system or instance does not support virtiosfd, returns normal error
+// type if process cannot be started for other reasons.
+// Returns revert function and listener file handle on success.
+func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath string, pidPath string, logPath string, sharePath string, idmaps []idmap.Entry, restricted bool, cacheOption string) (func(), net.Listener, error) {
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	if !filepath.IsAbs(sharePath) {
+		return nil, nil, fmt.Errorf("Share path not absolute: %q", sharePath)
+	}
+
+	// Remove old socket if needed.
+	_ = os.Remove(socketPath)
+
+	// Check virtiofs can be used.
+	cmd, err := DiskVMVirtiofsSupported(inst)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Trickery to handle paths > 107 chars.
@@ -334,7 +412,7 @@ func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath st
 		return nil, nil, err
 	}
 
-	defer func() { _ = socketFileDir.Close() }()
+	defer logger.WarnOnError(socketFileDir.Close, "Failed to close socket directory")
 
 	socketFile := fmt.Sprintf("/proc/self/fd/%d/%s", socketFileDir.Fd(), filepath.Base(socketPath))
 
@@ -358,7 +436,7 @@ func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath st
 		return nil, nil, fmt.Errorf("Failed to getting unix listener file for virtiofsd: %w", err)
 	}
 
-	defer func() { _ = unixFile.Close() }()
+	defer logger.WarnOnError(unixFile.Close, "Failed to close unix listener file")
 
 	switch cacheOption {
 	case "metadata":
@@ -372,7 +450,8 @@ func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath st
 	// Start the virtiofsd process in non-daemon mode.
 	args := []string{"--fd=3", fmt.Sprintf("--cache=%s", cacheOption), fmt.Sprintf("--shared-dir=%s", sharePath)}
 
-	if len(idmaps) > 0 {
+	// For a restricted source path, translate even with an empty map so guest root is forbidden on it.
+	if restricted || len(idmaps) > 0 {
 		idmapSet := &idmap.Set{Entries: idmaps}
 		sort.Sort(idmapSet)
 
@@ -402,8 +481,12 @@ func DiskVMVirtiofsdStart(execPath string, inst instance.Instance, socketPath st
 		if lastGID < 4294967295 {
 			args = append(args, fmt.Sprintf("--translate-gid=forbid-guest:%d:%d", lastGID, 4294967295-lastGID))
 		}
-	} else {
-		args = append(args, "--posix-acl")
+	} else if inst.GuestOS() != osinfo.Windows {
+		if virtiofsdHasFeature(cmd, "posix-acl-negotiation-mode") {
+			args = append(args, "--posix-acl=auto")
+		} else {
+			args = append(args, "--posix-acl")
+		}
 	}
 
 	proc, err := subprocess.NewProcess(cmd, args, logPath, logPath)

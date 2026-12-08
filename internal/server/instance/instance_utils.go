@@ -19,37 +19,41 @@ import (
 	"github.com/flosch/pongo2/v6"
 	"github.com/google/uuid"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance/drivers/qemudefault"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/seccomp"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/sys"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/qemudefault"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/seccomp"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
+// FileMaxSize bounds the files read whole from an instance volume, as images and backups supply them.
+const FileMaxSize = 32 * 1024 * 1024
+
 // ValidDevices is linked from instance/drivers.validDevices to validate device config.
-var ValidDevices func(state *state.State, p api.Project, instanceType instancetype.Type, localDevices deviceConfig.Devices, expandedDevices deviceConfig.Devices) error
+var ValidDevices func(s *state.State, p api.Project, instanceType instancetype.Type, localDevices deviceConfig.Devices, expandedDevices deviceConfig.Devices) error
 
 // Load is linked from instance/drivers.load to allow different instance types to be loaded.
 var Load func(s *state.State, args db.InstanceArgs, p api.Project) (Instance, error)
@@ -59,7 +63,7 @@ var DriverName func(instanceType instancetype.Type, config map[string]string) (s
 
 // Create is linked from instance/drivers.create to allow difference instance types to be created.
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
-var Create func(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (Instance, revert.Hook, error)
+var Create func(s *state.State, args db.InstanceArgs, p api.Project, partialDeviceValidation bool, op *operations.Operation) (Instance, revert.Hook, error)
 
 func exclusiveConfigKeys(key1 string, key2 string, config map[string]string) (val string, ok bool, err error) {
 	if config[key1] != "" && config[key2] != "" {
@@ -68,12 +72,12 @@ func exclusiveConfigKeys(key1 string, key2 string, config map[string]string) (va
 
 	val, ok = config[key1]
 	if ok {
-		return
+		return val, ok, nil
 	}
 
 	val, ok = config[key2]
 	if ok {
-		return
+		return val, ok, nil
 	}
 
 	return "", false, nil
@@ -120,6 +124,15 @@ func ValidConfig(sysOS *sys.OS, config map[string]string, expanded bool, instanc
 		if ok && config["systemd.credential-binary."+after] != "" {
 			return fmt.Errorf("Mutually exclusive keys %s and systemd.credential-binary.%s are set", k, after)
 		}
+
+		after, ok = strings.CutPrefix(k, "initial.nvram.")
+		if ok && config["initial.nvram-binary."+after] != "" {
+			return fmt.Errorf("Mutually exclusive keys %s and initial.nvram-binary.%s are set", k, after)
+		}
+	}
+
+	if util.IsTrue(config["security.idmap.isolated"]) && config["security.idmap.base"] != "" {
+		return errors.New("security.idmap.base can't be used with security.idmap.isolated")
 	}
 
 	_, rawSeccomp := config["raw.seccomp"]
@@ -171,7 +184,7 @@ func ValidConfig(sysOS *sys.OS, config map[string]string, expanded bool, instanc
 	return nil
 }
 
-func validConfigKey(os *sys.OS, key string, value string, instanceType instancetype.Type) error {
+func validConfigKey(sysOS *sys.OS, key string, value string, instanceType instancetype.Type) error {
 	f, err := instance.ConfigKeyChecker(key, instanceType.ToAPI())
 	if err != nil {
 		return err
@@ -185,12 +198,16 @@ func validConfigKey(os *sys.OS, key string, value string, instanceType instancet
 		return fmt.Errorf("%s isn't supported for VMs", key)
 	}
 
+	if key == "limits.cpu" && instanceType == instancetype.Container && strings.Contains(value, "=") {
+		return errors.New("CPU topology syntax for limits.cpu is only supported for virtual machines")
+	}
+
 	if key == "raw.lxc" {
 		return lxcValidConfig(value)
 	}
 
 	if key == "security.syscalls.deny_compat" || key == "security.syscalls.blacklist_compat" {
-		for _, arch := range os.Architectures {
+		for _, arch := range sysOS.Architectures {
 			if arch == osarch.ARCH_64BIT_INTEL_X86 ||
 				arch == osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN ||
 				arch == osarch.ARCH_64BIT_POWERPC_BIG_ENDIAN {
@@ -229,7 +246,7 @@ func lxcParseRawLXC(line string) (string, string, error) {
 }
 
 func lxcValidConfig(rawLxc string) error {
-	for _, line := range strings.Split(rawLxc, "\n") {
+	for line := range strings.SplitSeq(rawLxc, "\n") {
 		key, _, err := lxcParseRawLXC(line)
 		if err != nil {
 			return err
@@ -280,14 +297,14 @@ func AllowedUnprivilegedOnlyMap(rawIdmap string) error {
 
 // LoadByID loads an instance by ID.
 func LoadByID(s *state.State, id int) (Instance, error) {
-	var project string
+	var projectName string
 	var name string
 
 	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
 		// Get the DB record
-		project, name, err = tx.GetInstanceProjectAndName(ctx, id)
+		projectName, name, err = tx.GetInstanceProjectAndName(ctx, id)
 		if err != nil {
 			return fmt.Errorf("Failed getting instance project and name: %w", err)
 		}
@@ -298,11 +315,11 @@ func LoadByID(s *state.State, id int) (Instance, error) {
 		return nil, err
 	}
 
-	return LoadByProjectAndName(s, project, name)
+	return LoadByProjectAndName(s, projectName, name)
 }
 
 // LoadInstanceDatabaseObject loads a db.Instance object, accounting for snapshots.
-func LoadInstanceDatabaseObject(ctx context.Context, tx *db.ClusterTx, project, name string) (*cluster.Instance, error) {
+func LoadInstanceDatabaseObject(ctx context.Context, tx *db.ClusterTx, projectName, name string) (*cluster.Instance, error) {
 	var container *cluster.Instance
 	var err error
 
@@ -311,22 +328,34 @@ func LoadInstanceDatabaseObject(ctx context.Context, tx *db.ClusterTx, project, 
 		instanceName := parts[0]
 		snapshotName := parts[1]
 
-		instance, err := cluster.GetInstance(ctx, tx.Tx(), project, instanceName)
+		inst, err := cluster.GetInstance(ctx, tx.Tx(), projectName, instanceName)
 		if err != nil {
-			return nil, fmt.Errorf("Failed to fetch instance %q in project %q: %w", name, project, err)
+			if api.StatusErrorCheck(err) {
+				return nil, err
+			}
+
+			return nil, fmt.Errorf("Failed to fetch instance %q in project %q: %w", name, projectName, err)
 		}
 
-		snapshot, err := cluster.GetInstanceSnapshot(ctx, tx.Tx(), project, instanceName, snapshotName)
+		snapshot, err := cluster.GetInstanceSnapshot(ctx, tx.Tx(), projectName, instanceName, snapshotName)
 		if err != nil {
-			return nil, fmt.Errorf("Failed to fetch snapshot %q of instance %q in project %q: %w", snapshotName, instanceName, project, err)
+			if api.StatusErrorCheck(err) {
+				return nil, err
+			}
+
+			return nil, fmt.Errorf("Failed to fetch snapshot %q of instance %q in project %q: %w", snapshotName, instanceName, projectName, err)
 		}
 
-		c := snapshot.ToInstance(instance.Name, instance.Node, instance.Type, instance.Architecture)
+		c := snapshot.ToInstance(inst.Name, inst.Node, inst.Type, inst.Architecture)
 		container = &c
 	} else {
-		container, err = cluster.GetInstance(ctx, tx.Tx(), project, name)
+		container, err = cluster.GetInstance(ctx, tx.Tx(), projectName, name)
 		if err != nil {
-			return nil, fmt.Errorf("Failed to fetch instance %q in project %q: %w", name, project, err)
+			if api.StatusErrorCheck(err) {
+				return nil, err
+			}
+
+			return nil, fmt.Errorf("Failed to fetch instance %q in project %q: %w", name, projectName, err)
 		}
 	}
 
@@ -456,17 +485,17 @@ func LoadFromBackup(s *state.State, projectName string, instancePath string, app
 }
 
 // DeviceNextInterfaceHWAddr generates a random MAC address.
-func DeviceNextInterfaceHWAddr() (string, error) {
-	// Generate a new random MAC address using the usual prefix
+func DeviceNextInterfaceHWAddr(pattern string) (string, error) {
+	// Generate a new random MAC address using the given pattern.
 	ret := bytes.Buffer{}
-	for _, c := range "10:66:6a:xx:xx:xx" {
-		if c == 'x' {
+	for _, c := range pattern {
+		if c == 'x' || c == 'X' {
 			c, err := rand.Int(rand.Reader, big.NewInt(16))
 			if err != nil {
 				return "", err
 			}
 
-			ret.WriteString(fmt.Sprintf("%x", c.Int64()))
+			fmt.Fprintf(&ret, "%x", c.Int64())
 		} else {
 			ret.WriteString(string(c))
 		}
@@ -476,13 +505,13 @@ func DeviceNextInterfaceHWAddr() (string, error) {
 }
 
 // BackupLoadByName load an instance backup from the database.
-func BackupLoadByName(s *state.State, project, name string) (*backup.InstanceBackup, error) {
+func BackupLoadByName(s *state.State, projectName, name string) (*backup.InstanceBackup, error) {
 	var args db.InstanceBackup
 
 	// Get the backup database record
 	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
-		args, err = tx.GetInstanceBackup(ctx, project, name)
+		args, err = tx.GetInstanceBackup(ctx, projectName, name)
 		return err
 	})
 	if err != nil {
@@ -490,12 +519,12 @@ func BackupLoadByName(s *state.State, project, name string) (*backup.InstanceBac
 	}
 
 	// Load the instance it belongs to
-	instance, err := LoadByID(s, args.InstanceID)
+	inst, err := LoadByID(s, args.InstanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	return backup.NewInstanceBackup(s, instance, args.ID, name, args.CreationDate, args.ExpiryDate, args.InstanceOnly, args.OptimizedStorage), nil
+	return backup.NewInstanceBackup(s, inst, args.ID, name, args.CreationDate, args.ExpiryDate, args.InstanceOnly, args.RootOnly, args.OptimizedStorage), nil
 }
 
 // ResolveImage takes an instance source and returns a hash suitable for instance creation or download.
@@ -564,10 +593,11 @@ func ResolveImage(ctx context.Context, tx *db.ClusterTx, projectName string, sou
 }
 
 // SuitableArchitectures returns a slice of architecture ids based on an instance create request.
+// It may contact a remote image server, so it must not be called from within a transaction.
 //
 // An empty list indicates that the request may be handled by any architecture.
 // A nil list indicates that we can't tell at this stage, typically for private images.
-func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx, projectName string, sourceInst *cluster.Instance, sourceImageRef string, req api.InstancesPost) ([]int, error) {
+func SuitableArchitectures(ctx context.Context, s *state.State, projectName string, sourceInst *cluster.Instance, sourceImageRef string, req api.InstancesPost) ([]int, error) {
 	// Handle cases where the architecture is already provided.
 	if slices.Contains([]string{"migration", "none"}, req.Source.Type) && req.Architecture != "" {
 		id, err := osarch.ArchitectureID(req.Architecture)
@@ -597,7 +627,15 @@ func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx
 	if req.Source.Type == "image" {
 		// Handle local images.
 		if req.Source.Server == "" {
-			_, img, err := tx.GetImageByFingerprintPrefix(ctx, sourceImageRef, cluster.ImageFilter{Project: &projectName})
+			var img *api.Image
+
+			err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+
+				_, img, err = tx.GetImageByFingerprintPrefix(ctx, sourceImageRef, cluster.ImageFilter{Project: &projectName})
+
+				return err
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -664,6 +702,20 @@ func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx
 			// Look for a matching alias.
 			entries, err := remote.GetImageAliasArchitectures(string(req.Type), sourceImageRef)
 			if err != nil {
+				if req.Type != "" {
+					// If no match was found for the requested type, check whether
+					// the other instance type has one to give a more helpful hint.
+					otherType := api.InstanceTypeVM
+					if req.Type == api.InstanceTypeVM {
+						otherType = api.InstanceTypeContainer
+					}
+
+					_, otherErr := remote.GetImageAliasArchitectures(string(otherType), sourceImageRef)
+					if otherErr == nil {
+						return nil, fmt.Errorf("The requested image couldn't be found for instance type %q, but one was found for instance type %q", req.Type, otherType)
+					}
+				}
+
 				// Look for a matching image by fingerprint.
 				img, _, err := remote.GetImage(sourceImageRef)
 				if err != nil {
@@ -710,6 +762,11 @@ func ValidName(instanceName string, isSnapshot bool) error {
 		if strings.ContainsAny(snapshotName, " /") {
 			return errors.New("Invalid instance snapshot name: Cannot contain space or / characters")
 		}
+
+		// The snapshot name is used as a path segment.
+		if slices.Contains([]string{"", ".", ".."}, snapshotName) {
+			return errors.New("Invalid instance snapshot name: Cannot be empty or a relative path")
+		}
 	} else {
 		if strings.Contains(instanceName, instance.SnapshotDelimiter) {
 			return fmt.Errorf("The character %q is reserved for snapshots", instance.SnapshotDelimiter)
@@ -730,7 +787,7 @@ func ValidName(instanceName string, isSnapshot bool) error {
 // Returns the created instance, along with a "create" operation lock that needs to be marked as Done once the
 // instance is fully completed, and a revert fail function that can be used to undo this function if a subsequent
 // step fails.
-func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operation, clearLogDir bool, checkArchitecture bool) (Instance, *operationlock.InstanceOperation, revert.Hook, error) {
+func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operation, clearLogDir bool, checkArchitecture bool, partialDeviceValidation bool) (Instance, *operationlock.InstanceOperation, revert.Hook, error) {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -991,6 +1048,15 @@ func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operati
 			return err
 		}
 
+		// Re-check project limits now that the instance is recorded, so concurrent creations
+		// can't all pass the earlier check.
+		if !args.Snapshot {
+			err = project.CheckLimits(tx, args.Project)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Read back the instance, to get ID and creation time.
 		dbRow, err := cluster.GetInstance(ctx, tx.Tx(), args.Project, args.Name)
 		if err != nil {
@@ -1029,11 +1095,14 @@ func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operati
 	}
 
 	reverter.Add(func() {
-		_ = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			return tx.DeleteInstance(ctx, dbInst.Project, dbInst.Name)
 		})
+		if err != nil {
+			logger.Warn("Failed removing instance record after a failed creation", logger.Ctx{"project": dbInst.Project, "instance": dbInst.Name, "err": err})
+		}
 	})
-	inst, cleanup, err := Create(s, args, *p, op)
+	inst, cleanup, err := Create(s, args, *p, partialDeviceValidation, op)
 	if err != nil {
 		logger.Error("Failed initializing instance", logger.Ctx{"project": args.Project, "instance": args.Name, "type": args.Type, "err": err})
 		return nil, nil, nil, fmt.Errorf("Failed initializing instance: %w", err)
@@ -1294,32 +1363,52 @@ func SnapshotProtobufToInstanceArgs(s *state.State, inst Instance, snap *migrati
 	return &args, nil
 }
 
+// CPUUsage returns an instance's expected CPU usage.
+func CPUUsage(instConfig map[string]string, instType api.InstanceType) (int64, error) {
+	limitsCPU := instConfig["limits.cpu"]
+	if limitsCPU == "" {
+		if instType == api.InstanceTypeVM {
+			// Apply VM CPU cores defaults if not specified.
+			return qemudefault.CPUCores, nil
+		}
+
+		return 0, nil
+	}
+
+	// Check if using shared CPU limits.
+	cpuUsage, err := strconv.ParseInt(limitsCPU, 10, 64)
+	if err != nil && instType == api.InstanceTypeVM && strings.Contains(limitsCPU, "=") {
+		// Or compute the total from an explicit CPU topology.
+		sockets, cores, threads, err := validate.ParseCPUTopology(limitsCPU)
+		if err != nil {
+			return -1, fmt.Errorf("Failed parsing instance resources limits.cpu: %w", err)
+		}
+
+		return int64(sockets * cores * threads), nil
+	} else if err != nil {
+		// Or get count of pinned CPUs.
+		pinnedCPUs, err := resources.ParseCpuset(limitsCPU)
+		if err != nil {
+			return -1, fmt.Errorf("Failed parsing instance resources limits.cpu: %w", err)
+		}
+
+		return int64(len(pinnedCPUs)), nil
+	}
+
+	return cpuUsage, nil
+}
+
 // ResourceUsage returns an instance's expected CPU, memory and disk usage.
 func ResourceUsage(instConfig map[string]string, instDevices map[string]map[string]string, instType api.InstanceType) (int64, int64, int64, error) {
 	var err error
 
-	limitsCPU := instConfig["limits.cpu"]
 	limitsMemory := instConfig["limits.memory"]
-	cpuUsage := int64(0)
 	memoryUsage := int64(0)
 	diskUsage := int64(0)
 
-	// Parse limits.cpu.
-	if limitsCPU != "" {
-		// Check if using shared CPU limits.
-		cpuUsage, err = strconv.ParseInt(limitsCPU, 10, 64)
-		if err != nil {
-			// Or get count of pinned CPUs.
-			pinnedCPUs, err := resources.ParseCpuset(limitsCPU)
-			if err != nil {
-				return -1, -1, -1, fmt.Errorf("Failed parsing instance resources limits.cpu: %w", err)
-			}
-
-			cpuUsage = int64(len(pinnedCPUs))
-		}
-	} else if instType == api.InstanceTypeVM {
-		// Apply VM CPU cores defaults if not specified.
-		cpuUsage = qemudefault.CPUCores
+	cpuUsage, err := CPUUsage(instConfig, instType)
+	if err != nil {
+		return -1, -1, -1, err
 	}
 
 	// Parse limits.memory.

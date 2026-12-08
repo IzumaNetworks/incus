@@ -46,7 +46,7 @@ test_storage_volume_attach() {
     incus launch testimage c2
 
     # Attach to a single privileged container
-    incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume c1 testvolume
+    incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume c1 testvolume testvolume
     PATH_TO_CHECK="${INCUS_DIR}/storage-pools/incustest-$(basename "${INCUS_DIR}")/custom/default_testvolume"
     [ "$(stat -c %u:%g "${PATH_TO_CHECK}")" = "0:0" ]
 
@@ -77,7 +77,7 @@ test_storage_volume_attach() {
     ISOLATED_GID_BASE="$(incus exec c1 -- cat /proc/self/gid_map | awk '{print $2}')"
     [ "$(stat -c %u:%g "${PATH_TO_CHECK}")" = "${ISOLATED_UID_BASE}:${ISOLATED_GID_BASE}" ]
 
-    ! incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume c2 testvolume || false
+    ! incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume c2 testvolume testvolume || false
 
     # give container standard mapping
     incus config set c1 security.idmap.isolated false
@@ -88,7 +88,7 @@ test_storage_volume_attach() {
     [ "$(stat -c %u:%g "${PATH_TO_CHECK}")" = "${UID_BASE}:${GID_BASE}" ]
 
     # attach second container
-    incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume c2 testvolume
+    incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume c2 testvolume testvolume
 
     # check that setting perms on the root of the custom volume persists after a reboot.
     incus exec c2 -- stat -c '%a' /testvolume | grep 711
@@ -101,4 +101,27 @@ test_storage_volume_attach() {
     incus delete -f c1
     incus delete -f c2
     incus storage volume delete "incustest-$(basename "${INCUS_DIR}")" testvolume
+
+    # Starting a container must not trip over another one sharing the volume that is still being created.
+    incus storage volume create "incustest-$(basename "${INCUS_DIR}")" testvolume-creating
+    incus init testimage c3
+    incus init testimage c4
+    incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume-creating c3 testvolume /testvolume
+    incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" testvolume-creating c4 testvolume /testvolume
+
+    # Drop c4's idmap the way it looks before its creation sets one.
+    incus admin sql global "DELETE FROM instances_config WHERE key IN ('volatile.idmap.next', 'volatile.idmap.current', 'volatile.last_state.idmap') AND instance_id = (SELECT id FROM instances WHERE name = 'c4' AND project_id = (SELECT id FROM projects WHERE name = 'default'))"
+    incus start c3
+    incus exec c3 -- stat /testvolume
+
+    incus delete -f c3
+    incus delete -f c4
+    incus storage volume delete "incustest-$(basename "${INCUS_DIR}")" testvolume-creating
+
+    # Test attaching with --create to an existing container.
+    incus launch testimage c1
+    incus storage volume attach --create "incustest-$(basename "${INCUS_DIR}")" testvolume-create c1 testvolume-create /testvolume-create
+    incus exec c1 -- stat /testvolume-create
+    incus delete -f c1
+    incus storage volume delete "incustest-$(basename "${INCUS_DIR}")" testvolume-create
 }

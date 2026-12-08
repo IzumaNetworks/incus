@@ -14,12 +14,53 @@ test_network() {
     dig @"${v4_addr}" def0.incus
     incus delete -f 0abc
     incus delete -f def0
+
+    # Test disabling host /etc/hosts records
+    dnsmasq_pid="$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")"
+    ! tr '\0' ' ' < "/proc/${dnsmasq_pid}/cmdline" | grep -q -- "--no-hosts" || false
+    incus network set inct$$ dns.include_hosts=false
+    dnsmasq_pid="$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")"
+    tr '\0' ' ' < "/proc/${dnsmasq_pid}/cmdline" | grep -q -- "--no-hosts"
+
+    # Test that a stale dnsmasq.pid never results in an unrelated process being signalled
+    sleep infinity &
+    victim_pid=$!
+    kill -9 "${dnsmasq_pid}"
+    sed -i "s/^pid: .*/pid: ${victim_pid}/" "${INCUS_DIR}/networks/inct$$/dnsmasq.pid"
+    incus network set inct$$ dns.include_hosts=true
+    kill -0 "${victim_pid}"
+    [ "$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")" != "${victim_pid}" ]
+
+    # Same with a pid file lacking the process identity (written by older versions)
+    dnsmasq_pid="$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")"
+    kill -9 "${dnsmasq_pid}"
+    sed -i -e "s/^pid: .*/pid: ${victim_pid}/" -e "/^start_time:/d" -e "/^boot_id:/d" "${INCUS_DIR}/networks/inct$$/dnsmasq.pid"
+    incus network set inct$$ dns.include_hosts=false
+    kill -0 "${victim_pid}"
+    kill -9 "${victim_pid}"
+    wait "${victim_pid}" || true
+
+    # Test that an empty dnsmasq.pid (left by a power loss) doesn't prevent the network from starting
+    dnsmasq_pid="$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")"
+    kill -9 "${dnsmasq_pid}"
+    : > "${INCUS_DIR}/networks/inct$$/dnsmasq.pid"
+    incus network set inct$$ dns.include_hosts=true
+    [ -s "${INCUS_DIR}/networks/inct$$/dnsmasq.pid" ]
     incus network delete inct$$
 
     # Standard bridge with random subnet and a bunch of options
     incus network create inct$$
     incus network set inct$$ dns.mode dynamic
     incus network set inct$$ dns.domain blah
+
+    # Check "none" stops dnsmasq from advertising a domain or a search list.
+    incus network set inct$$ dns.domain none
+    dnsmasq_pid="$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")"
+    ! tr '\0' '\n' < "/proc/${dnsmasq_pid}/cmdline" | grep -xF -- "-s" || false
+    incus network set inct$$ dns.domain blah dns.search none
+    dnsmasq_pid="$(awk '/^pid/ {print $2}' "${INCUS_DIR}/networks/inct$$/dnsmasq.pid")"
+    tr '\0' '\n' < "/proc/${dnsmasq_pid}/cmdline" | grep -xF -- "--dhcp-option-force=119"
+    incus network unset inct$$ dns.search
     incus network set inct$$ ipv4.routing false
     incus network set inct$$ ipv6.routing false
     incus network set inct$$ ipv6.dhcp.stateful true

@@ -11,15 +11,15 @@ import (
 	"strconv"
 	"strings"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/linux"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/linux"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 func serverIsConfigured(client incus.InstanceServer) (bool, error) {
@@ -198,6 +198,17 @@ func serverSetupUser(uid uint32) error {
 	client, err := incus.ConnectIncusUnix("", nil)
 	if err != nil {
 		return fmt.Errorf("Unable to connect to the daemon: %w", err)
+	}
+
+	// Don't reset setup if the user already has a valid certificate and project access.
+	checkCert, err := localtls.ReadCert(filepath.Join(userPath, "client.crt"))
+	if err == nil {
+		// Check if the certificate exists in the trust store.
+		checkFingerprint := localtls.CertFingerprint(checkCert)
+		existingCert, _, err := client.GetCertificate(checkFingerprint)
+		if err == nil && len(existingCert.Projects) > 0 {
+			return nil
+		}
 	}
 
 	_, _, _ = client.GetServer()

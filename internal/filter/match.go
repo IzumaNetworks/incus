@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 )
@@ -88,11 +89,43 @@ func DefaultParseBool(c Clause) (bool, error) {
 // DefaultParseRegexp converts the value of the clause to regexp.
 func DefaultParseRegexp(c Clause) (*regexp.Regexp, error) {
 	regexpValue := c.Value
-	if !(strings.Contains(regexpValue, "^") || strings.Contains(regexpValue, "$")) {
+	if !strings.Contains(regexpValue, "^") && !strings.Contains(regexpValue, "$") {
 		regexpValue = "^" + regexpValue + "$"
 	}
 
-	return regexp.Compile("(?i)" + regexpValue)
+	regexpValue = "(?i)" + regexpValue
+
+	// Counted repetitions expand at compile time, refuse large programs before compiling.
+	parsed, err := syntax.Parse(regexpValue, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+
+	if regexpSize(parsed) > regexpMaxSize {
+		return nil, errors.New("Regular expression is too large")
+	}
+
+	return regexp.Compile(regexpValue)
+}
+
+// regexpMaxSize bounds the estimated program size of a filter regular expression.
+const regexpMaxSize = 4096
+
+// regexpSize estimates the compiled size of a parsed regular expression.
+func regexpSize(re *syntax.Regexp) int {
+	size := 1
+	for _, sub := range re.Sub {
+		size += regexpSize(sub)
+	}
+
+	switch re.Op {
+	case syntax.OpLiteral:
+		size = len(re.Rune)
+	case syntax.OpRepeat:
+		size *= max(re.Min, re.Max, 1)
+	}
+
+	return size
 }
 
 // DefaultParseStringSlice converts the value of the clause to a slice of string.
@@ -137,11 +170,11 @@ func (s ClauseSet) match(c Clause, objValue any) (bool, error) {
 	case reflect.Bool:
 		valueBool, err = s.ParseBool(c)
 	case reflect.Slice:
-		if reflect.TypeOf(objValue).Elem().Kind() == reflect.String {
-			valueSlice, err = s.ParseStringSlice(c)
-		} else {
+		if reflect.TypeOf(objValue).Elem().Kind() != reflect.String {
 			return false, fmt.Errorf("Invalid slice type %q for field %q", reflect.TypeOf(objValue).Elem().Kind(), c.Field)
 		}
+
+		valueSlice, err = s.ParseStringSlice(c)
 
 	default:
 		return false, fmt.Errorf("Invalid type %q for field %q", kind.String(), c.Field)
@@ -160,7 +193,7 @@ func (s ClauseSet) match(c Clause, objValue any) (bool, error) {
 		switch val := objValue.(type) {
 		case string:
 			// Comparison is case insensitive.
-			for _, curValue := range strings.Split(valueStr, stringMultiValueDelimiter) {
+			for curValue := range strings.SplitSeq(valueStr, stringMultiValueDelimiter) {
 				if strings.EqualFold(val, curValue) {
 					return true, nil
 				}
@@ -179,6 +212,7 @@ func (s ClauseSet) match(c Clause, objValue any) (bool, error) {
 					return false
 				}
 
+				//revive:disable-next-line:unchecked-type-assertion
 				for k, v := range objValue.([]string) {
 					if valueSlice[k] != v {
 						return false
@@ -199,7 +233,7 @@ func (s ClauseSet) match(c Clause, objValue any) (bool, error) {
 		switch val := objValue.(type) {
 		case string:
 			// Comparison is case insensitive.
-			for _, curValue := range strings.Split(valueStr, stringMultiValueDelimiter) {
+			for curValue := range strings.SplitSeq(valueStr, stringMultiValueDelimiter) {
 				if !strings.EqualFold(val, curValue) {
 					return true, nil
 				}
@@ -218,6 +252,7 @@ func (s ClauseSet) match(c Clause, objValue any) (bool, error) {
 					return false
 				}
 
+				//revive:disable-next-line:unchecked-type-assertion
 				for k, v := range objValue.([]string) {
 					if valueSlice[k] != v {
 						return false

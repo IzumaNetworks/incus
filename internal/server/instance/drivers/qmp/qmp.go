@@ -16,13 +16,13 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 type qemuMachineProtocol struct {
 	oobSupported bool            // Out of band support or not
 	uc           *net.UnixConn   // Underlying unix socket connection
-	mu           sync.Mutex      // Serialize running command
+	commandLock  chan struct{}   // Serialize running command (bounded acquisition)
 	replies      sync.Map        // Replies channels
 	events       <-chan qmpEvent // Events channel
 	listeners    atomic.Uint32   // Listeners number
@@ -126,6 +126,8 @@ func (qmp *qemuMachineProtocol) qmpIncreaseID() uint32 {
 
 // connect sets up a QMP connection.
 func (qmp *qemuMachineProtocol) connect() error {
+	qmp.commandLock = make(chan struct{}, 1)
+
 	enc := json.NewEncoder(qmp.uc)
 	dec := json.NewDecoder(qmp.uc)
 
@@ -183,6 +185,7 @@ func (qmp *qemuMachineProtocol) listen(r io.Reader, events chan<- qmpEvent, repl
 	defer close(events)
 
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
 		var e qmpEvent
 
@@ -226,8 +229,8 @@ func (qmp *qemuMachineProtocol) listen(r io.Reader, events chan<- qmpEvent, repl
 			continue
 		}
 
-		if qmp.log != nil {
-			_, err := fmt.Fprintf(qmp.log, "[%s] Event: %s\n\n", time.Now().Format(time.RFC3339), b)
+		if qmp.log != nil && !slices.Contains([]string{"VSERPORT_CHANGE"}, e.Event) {
+			_, err := fmt.Fprintf(qmp.log, "[%s] Event: %s\n", time.Now().Format(time.RFC3339), b)
 			if err != nil {
 				logger.Debugf("Failed to log event: %v", err)
 			}
@@ -244,6 +247,8 @@ func (qmp *qemuMachineProtocol) listen(r io.Reader, events chan<- qmpEvent, repl
 	err := scanner.Err()
 	if err == nil {
 		err = errors.New("Monitor has exited")
+	} else if !errors.Is(err, net.ErrClosed) {
+		logger.Warn("QMP monitor read failed", logger.Ctx{"err": err})
 	}
 
 	// Return the error to all existing requests.
@@ -265,13 +270,90 @@ func (qmp *qemuMachineProtocol) listen(r io.Reader, events chan<- qmpEvent, repl
 	replies.Clear()
 }
 
+// defaultCommandTimeout bounds queries so instance state rendering can't hang on a silent QEMU.
+const defaultCommandTimeout = 2 * time.Second
+
+// operationCommandTimeout is the hard cap for state-changing commands which can be legitimately slow.
+const operationCommandTimeout = 2 * time.Minute
+
+// commandTimeout holds the reply deadline and an optional slow-command warning threshold.
+type commandTimeout struct {
+	warn  time.Duration
+	limit time.Duration
+}
+
+// Operational commands warn past their expected duration but only fail at the hard cap.
+var (
+	blockCommandTimeout = commandTimeout{warn: 5 * time.Second, limit: operationCommandTimeout}
+	heavyCommandTimeout = commandTimeout{warn: 30 * time.Second, limit: operationCommandTimeout}
+)
+
+// commandTimeouts overrides defaultCommandTimeout for slow synchronous commands.
+var commandTimeouts = map[string]commandTimeout{
+	"block-commit":              blockCommandTimeout,
+	"block-dirty-bitmap-remove": blockCommandTimeout,
+	"block-export-add":          blockCommandTimeout,
+	"block-job-cancel":          blockCommandTimeout,
+	"block_resize":              blockCommandTimeout,
+	"block_set_io_throttle":     blockCommandTimeout,
+	"blockdev-mirror":           blockCommandTimeout,
+	"blockdev-snapshot":         blockCommandTimeout,
+	"change-backing-file":       blockCommandTimeout,
+	"job-complete":              blockCommandTimeout,
+	"job-dismiss":               blockCommandTimeout,
+	"migrate":                   blockCommandTimeout,
+	"migrate-continue":          blockCommandTimeout,
+	"migrate-incoming":          blockCommandTimeout,
+	"migrate-set-capabilities":  blockCommandTimeout,
+	"migrate-set-parameters":    blockCommandTimeout,
+	"migrate_cancel":            blockCommandTimeout,
+	"nbd-server-start":          blockCommandTimeout,
+	"nbd-server-stop":           blockCommandTimeout,
+	"transaction":               blockCommandTimeout,
+	"blockdev-add":              heavyCommandTimeout,
+	"blockdev-del":              heavyCommandTimeout,
+	"cont":                      heavyCommandTimeout,
+	"device_add":                heavyCommandTimeout,
+	"device_del":                heavyCommandTimeout,
+	"netdev_add":                heavyCommandTimeout,
+	"netdev_del":                heavyCommandTimeout,
+	"object-add":                heavyCommandTimeout,
+	"stop":                      heavyCommandTimeout,
+	"system_reset":              heavyCommandTimeout,
+	"query-block-jobs":          {limit: 5 * time.Second},
+	"query-migrate":             {limit: 30 * time.Second},
+	"screendump":                {limit: 10 * time.Second},
+}
+
+// commandName extracts the command name from a marshalled QMP request.
+func commandName(command []byte) string {
+	var req struct {
+		Execute          string `json:"execute"`
+		ExecuteOutOfBand string `json:"exec-oob"`
+	}
+
+	_ = json.Unmarshal(command, &req)
+	if req.Execute != "" {
+		return req.Execute
+	}
+
+	return req.ExecuteOutOfBand
+}
+
 // run executes the given QAPI command against a domain's QEMU instance.
 func (qmp *qemuMachineProtocol) run(command []byte, id uint32) ([]byte, error) {
 	// Just call RunWithFile with no file
 	return qmp.runWithFile(command, nil, id)
 }
 
-func (qmp *qemuMachineProtocol) qmpWriteMsg(b []byte, file *os.File) error {
+func (qmp *qemuMachineProtocol) qmpWriteMsg(b []byte, file *os.File, timeout time.Duration) error {
+	// A write only blocks once the socket buffer is full, meaning QEMU stopped
+	// reading the monitor a long time ago. Time out rather than hold the command lock forever.
+	err := qmp.uc.SetWriteDeadline(time.Now().Add(timeout))
+	if err != nil {
+		return err
+	}
+
 	if file == nil {
 		// Just send a normal command through.
 		_, err := qmp.uc.Write(b)
@@ -284,7 +366,7 @@ func (qmp *qemuMachineProtocol) qmpWriteMsg(b []byte, file *os.File) error {
 
 	// Send the command along with the file descriptor.
 	oob := unix.UnixRights(int(file.Fd()))
-	_, _, err := qmp.uc.WriteMsgUnix(b, oob, nil)
+	_, _, err = qmp.uc.WriteMsgUnix(b, oob, nil)
 	if err != nil {
 		return err
 	}
@@ -294,11 +376,6 @@ func (qmp *qemuMachineProtocol) qmpWriteMsg(b []byte, file *os.File) error {
 
 // runWithFile executes for passing a file through out-of-band data.
 func (qmp *qemuMachineProtocol) runWithFile(command []byte, file *os.File, id uint32) ([]byte, error) {
-	// Only allow a single command to be run at a time to ensure that responses
-	// to a command cannot be mixed with responses from another command
-	qmp.mu.Lock()
-	defer qmp.mu.Unlock()
-
 	if id == 0 {
 		id = qmp.qmpIncreaseID()
 		b, err := qmp.qmpInjectID(command, id)
@@ -309,17 +386,68 @@ func (qmp *qemuMachineProtocol) runWithFile(command []byte, file *os.File, id ui
 		command = b
 	}
 
+	// Pick the timeout for this command.
+	cmd := commandName(command)
+	timeout, ok := commandTimeouts[cmd]
+	if !ok {
+		timeout = commandTimeout{limit: defaultCommandTimeout}
+	}
+
+	deadline := time.NewTimer(timeout.limit)
+	defer deadline.Stop()
+
+	// Only allow a single command in flight, giving up at the deadline so
+	// short queries don't queue behind a slow command.
+	select {
+	case qmp.commandLock <- struct{}{}:
+	case <-deadline.C:
+		return nil, fmt.Errorf("%w: %q after %s", ErrMonitorBusy, cmd, timeout.limit)
+	}
+
+	defer func() { <-qmp.commandLock }()
+
 	repCh := make(chan rawResponse, 1)
 	qmp.replies.Store(id, repCh)
 
-	err := qmp.qmpWriteMsg(command, file)
+	err := qmp.qmpWriteMsg(command, file, timeout.limit)
 	if err != nil {
 		qmp.replies.Delete(id)
 		return nil, err
 	}
 
-	// Wait for a response or error to our command
-	res := <-repCh
+	// Warn once past the expected duration (warnCh stays nil, i.e. disabled, for queries).
+	var warnCh <-chan time.Time
+	if timeout.warn > 0 {
+		warnTimer := time.NewTimer(timeout.warn)
+		defer warnTimer.Stop()
+		warnCh = warnTimer.C
+	}
+
+	// Wait for a response, error or timeout.
+	started := time.Now()
+	warned := false
+
+	var res rawResponse
+
+wait:
+	for {
+		select {
+		case res = <-repCh:
+			break wait
+		case <-warnCh:
+			warnCh = nil
+			warned = true
+			logger.Warn("QMP command taking longer than expected", logger.Ctx{"command": cmd, "expected": timeout.warn})
+		case <-deadline.C:
+			qmp.replies.Delete(id)
+			return nil, fmt.Errorf("%w: %q after %s", ErrMonitorTimeout, cmd, timeout.limit)
+		}
+	}
+
+	if warned {
+		logger.Warn("Slow QMP command completed", logger.Ctx{"command": cmd, "duration": time.Since(started)})
+	}
+
 	if res.err != nil {
 		return nil, res.err
 	}

@@ -1,8 +1,8 @@
 package lifecycle
 
 import (
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // NetworkLoadBalancerAction represents a lifecycle event action for network load balancers.
@@ -10,9 +10,10 @@ type NetworkLoadBalancerAction string
 
 // All supported lifecycle events for network load balancers.
 const (
-	NetworkLoadBalancerCreated = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerCreated)
-	NetworkLoadBalancerDeleted = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerDeleted)
-	NetworkLoadBalancerUpdated = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerUpdated)
+	NetworkLoadBalancerCreated       = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerCreated)
+	NetworkLoadBalancerDeleted       = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerDeleted)
+	NetworkLoadBalancerUpdated       = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerUpdated)
+	NetworkLoadBalancerHealthChanged = NetworkLoadBalancerAction(api.EventLifecycleNetworkLoadBalancerHealthChanged)
 )
 
 // Event creates the lifecycle event for an action on a network load balancer.

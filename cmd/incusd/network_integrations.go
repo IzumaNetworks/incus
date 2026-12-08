@@ -6,24 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
-	"github.com/gorilla/mux"
-
-	"github.com/lxc/incus/v6/internal/filter"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/filter"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var networkIntegrationsCmd = APIEndpoint{
@@ -59,7 +56,7 @@ var networkIntegrationCmd = APIEndpoint{
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -84,11 +81,9 @@ var networkIntegrationCmd = APIEndpoint{
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/network-integrations/region2",
-//                "/1.0/network-integrations/region3"
-//              ]
+//            example:
+//              - /1.0/network-integrations/region2
+//              - /1.0/network-integrations/region3
 //    "403":
 //      $ref: "#/responses/Forbidden"
 //    "500":
@@ -108,7 +103,7 @@ var networkIntegrationCmd = APIEndpoint{
 //       name: filter
 //       description: Collection filter
 //       type: string
-//       example: default
+//       x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -230,8 +225,7 @@ func networkIntegrationsGet(d *Daemon, r *http.Request) response.Response {
 						usedBy = append(usedBy, url)
 					}
 				}
-				// Assign the collected URLs (original 'err' check is implicitly handled by checks above)
-				result.UsedBy = usedBy
+				result.UsedBy = project.FilterUsedBy(s.Authorizer, r, usedBy)
 
 				if clauses != nil && len(clauses.Clauses) > 0 {
 					match, err := filter.Match(*result, *clauses)
@@ -282,12 +276,16 @@ func networkIntegrationsGet(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/NetworkIntegrationsPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkIntegrationsPost(d *Daemon, r *http.Request) response.Response {
@@ -372,6 +370,12 @@ func networkIntegrationsPost(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: integration
+//	    description: Integration name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -379,13 +383,17 @@ func networkIntegrationsPost(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkIntegrationDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	// Get the integration name.
-	integrationName, err := url.PathUnescape(mux.Vars(r)["integration"])
+	integrationName, err := pathVar(r, "integration")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -465,6 +473,12 @@ func networkIntegrationDelete(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: integration
+//	    description: Integration name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: integration
@@ -486,15 +500,21 @@ func networkIntegrationDelete(d *Daemon, r *http.Request) response.Response {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/NetworkIntegration"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	// Get the integration name.
-	integrationName, err := url.PathUnescape(mux.Vars(r)["integration"])
+	integrationName, err := pathVar(r, "integration")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -571,8 +591,7 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 				usedBy = append(usedBy, url)
 			}
 		}
-		// Assign the collected URLs (original 'err' check is implicitly handled by checks above)
-		info.UsedBy = usedBy
+		info.UsedBy = project.FilterUsedBy(s.Authorizer, r, usedBy)
 
 		return nil
 	})
@@ -599,6 +618,11 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: integration
+//      description: Integration name
+//      type: string
+//      required: true
 //    - in: body
 //      name: integration
 //      description: integration configuration
@@ -612,6 +636,10 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "412":
 //      $ref: "#/responses/PreconditionFailed"
 //    "500":
@@ -629,6 +657,11 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: integration
+//	    description: Integration name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: integration
 //	    description: integration configuration
@@ -642,6 +675,10 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -649,7 +686,7 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 func networkIntegrationPut(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	integrationName, err := url.PathUnescape(mux.Vars(r)["integration"])
+	integrationName, err := pathVar(r, "integration")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -790,6 +827,11 @@ func networkIntegrationPut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: integration
+//	    description: Integration name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: integration
 //	    description: integration configuration
@@ -797,19 +839,23 @@ func networkIntegrationPut(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/NetworkIntegrationPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkIntegrationPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	// Get the integration name.
-	integrationName, err := url.PathUnescape(mux.Vars(r)["integration"])
+	integrationName, err := pathVar(r, "integration")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -848,9 +894,10 @@ func networkIntegrationPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Emit the lifecycle event.
-	s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.NetworkIntegrationDeleted.Event(req.Name, request.CreateRequestor(r), logger.Ctx{"old_name": integrationName}))
+	lc := lifecycle.NetworkIntegrationRenamed.Event(req.Name, request.CreateRequestor(r), logger.Ctx{"old_name": integrationName})
+	s.Events.SendLifecycle(api.ProjectDefaultName, lc)
 
-	return response.EmptySyncResponse
+	return response.SyncResponseLocation(true, nil, lc.Source)
 }
 
 // networkIntegrationValidate validates the configuration keys/values for network integration.
@@ -881,24 +928,24 @@ func networkIntegrationValidate(integrationType string, inUse bool, oldConfig ma
 		// ---
 		//  type: string
 		//  scope: global
-		//  shortdesc: OVN SSL certificate authority for the inter-connection database
-		"ovn.ca_cert": validate.Optional(validate.IsAny),
+		//  shortdesc: OVN SSL certificate authorities for the inter-connection database (PEM bundle)
+		"ovn.ca_cert": validate.IsPEM(true),
 
 		// gendoc:generate(entity=network_integration, group=ovn, key=ovn.client_cert)
 		//
 		// ---
 		//  type: string
 		//  scope: global
-		//  shortdesc: OVN SSL client certificate
-		"ovn.client_cert": validate.Optional(validate.IsAny),
+		//  shortdesc: OVN SSL client certificate (PEM bundle)
+		"ovn.client_cert": validate.IsPEM(true),
 
 		// gendoc:generate(entity=network_integration, group=ovn, key=ovn.client_key)
 		//
 		// ---
 		//  type: string
 		//  scope: global
-		//  shortdesc: OVN SSL client key
-		"ovn.client_key": validate.Optional(validate.IsAny),
+		//  shortdesc: OVN SSL client key (PEM private key)
+		"ovn.client_key": validate.IsPEM(false, "PRIVATE KEY", ".* PRIVATE KEY"),
 
 		// gendoc:generate(entity=network_integration, group=ovn, key=ovn.transit.pattern)
 		// Specify a Pongo2 template string that represents the transit switch name.

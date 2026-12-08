@@ -6,25 +6,27 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // CreateVolume creates an empty volume and can optionally fill it by executing the supplied
@@ -55,8 +57,8 @@ func (d *truenas) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 		if exists {
 			canRestore := true
 
-			// check if the cached image volume is larger than the current pool volume.size setting (if so we won't be
-			// able to resize the snapshot to that the smaller size later).
+			// check if the cached image volume is larger than the size the new image volume will be created with
+			// (if so we won't be able to resize the snapshot to that the smaller size later).
 			volSize, err := d.getDatasetProperty(dataset, "volsize")
 			if err != nil {
 				return err
@@ -67,10 +69,7 @@ func (d *truenas) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 				return err
 			}
 
-			poolVolSize := DefaultBlockSize
-			if vol.poolConfig["volume.size"] != "" {
-				poolVolSize = vol.poolConfig["volume.size"]
-			}
+			poolVolSize := vol.ConfigSize()
 
 			poolVolSizeBytes, err := units.ParseByteSizeString(poolVolSize)
 			if err != nil {
@@ -83,7 +82,7 @@ func (d *truenas) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 				return err
 			}
 
-			// If the cached volume size is different than the pool volume size, then we can't use the
+			// If the cached volume size is different than the new volume size, then we can't use the
 			// deleted cached image volume and instead we will rename it to a random UUID so it can't
 			// be restored in the future and a new cached image volume will be created instead.
 			if volSizeBytes != poolVolSizeBytes {
@@ -195,8 +194,9 @@ func (d *truenas) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 		}
 
 		fsVolFilesystem := vol.ConfigBlockFilesystem()
+		volCreateOptions := vol.ExpandedConfig("block.create_options")
 
-		_, err = makeFSType(devPath, fsVolFilesystem, nil)
+		_, err = makeFSType(devPath, fsVolFilesystem, &mkfsOptions{ExtraArgs: volCreateOptions})
 
 		// de-activate even if there is an err
 		err2 := d.deactivateIscsiDataset(dataset)
@@ -314,10 +314,10 @@ func (d *truenas) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 }
 
 // CreateVolumeFromBackup re-creates a volume from its exported state.
-func (d *truenas) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+func (d *truenas) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
 	// TODO: optimized version
 
-	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
+	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
 }
 
 // same as CreateVolumeFromCopy, but will refresh if refresh is true.
@@ -796,6 +796,15 @@ func (d *truenas) commonVolumeRules() map[string]func(value string) error {
 		//  shortdesc: Mount options for block-backed file system volumes
 		"block.mount_options": validate.IsAny,
 
+		// gendoc:generate(entity=storage_volume_truenas, group=common, key=block.create_options)
+		//
+		// ---
+		//  type: string
+		//  condition: -
+		//  default: same as `volume.block.create_options`
+		//  shortdesc: Additional options to pass to the file system creation tool when formatting the volume
+		"block.create_options": validate.IsAny,
+
 		// gendoc:generate(entity=storage_volume_truenas, group=common, key=truenas.blocksize)
 		//
 		// ---
@@ -884,7 +893,7 @@ func (d *truenas) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: Size/quota of the storage volume
 
 	// gendoc:generate(entity=storage_volume_truenas, group=common, key=snapshots.expiry)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -892,7 +901,7 @@ func (d *truenas) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: {{snapshot_expiry_format}}
 
 	// gendoc:generate(entity=storage_volume_truenas, group=common, key=snapshots.expiry.manual)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -941,9 +950,7 @@ func (d *truenas) UpdateVolume(vol Volume, changedConfig map[string]string) erro
 	}
 
 	defer func() {
-		for k, v := range old {
-			vol.config[k] = v
-		}
+		maps.Copy(vol.config, old)
 	}()
 
 	// If any of the relevant keys changed, re-apply the quota.
@@ -954,61 +961,7 @@ func (d *truenas) UpdateVolume(vol Volume, changedConfig map[string]string) erro
 		}
 	}
 
-	return nil
-}
-
-// CacheVolumeSnapshots fetches snapshot usage properties for all snapshots on the volume.
-func (d *truenas) CacheVolumeSnapshots(vol Volume) error {
-	// NOTE: this actually gets info for all datasets and snapshots.
-
-	// Lock the cache.
-	d.cacheMu.Lock()
-	defer d.cacheMu.Unlock()
-
-	// Check if we've already cached the data.
-	if d.cache != nil {
-		return nil
-	}
-
-	// Get the usage data.
-	out, err := d.runTool("list", "--no-headers", "--parsable", "-o", "name,used,referenced", "-r", "-t", "snap,fs,vol", d.dataset(vol, false))
-	if err != nil {
-		d.logger.Warn("Coulnd't list volume snapshots", logger.Ctx{"err": err})
-
-		// The cache is an optional performance improvement, don't block on failure.
-		return nil
-	}
-
-	// Parse and update the cache.
-	d.cache = map[string]map[string]int64{}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) != 3 {
-			continue
-		}
-
-		usedInt, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil {
-			continue
-		}
-
-		referencedInt, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil {
-			continue
-		}
-
-		d.cache[fields[0]] = map[string]int64{
-			"used":       usedInt,
-			"referenced": referencedInt,
-		}
-	}
-
-	return nil
+	return d.updateVolume(vol, changedConfig)
 }
 
 // GetVolumeUsage returns the disk space used by the volume.
@@ -1036,23 +989,8 @@ func (d *truenas) GetVolumeUsage(vol Volume) (int64, error) {
 		}
 	}
 
-	// Try to use the cached data.
-	d.cacheMu.Lock()
-	defer d.cacheMu.Unlock()
-
-	dataset := d.dataset(vol, false)
-	if d.cache != nil {
-		cache, ok := d.cache[dataset]
-		if ok {
-			value, ok := cache[key]
-			if ok {
-				return value, nil
-			}
-		}
-	}
-
 	// Get the current value.
-	value, err := d.getDatasetProperty(dataset, key)
+	value, err := d.getDatasetProperty(d.dataset(vol, false), key)
 	if err != nil {
 		return -1, err
 	}
@@ -1107,23 +1045,13 @@ func (d *truenas) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 	}
 
 	if vol.contentType == ContentTypeFS {
-		// Activate volume if needed.
-		activated, volDevPath, err := d.activateVolume(vol)
-		if err != nil {
-			return err
-		}
-
-		if activated {
-			defer func() { _, _ = d.deactivateVolume(vol) }()
-		}
-
 		if vol.volType == VolumeTypeImage {
 			return fmt.Errorf("Image volumes cannot be resized: %w", ErrCannotBeShrunk)
 		}
 
 		fsType := vol.ConfigBlockFilesystem()
 
-		l := d.logger.AddContext(logger.Ctx{"dev": volDevPath, "size": fmt.Sprintf("%db", sizeBytes)})
+		l := d.logger.AddContext(logger.Ctx{"vol": vol, "size": fmt.Sprintf("%db", sizeBytes)})
 
 		if sizeBytes < oldVolSizeBytes {
 			if !filesystemTypeCanBeShrunk(fsType) {
@@ -1132,6 +1060,16 @@ func (d *truenas) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 
 			if inUse {
 				return ErrInUse // We don't allow online shrinking of filesystem block volumes.
+			}
+
+			// Activate volume if needed.
+			activated, volDevPath, err := d.activateVolume(vol)
+			if err != nil {
+				return err
+			}
+
+			if activated {
+				defer func() { _, _ = d.deactivateVolume(vol) }()
 			}
 
 			// Shrink filesystem first.
@@ -1149,11 +1087,54 @@ func (d *truenas) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 				return err
 			}
 		} else if sizeBytes > oldVolSizeBytes {
-			// Grow block device first, ignoring any shrink errors, which could happen because we've
-			// already ignored a shrink error when shrinking.
+			// Grow block device first, ignoring any shrink errors, which could happen because we've already ignored a shrink error when shrinking.
 			err = d.setVolsize(dataset, sizeBytes, false)
 			if err != nil {
 				return err
+			}
+
+			// Activate volume after resizing the device.
+			activated, volDevPath, err := d.activateVolume(vol)
+			if err != nil {
+				return err
+			}
+
+			if activated {
+				defer func() { _, _ = d.deactivateVolume(vol) }()
+			}
+
+			// Verify the device actually grew.
+			actualSize, err := BlockDiskSizeBytes(volDevPath)
+			if err != nil {
+				return err
+			}
+
+			if actualSize < sizeBytes {
+				// refresh until it does actually grow
+				for range 20 {
+					// rescan iscsi devices to pickup any size change
+					err = d.refreshIscsiBus()
+					if err != nil {
+						return err
+					}
+
+					// verify the device actually grew.
+					actualSize, err = BlockDiskSizeBytes(volDevPath)
+					if err != nil {
+						return err
+					}
+
+					if actualSize >= sizeBytes {
+						break
+					}
+
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+
+			// Verify the device actually grew.
+			if actualSize < sizeBytes {
+				return fmt.Errorf("device %s could not be grown", volDevPath)
 			}
 
 			// Grow the filesystem to fill block device.
@@ -1165,6 +1146,8 @@ func (d *truenas) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 			l.Debug("TrueNAS volume filesystem grown")
 		}
 	} else {
+		// Block Volume.
+
 		// Block image volumes cannot be resized because they have a readonly snapshot that doesn't get
 		// updated when the volume's size is changed, and this is what instances are created from.
 		// During initial volume fill allowUnsafeResize is enabled because snapshot hasn't been taken yet.
@@ -1385,6 +1368,42 @@ func (d *truenas) deactivateVolume(vol Volume) (bool, error) {
 	return didDeactivate, nil
 }
 
+// ActivateTask allows running a function while the volume is active (but not mounted).
+func (d *truenas) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+	// Prevent concurrent mounting actions.
+	unlock, err := vol.MountLock()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// Setup a reverter.
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Activate the volume.
+	activated, volDevPath, err := d.activateVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	if !activated {
+		return errors.New("Volume is already active, can't run exclusive activation task")
+	}
+
+	// Run the task.
+	taskErr := task(volDevPath, op)
+
+	// Deactivate the volume.
+	_, err = d.deactivateVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	return taskErr
+}
+
 // MountVolume mounts a volume and increments ref counter. Please call UnmountVolume() when done with the volume.
 func (d *truenas) MountVolume(vol Volume, op *operations.Operation) error {
 	unlock, err := vol.MountLock()
@@ -1423,6 +1442,11 @@ func (d *truenas) MountVolume(vol Volume, op *operations.Operation) error {
 				if err != nil {
 					return fmt.Errorf("Failed probing filesystem: %w", err)
 				}
+			}
+
+			// VM config volumes are small and unmounted while stopped, so repair them when needed.
+			if vol.volType == VolumeTypeVM {
+				fsckIfErrors(volDevPath, fsType)
 			}
 
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
@@ -1548,6 +1572,20 @@ func (d *truenas) RenameVolume(vol Volume, newVolName string, op *operations.Ope
 		_ = d.renameDataset(d.dataset(newVol, false), d.dataset(vol, false), true)
 	})
 
+	// For VM images, create a filesystem volume too.
+	if vol.IsVMBlock() {
+		fsVol := vol.NewVMBlockFilesystemVolume()
+		err := d.RenameVolume(fsVol, newVolName, op)
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() {
+			newFsVol := NewVolume(d, d.name, newVol.volType, ContentTypeFS, newVol.name, newVol.config, newVol.poolConfig)
+			_ = d.RenameVolume(newFsVol, vol.name, op)
+		})
+	}
+
 	// All done.
 	reverter.Success()
 
@@ -1583,9 +1621,9 @@ func (d *truenas) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs 
 }
 
 // BackupVolume creates an exported version of a volume.
-func (d *truenas) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
+func (d *truenas) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
 	// TODO: we should take a snapshot, and backup from the snapshot for consistency.
-	return genericVFSBackupVolume(d, vol, writer, snapshots, op)
+	return genericVFSBackupVolume(d, vol, writer, basePrefix, snapshots, op)
 }
 
 // CreateVolumeSnapshot creates a snapshot of a volume.
@@ -1597,7 +1635,7 @@ func (d *truenas) CreateVolumeSnapshot(vol Volume, op *operations.Operation) err
 	defer reverter.Fail()
 
 	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, vol.volType, parentName)
+	err := CreateParentSnapshotDirIfMissing(d.name, vol.volType, parentName)
 	if err != nil {
 		return err
 	}
@@ -1909,12 +1947,8 @@ func (d *truenas) VolumeSnapshots(vol Volume, op *operations.Operation) ([]strin
 	return snapshots, nil
 }
 
-// RestoreVolume restores a volume from a snapshot.
-func (d *truenas) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
-	return d.restoreVolume(vol, snapshotName, false, op)
-}
-
-func (d *truenas) restoreVolume(vol Volume, snapshotName string, isMigration bool, op *operations.Operation) error {
+// CanRestoreVolume checks whether a volume snapshot can be restored.
+func (d *truenas) CanRestoreVolume(vol Volume, snapshotName string) error {
 	// Get the list of snapshots.
 	dataset := d.dataset(vol, false)
 	entries, err := d.getDatasets(dataset, "snapshot")
@@ -1957,6 +1991,22 @@ func (d *truenas) restoreVolume(vol Volume, snapshotName string, isMigration boo
 		// Setup custom error to tell the backend what to delete.
 		err := ErrDeleteSnapshots{}
 		err.Snapshots = snapshots
+		return err
+	}
+
+	return nil
+}
+
+// RestoreVolume restores a volume from a snapshot.
+func (d *truenas) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
+	return d.restoreVolume(vol, snapshotName, false, op)
+}
+
+func (d *truenas) restoreVolume(vol Volume, snapshotName string, isMigration bool, op *operations.Operation) error {
+	dataset := d.dataset(vol, false)
+
+	err := d.CanRestoreVolume(vol, snapshotName)
+	if err != nil {
 		return err
 	}
 
@@ -2074,7 +2124,7 @@ func (d *truenas) FillVolumeConfig(vol Volume) error {
 	// Copy volume.* configuration options from pool.
 	// If vol has a source, ignore the block mode related config keys from the pool.
 	if vol.hasSource || vol.IsVMBlock() || vol.volType == VolumeTypeCustom && vol.contentType == ContentTypeBlock {
-		excludedKeys = []string{"block.filesystem", "block.mount_options"}
+		excludedKeys = []string{"block.filesystem", "block.mount_options", "block.create_options"}
 	}
 
 	// Copy volume.* configuration options from pool.
@@ -2110,7 +2160,18 @@ func (d *truenas) FillVolumeConfig(vol Volume) error {
 			// Unchangeable volume property: Set unconditionally.
 			vol.config["block.mount_options"] = "discard"
 		}
+
+		// Inherit filesystem creation options from pool if not set.
+		if vol.config["block.create_options"] == "" {
+			vol.config["block.create_options"] = d.config["volume.block.create_options"]
+		}
 	}
 
 	return nil
+}
+
+// IsImageCloneSourceReady checks if the image clone source is ready.
+func (d *truenas) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	// TODO: Further implementation required
+	return true, nil
 }

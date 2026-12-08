@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -14,34 +16,38 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/procfs"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/device"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/device/nictype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/locking"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/device"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/device/nictype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/qemudefault"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/selinux"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Track last autorestart of an instance.
@@ -62,10 +68,27 @@ var ErrInstanceIsStopped error = api.StatusErrorf(http.StatusBadRequest, "The in
 // muNUMA is used to serialize NUMA node selection.
 var muNUMA sync.Mutex
 
+// numaReservation records the NUMA nodes and memory claimed by an instance until the database shows it running here.
+type numaReservation struct {
+	nodes  []uint64
+	memory int64
+}
+
+// numaReservations holds the pending NUMA reservations, keyed by project and name and guarded by muNUMA.
+var numaReservations = map[string]numaReservation{}
+
+// numaReservationClear drops the NUMA reservation of an instance that stopped before the database saw it.
+func (d *common) numaReservationClear() {
+	muNUMA.Lock()
+	defer muNUMA.Unlock()
+
+	delete(numaReservations, project.Instance(d.project.Name, d.name))
+}
+
 // deviceManager is an interface that allows managing device lifecycle.
 type deviceManager interface {
 	deviceAdd(dev device.Device, instanceRunning bool) error
-	deviceRemove(dev device.Device, instanceRunning bool) error
+	deviceRemove(dev device.Device, instanceRunning bool, cleanupDependencies bool) error
 	deviceStart(dev device.Device, instanceRunning bool) (*deviceConfig.RunConfig, error)
 	deviceStop(dev device.Device, instanceRunning bool, stopHookNetnsPath string) error
 }
@@ -118,6 +141,15 @@ func (d *common) CreationDate() time.Time {
 	return d.creationDate
 }
 
+// UpdateDevices overrides the instance's devices without persisting changes to the database.
+func (d *common) UpdateDevices(devices deviceConfig.Devices) error {
+	d.localDevices = devices
+
+	maps.Copy(d.expandedDevices, devices)
+
+	return nil
+}
+
 // Type returns the instance's type.
 func (d *common) Type() instancetype.Type {
 	return d.dbType
@@ -128,7 +160,7 @@ func (d *common) Description() string {
 	return d.description
 }
 
-// IsEphemeral returns whether the instanc is ephemeral or not.
+// IsEphemeral returns whether the instance is ephemeral or not.
 func (d *common) IsEphemeral() bool {
 	return d.ephemeral
 }
@@ -285,12 +317,12 @@ func (d *common) Backups() ([]backup.InstanceBackup, error) {
 	// Build the backup list
 	backups := []backup.InstanceBackup{}
 	for _, backupName := range backupNames {
-		backup, err := instance.BackupLoadByName(d.state, d.project.Name, backupName)
+		b, err := instance.BackupLoadByName(d.state, d.project.Name, backupName)
 		if err != nil {
 			return nil, err
 		}
 
-		backups = append(backups, *backup)
+		backups = append(backups, *b)
 	}
 
 	return backups, nil
@@ -309,6 +341,16 @@ func (d *common) DeferTemplateApply(trigger instance.TemplateTrigger) error {
 	}
 
 	return nil
+}
+
+// MACPattern computes the most specific MAC address pattern for this instance.
+func (d *common) MACPattern() string {
+	macPattern, ok := d.project.Config["network.hwaddr_pattern"]
+	if !ok {
+		return d.state.GlobalConfig.NetworkHWAddrPattern()
+	}
+
+	return macPattern
 }
 
 // SetOperation sets the current operation.
@@ -352,15 +394,9 @@ func (d *common) Snapshots() ([]instance.Instance, error) {
 		return nil, err
 	}
 
-	// Allow storage to pre-fetch snapshot details using bulk queries.
-	pool, err := d.getStoragePool()
-	if err != nil {
-		return nil, err
-	}
-
-	err = pool.CacheInstanceSnapshots(d)
-	if err != nil {
-		return nil, err
+	// Stop if no snapshots.
+	if len(snapshotArgs) == 0 {
+		return []instance.Instance{}, nil
 	}
 
 	snapshots := make([]instance.Instance, 0, len(snapshotArgs))
@@ -371,17 +407,6 @@ func (d *common) Snapshots() ([]instance.Instance, error) {
 		snapInst, err := instance.Load(d.state, snapshotArg, d.project)
 		if err != nil {
 			return nil, err
-		}
-
-		// Set the storage pool to the pre-loaded one (for caching).
-		snapLXC, ok := snapInst.(*lxc)
-		if ok {
-			snapLXC.storagePool = pool
-		}
-
-		snapQEMU, ok := snapInst.(*qemu)
-		if ok {
-			snapQEMU.storagePool = pool
 		}
 
 		// Pass through the current operation.
@@ -470,6 +495,7 @@ func (d *common) DevicesPath() string {
 // LogPath returns the instance's log path.
 func (d *common) LogPath() string {
 	name := project.Instance(d.project.Name, d.name)
+
 	return internalUtil.LogPath(name)
 }
 
@@ -510,6 +536,39 @@ func (d *common) TemplatesPath() string {
 	return filepath.Join(d.Path(), "templates")
 }
 
+// readRegularFileInRoot reads name from within dir, refusing to follow symlinks out of it.
+// Snapshots may carry symlinks from imported data, so only a regular file is accepted.
+func readRegularFileInRoot(dir string, name string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q isn't a regular file", name)
+	}
+
+	if fi.Size() > instance.FileMaxSize {
+		return nil, fmt.Errorf("%q is too large", name)
+	}
+
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	return io.ReadAll(io.LimitReader(f, instance.FileMaxSize))
+}
+
 // StoragePool returns the storage pool name.
 func (d *common) StoragePool() (string, error) {
 	pool, err := d.getStoragePool()
@@ -523,6 +582,46 @@ func (d *common) StoragePool() (string, error) {
 //
 // SECTION: internal functions
 //
+
+// isInstanceVolatileKey returns whether a key belongs to the instance itself rather than to a device.
+func isInstanceVolatileKey(key string) bool {
+	for _, keys := range []map[string]func(value string) error{internalInstance.InstanceConfigKeysAny, internalInstance.InstanceConfigKeysContainer, internalInstance.InstanceConfigKeysVM} {
+		_, ok := keys[key]
+		if ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// deviceVolatileKeys returns the volatile keys of the named device, leaving out instance keys and dotted sibling devices.
+func (d *common) deviceVolatileKeys(devName string) []string {
+	prefix := fmt.Sprintf("volatile.%s.", devName)
+
+	// Prefixes of devices whose keys also match, such as eth0.100 for eth0.
+	siblings := []string{}
+	for name := range d.expandedDevices {
+		if strings.HasPrefix(name, devName+".") {
+			siblings = append(siblings, fmt.Sprintf("volatile.%s.", name))
+		}
+	}
+
+	keys := []string{}
+	for k := range d.localConfig {
+		if !strings.HasPrefix(k, prefix) || isInstanceVolatileKey(k) {
+			continue
+		}
+
+		if slices.ContainsFunc(siblings, func(sibling string) bool { return strings.HasPrefix(k, sibling) }) {
+			continue
+		}
+
+		keys = append(keys, k)
+	}
+
+	return keys
+}
 
 // deviceVolatileReset resets a device's volatile data when its removed or updated in such a way
 // that it is removed then added immediately afterwards.
@@ -544,11 +643,7 @@ func (d *common) deviceVolatileReset(devName string, oldConfig, newConfig device
 	// This will occur if the newConfig is empty (i.e the device is actually being removed) or
 	// if the device type is being changed but keeping the same name.
 	if newConfig["type"] != oldConfig["type"] || newNICType != oldNICType {
-		for k := range d.localConfig {
-			if !strings.HasPrefix(k, devicePrefix) {
-				continue
-			}
-
+		for _, k := range d.deviceVolatileKeys(devName) {
 			volatileClear[k] = ""
 		}
 
@@ -558,11 +653,7 @@ func (d *common) deviceVolatileReset(devName string, oldConfig, newConfig device
 	// If the device type remains the same, then just remove any volatile keys that have
 	// the same key name present in the new config (i.e the new config is replacing the
 	// old volatile key).
-	for k := range d.localConfig {
-		if !strings.HasPrefix(k, devicePrefix) {
-			continue
-		}
-
+	for _, k := range d.deviceVolatileKeys(devName) {
 		devKey := strings.TrimPrefix(k, devicePrefix)
 		_, found := newConfig[devKey]
 		if found {
@@ -579,12 +670,10 @@ func (d *common) deviceVolatileGetFunc(devName string) func() map[string]string 
 	return func() map[string]string {
 		volatile := make(map[string]string)
 		prefix := fmt.Sprintf("volatile.%s.", devName)
-		for k, v := range d.localConfig {
-			after, ok := strings.CutPrefix(k, prefix)
-			if ok {
-				volatile[after] = v
-			}
+		for _, k := range d.deviceVolatileKeys(devName) {
+			volatile[strings.TrimPrefix(k, prefix)] = d.localConfig[k]
 		}
+
 		return volatile
 	}
 }
@@ -806,7 +895,7 @@ func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time
 	}
 
 	// Create the snapshot.
-	snap, snapInstOp, cleanup, err := instance.CreateInternal(d.state, args, d.op, true, true)
+	snap, snapInstOp, cleanup, err := instance.CreateInternal(d.state, args, d.op, true, true, false)
 	if err != nil {
 		return fmt.Errorf("Failed creating instance snapshot record %q: %w", name, err)
 	}
@@ -824,7 +913,7 @@ func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time
 		return fmt.Errorf("Create instance snapshot: %w", err)
 	}
 
-	reverter.Add(func() { _ = snap.Delete(true) })
+	reverter.Add(func() { _ = snap.Delete(true, true) })
 
 	// Mount volume for backup.yaml writing.
 	_, err = pool.MountInstance(inst, d.op)
@@ -832,7 +921,7 @@ func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time
 		return fmt.Errorf("Create instance snapshot (mount source): %w", err)
 	}
 
-	defer func() { _ = pool.UnmountInstance(inst, d.op) }()
+	defer logger.WarnOnError(func() error { return pool.UnmountInstance(inst, d.op) }, "Failed to unmount instance")
 
 	// Attempt to update backup.yaml for instance.
 	err = inst.UpdateBackupFile()
@@ -857,8 +946,7 @@ func (d *common) updateProgress(progress string) {
 	}
 
 	if meta["container_progress"] != progress {
-		meta["container_progress"] = progress
-		_ = d.op.UpdateMetadata(meta)
+		_ = d.op.ExtendMetadata(map[string]any{"container_progress": progress})
 	}
 }
 
@@ -893,6 +981,11 @@ func (d *common) insertConfigkey(key string, value string) (string, error) {
 // isRunningStatusCode returns if instance is running from status code.
 func (d *common) isRunningStatusCode(statusCode api.StatusCode) bool {
 	return statusCode != api.Error && statusCode != api.Stopped
+}
+
+// isErrorStatusCode returns if instance is errored from status code.
+func (d *common) isErrorStatusCode(statusCode api.StatusCode) bool {
+	return statusCode == api.Error
 }
 
 // isStartableStatusCode returns an error if the status code means the instance cannot be started currently.
@@ -955,6 +1048,11 @@ func (d *common) validateStartup(stateful bool, statusCode api.StatusCode) error
 		return errors.New("Requested architecture isn't supported by this host")
 	}
 
+	// Check if instance is start protected.
+	if util.IsTrue(d.expandedConfig["security.protection.start"]) {
+		return errors.New("Instance has startup protection enabled")
+	}
+
 	// Must happen before creating operation Start lock to avoid the status check returning Stopped due to the
 	// existence of a Start operation lock.
 	err = d.isStartableStatusCode(statusCode)
@@ -963,6 +1061,19 @@ func (d *common) validateStartup(stateful bool, statusCode api.StatusCode) error
 	}
 
 	return nil
+}
+
+// stopInheritableActions returns the operation locks a stop request may take over.
+func (d *common) stopInheritableActions() []operationlock.Action {
+	actions := []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}
+
+	// Only the migration itself may stop the instance while it's being migrated.
+	op := operationlock.Get(d.Project().Name, d.Name())
+	if op.Action() == operationlock.ActionMigrate && op.GetOperation() == d.op {
+		actions = append(actions, operationlock.ActionMigrate)
+	}
+
+	return actions
 }
 
 // onStopOperationSetup creates or picks up the relevant operation. This is used in the stopns and stop hooks to
@@ -1031,9 +1142,9 @@ func (d *common) canMigrate(inst instance.Instance) string {
 
 	// Look at attached devices.
 	for _, entry := range d.ExpandedDevices().Sorted() {
-		dev, err := d.deviceLoad(inst, entry.Name, entry.Config)
+		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
 		if err != nil {
-			logger.Warn("Instance will not be migrated due to a device error", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "device": dev.Name(), "err": err})
+			logger.Warn("Instance will not be migrated due to a device error", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "device": entry.Name, "err": err})
 			return "stop"
 		}
 
@@ -1226,7 +1337,7 @@ func (d *common) getStoragePool() (storagePools.Pool, error) {
 }
 
 // deviceLoad instantiates and validates a new device and returns it along with enriched config.
-func (d *common) deviceLoad(inst instance.Instance, deviceName string, rawConfig deviceConfig.Device) (device.Device, error) {
+func (d *common) deviceLoad(inst instance.Instance, deviceName string, rawConfig deviceConfig.Device, partialValidation bool) (device.Device, error) {
 	var configCopy deviceConfig.Device
 	var err error
 
@@ -1241,7 +1352,7 @@ func (d *common) deviceLoad(inst instance.Instance, deviceName string, rawConfig
 		configCopy = rawConfig.Clone()
 	}
 
-	dev, err := device.New(inst, d.state, deviceName, configCopy, d.deviceVolatileGetFunc(deviceName), d.deviceVolatileSetFunc(deviceName))
+	dev, err := device.New(inst, d.state, deviceName, configCopy, partialValidation, d.deviceVolatileGetFunc(deviceName), d.deviceVolatileSetFunc(deviceName))
 
 	// If validation fails with unsupported device type then don't return the device for use.
 	if errors.Is(err, device.ErrUnsupportedDevType) {
@@ -1265,7 +1376,7 @@ func (d *common) deviceAdd(dev device.Device, instanceRunning bool) error {
 }
 
 // deviceRemove loads a new device and calls its Remove() function.
-func (d *common) deviceRemove(dev device.Device, instanceRunning bool) error {
+func (d *common) deviceRemove(dev device.Device, instanceRunning bool, cleanupDependencies bool) error {
 	l := d.logger.AddContext(logger.Ctx{"device": dev.Name(), "type": dev.Config()["type"]})
 	l.Debug("Removing device")
 
@@ -1273,16 +1384,16 @@ func (d *common) deviceRemove(dev device.Device, instanceRunning bool) error {
 		return errors.New("Device cannot be removed when instance is running")
 	}
 
-	return dev.Remove()
+	return dev.Remove(cleanupDependencies)
 }
 
 // devicesAdd adds devices to instance.
-func (d *common) devicesAdd(inst instance.Instance, instanceRunning bool) (revert.Hook, error) {
+func (d *common) devicesAdd(inst instance.Instance, instanceRunning bool, partialValidation bool) (revert.Hook, error) {
 	reverter := revert.New()
 	defer reverter.Fail()
 
 	for _, entry := range d.expandedDevices.Sorted() {
-		dev, err := d.deviceLoad(inst, entry.Name, entry.Config)
+		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, partialValidation)
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1311,7 +1422,7 @@ func (d *common) devicesAdd(inst instance.Instance, instanceRunning bool) (rever
 			return nil, fmt.Errorf("Failed to add device %q: %w", dev.Name(), err)
 		}
 
-		reverter.Add(func() { _ = d.deviceRemove(dev, instanceRunning) })
+		reverter.Add(func() { _ = d.deviceRemove(dev, instanceRunning, true) })
 	}
 
 	cleanup := reverter.Clone().Fail
@@ -1323,7 +1434,7 @@ func (d *common) devicesAdd(inst instance.Instance, instanceRunning bool) (rever
 // devicesRegister calls the Register() function on all of the instance's devices.
 func (d *common) devicesRegister(inst instance.Instance) {
 	for _, entry := range d.ExpandedDevices().Sorted() {
-		err := device.Register(inst, d.state, entry.Name, entry.Config)
+		err := device.Register(inst, d.state, entry.Name, entry.Config, d.deviceVolatileGetFunc(entry.Name))
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1345,10 +1456,21 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		return errors.New("Instance is not compatible with deviceManager interface")
 	}
 
+	// The root disk device can't be detached from a running instance, so reject any change
+	// that would require it to be removed and re-created.
+	if instanceRunning {
+		for name, devConfig := range removeDevices {
+			_, recreated := addDevices[name]
+			if recreated && internalInstance.IsRootDiskDevice(devConfig) {
+				return fmt.Errorf("Cannot apply changes to root disk device %q while the instance is running", name)
+			}
+		}
+	}
+
 	// Remove devices in reverse order to how they were added.
 	for _, entry := range removeDevices.Reversed() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
-		dev, err := d.deviceLoad(inst, entry.Name, entry.Config)
+		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1367,7 +1489,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				}
 			}
 
-			err = d.deviceRemove(dev, instanceRunning)
+			err = d.deviceRemove(dev, instanceRunning, true)
 			if err != nil && !errors.Is(err, device.ErrUnsupportedDevType) {
 				return fmt.Errorf("Failed to remove device %q: %w", dev.Name(), err)
 			}
@@ -1385,7 +1507,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 	// Add devices in sorted order, this ensures that device mounts are added in path order.
 	for _, entry := range addDevices.Sorted() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
-		dev, err := d.deviceLoad(inst, entry.Name, entry.Config)
+		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1416,7 +1538,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			l.Error("Failed to add device, skipping as non-user requested", logger.Ctx{"err": err})
 		}
 
-		reverter.Add(func() { _ = d.deviceRemove(dev, instanceRunning) })
+		reverter.Add(func() { _ = d.deviceRemove(dev, instanceRunning, true) })
 
 		if instanceRunning {
 			err = dev.PreStartCheck()
@@ -1444,7 +1566,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 	for _, entry := range updateDevices.Sorted() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
-		dev, err := d.deviceLoad(inst, entry.Name, entry.Config)
+		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1473,7 +1595,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 					}
 				}
 
-				err = d.deviceRemove(dev, instanceRunning)
+				err = d.deviceRemove(dev, instanceRunning, true)
 				if err != nil && !errors.Is(err, device.ErrUnsupportedDevType) {
 					l.Error("Failed to remove device after update validation failed", logger.Ctx{"err": err})
 				}
@@ -1494,9 +1616,9 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 }
 
 // devicesRemove runs device removal function for each device.
-func (d *common) devicesRemove(inst instance.Instance) {
+func (d *common) devicesRemove(inst instance.Instance, cleanupDependencies bool) {
 	for _, entry := range d.expandedDevices.Reversed() {
-		dev, err := d.deviceLoad(inst, entry.Name, entry.Config)
+		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, true)
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1511,7 +1633,7 @@ func (d *common) devicesRemove(inst instance.Instance) {
 		// than older versions and we still need to allow previously valid devices to be stopped even if
 		// they are no longer considered valid.
 		if dev != nil {
-			err = d.deviceRemove(dev, false)
+			err = d.deviceRemove(dev, false, cleanupDependencies)
 			if err != nil {
 				d.logger.Error("Failed to remove device", logger.Ctx{"device": dev.Name(), "err": err})
 			}
@@ -1546,7 +1668,7 @@ func (d *common) deleteSnapshots(deleteFunc func(snapInst instance.Instance) err
 	return nil
 }
 
-// balanceNUMANodes looks at all other instances and picks the least used NUMA node(s).
+// balanceNUMANodes picks the NUMA node(s) with the most uncommitted memory, using as many as the instance needs.
 func (d *common) balanceNUMANodes() error {
 	muNUMA.Lock()
 	defer muNUMA.Unlock()
@@ -1557,21 +1679,38 @@ func (d *common) balanceNUMANodes() error {
 		return err
 	}
 
-	// Get a list of NUMA nodes.
-	nodes := []uint64{}
+	// Count the CPU threads per NUMA node.
+	cpusPerNode := map[uint64]int{}
 	for _, cpuSocket := range cpu.Sockets {
 		for _, cpuCore := range cpuSocket.Cores {
 			for _, cpuThread := range cpuCore.Threads {
-				if !slices.Contains(nodes, cpuThread.NUMANode) {
-					nodes = append(nodes, cpuThread.NUMANode)
-				}
+				cpusPerNode[cpuThread.NUMANode]++
 			}
 		}
 	}
 
+	nodes := slices.Sorted(maps.Keys(cpusPerNode))
+
 	// Shortcut on single-node systems.
 	if len(nodes) == 1 {
 		return d.VolatileSet(map[string]string{"volatile.cpu.nodes": fmt.Sprintf("%d", nodes[0])})
+	}
+
+	// Get the memory per NUMA node, falling back to an even split.
+	memory, err := resources.GetMemory()
+	if err != nil {
+		return err
+	}
+
+	memoryPerNode := map[uint64]int64{}
+	for _, node := range memory.Nodes {
+		memoryPerNode[node.NUMANode] = int64(node.Total)
+	}
+
+	for _, node := range nodes {
+		if memoryPerNode[node] == 0 {
+			memoryPerNode[node] = int64(memory.Total) / int64(len(nodes))
+		}
 	}
 
 	// Get all local instances.
@@ -1580,80 +1719,198 @@ func (d *common) balanceNUMANodes() error {
 		return err
 	}
 
-	// Record current NUMA assignment (number of instance).
-	numaUsage := map[int64]int{}
+	// Record the memory committed to each NUMA node by running instances.
+	committed := map[uint64]int64{}
+	usage := map[uint64]int{}
 	for _, inst := range insts {
 		conf := inst.ExpandedConfig()
 
-		// Ignore ourselves.
-		if inst.ID() == d.id {
+		// Ignore ourselves and instances without any NUMA pinning.
+		if inst.ID() == d.id || conf["limits.cpu.nodes"] == "" {
 			continue
 		}
 
-		// Ignore instances without any NUMA pinning.
-		if conf["limits.cpu.nodes"] == "" {
+		// Ignore stopped instances.
+		if !inst.IsRunning() {
 			continue
 		}
+
+		// The database is authoritative from here on.
+		delete(numaReservations, project.Instance(inst.Project().Name, inst.Name()))
 
 		// Parse the used NUMA nodes.
-		nodes := conf["limits.cpu.nodes"]
-		if nodes == "balanced" {
-			nodes = conf["volatile.cpu.nodes"]
+		instNodes := conf["limits.cpu.nodes"]
+		if instNodes == "balanced" {
+			instNodes = conf["volatile.cpu.nodes"]
 		}
 
-		numaNodeSet, err := resources.ParseNumaNodeSet(nodes)
-		if err != nil {
+		numaNodeSet, err := resources.ParseNumaNodeSet(instNodes)
+		if err != nil || len(numaNodeSet) == 0 {
 			continue
+		}
+
+		// Parse the memory limit.
+		instMemoryStr := conf["limits.memory"]
+		if instMemoryStr == "" && inst.Type() == instancetype.VM {
+			instMemoryStr = qemudefault.MemSize
+		}
+
+		instMemory := int64(0)
+		if instMemoryStr != "" {
+			instMemory, err = ParseMemoryStr(instMemoryStr)
+			if err != nil {
+				instMemory = 0
+			}
 		}
 
 		for _, numaNode := range numaNodeSet {
-			numaUsage[numaNode]++
+			usage[uint64(numaNode)]++
+			committed[uint64(numaNode)] += instMemory / int64(len(numaNodeSet))
 		}
 	}
 
-	// Sort NUMA nodes by usage.
+	// Add instances that are still starting or being migrated in, which the database doesn't show as running here.
+	selfKey := project.Instance(d.project.Name, d.name)
+	for key, reservation := range numaReservations {
+		if key == selfKey {
+			continue
+		}
+
+		for _, numaNode := range reservation.nodes {
+			usage[numaNode]++
+			committed[numaNode] += reservation.memory / int64(len(reservation.nodes))
+		}
+	}
+
+	// Sort NUMA nodes by uncommitted memory, then by instance count.
 	slices.SortFunc(nodes, func(i, j uint64) int {
-		return cmp.Compare(numaUsage[int64(i)], numaUsage[int64(j)])
+		return cmp.Or(cmp.Compare(memoryPerNode[j]-committed[j], memoryPerNode[i]-committed[i]), cmp.Compare(usage[i], usage[j]))
 	})
 
-	// If `limits.cpu` is greater than the number of CPUs per NUMA node,
-	// then figure out how many NUMA nodes to use.
+	// Get the instance CPU requirement.
 	conf := d.ExpandedConfig()
-	cpusPerNumaNode := int(cpu.Total) / len(nodes)
-
 	limitsCPU, err := strconv.Atoi(conf["limits.cpu"])
-	if err == nil && limitsCPU > cpusPerNumaNode {
-		numaNodesToUse := int(math.Ceil(float64(limitsCPU) / float64(cpusPerNumaNode)))
-
-		selectedNumaNodes := make([]string, numaNodesToUse)
-		for i, node := range nodes[:numaNodesToUse] {
-			selectedNumaNodes[i] = strconv.FormatUint(node, 10)
+	if err != nil && strings.Contains(conf["limits.cpu"], "=") {
+		// Compute the total from an explicit CPU topology.
+		sockets, cores, threads, topologyErr := validate.ParseCPUTopology(conf["limits.cpu"])
+		if topologyErr == nil {
+			limitsCPU = sockets * cores * threads
+			err = nil
 		}
-
-		joinedNumaNodes := strings.Join(selectedNumaNodes, ",")
-		return d.VolatileSet(map[string]string{"volatile.cpu.nodes": joinedNumaNodes})
 	}
 
-	return d.VolatileSet(map[string]string{"volatile.cpu.nodes": fmt.Sprintf("%d", nodes[0])})
+	if err != nil {
+		limitsCPU = 0
+	}
+
+	// Get the instance memory requirement.
+	limitsMemoryStr := conf["limits.memory"]
+	if limitsMemoryStr == "" {
+		limitsMemoryStr = qemudefault.MemSize
+	}
+
+	limitsMemory, err := ParseMemoryStr(limitsMemoryStr)
+	if err != nil {
+		limitsMemory = 0
+	}
+
+	// Never split anything at or below the default memory size.
+	reservedMemory := limitsMemory
+	defaultMemory, _ := ParseMemoryStr(qemudefault.MemSize)
+	if limitsMemory <= defaultMemory {
+		limitsMemory = 0
+	}
+
+	// Use as many NUMA nodes as needed to fit the CPU and memory requirements.
+	numaNodesToUse := len(nodes)
+	cpuTotal := 0
+	memoryFree := int64(0)
+	for i, node := range nodes {
+		cpuTotal += cpusPerNode[node]
+		memoryFree += memoryPerNode[node] - committed[node]
+
+		if limitsCPU <= cpuTotal && limitsMemory <= memoryFree {
+			numaNodesToUse = i + 1
+			break
+		}
+	}
+
+	selectedNumaNodes := make([]string, numaNodesToUse)
+	for i, node := range nodes[:numaNodesToUse] {
+		selectedNumaNodes[i] = strconv.FormatUint(node, 10)
+	}
+
+	d.logger.Debug("Balanced NUMA node selection", logger.Ctx{"nodes": selectedNumaNodes, "memory": limitsMemory, "cpu": limitsCPU, "committed": committed})
+
+	numaReservations[selfKey] = numaReservation{nodes: nodes[:numaNodesToUse], memory: reservedMemory}
+
+	return d.VolatileSet(map[string]string{"volatile.cpu.nodes": strings.Join(selectedNumaNodes, ",")})
 }
 
 // Gets the process starting time.
 func (d *common) processStartedAt(pid int) (time.Time, error) {
 	if pid < 1 {
-		return time.Time{}, fmt.Errorf("Invalid PID %q", pid)
+		return time.Time{}, fmt.Errorf("Invalid PID %d", pid)
 	}
 
-	file, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	proc, err := procfs.NewProc(pid)
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	linuxInfo, ok := file.Sys().(*syscall.Stat_t)
-	if !ok {
-		return time.Time{}, errors.New("Bad stat type")
+	stat, err := proc.Stat()
+	if err != nil {
+		return time.Time{}, err
 	}
 
-	return time.Unix(int64(linuxInfo.Ctim.Sec), int64(linuxInfo.Ctim.Nsec)), nil
+	bootTime, err := systemBootTime()
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	// Process start time is expressed in clock ticks (USER_HZ, always 100) since boot.
+	seconds, fraction := math.Modf(float64(stat.Starttime) / 100)
+	return time.Unix(int64(bootTime)+int64(seconds), int64(fraction*float64(time.Second))), nil
+}
+
+// systemBootTime returns the system boot time, parsing /proc/stat only once.
+var systemBootTime = sync.OnceValues(func() (uint64, error) {
+	fs, err := procfs.NewDefaultFS()
+	if err != nil {
+		return 0, err
+	}
+
+	stat, err := fs.Stat()
+	if err != nil {
+		return 0, err
+	}
+
+	return stat.BootTime, nil
+})
+
+// tpmState returns the state of the instance's TPM devices, nil if it has none.
+func (d *common) tpmState() map[string]api.InstanceStateTPM {
+	var tpms map[string]api.InstanceStateTPM
+
+	for name, config := range d.ExpandedDevices() {
+		if config["type"] != "tpm" {
+			continue
+		}
+
+		tpmState, err := device.TPMState(d.Path(), name)
+		if err != nil {
+			d.logger.Warn("Failed getting TPM state", logger.Ctx{"device": name, "err": err})
+			continue
+		}
+
+		if tpms == nil {
+			tpms = map[string]api.InstanceStateTPM{}
+		}
+
+		tpms[name] = *tpmState
+	}
+
+	return tpms
 }
 
 // ETag returns the instance configuration ETag data for pre-condition validation.
@@ -1710,10 +1967,76 @@ func (d *common) setOOMPriority(pid int) error {
 		return fmt.Errorf("Failed to set OOM priority: instance not running or PID not found")
 	}
 
-	err = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte(fmt.Sprintf("%d", score)), 0o644)
+	err = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), fmt.Appendf(nil, "%d", score), 0o644)
 	if err != nil {
 		return fmt.Errorf("Failed to set OOM priority: %w", err)
 	}
 
 	return nil
+}
+
+// isBeingDeleted returns true when the instance is being deleted or is already gone from the database.
+func (d *common) isBeingDeleted() bool {
+	op := operationlock.Get(d.project.Name, d.name)
+	if op != nil && op.ActionMatch(operationlock.ActionDelete) {
+		return true
+	}
+
+	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := dbCluster.GetInstanceID(ctx, tx.Tx(), d.project.Name, d.name)
+		return err
+	})
+
+	return response.IsNotFoundError(err)
+}
+
+// HasDependentDisk checks whether the instance has any dependent volumes.
+func (d *common) HasDependentDisk() bool {
+	for _, dev := range d.ExpandedDevices().Sorted() {
+		if dev.Config["type"] != "disk" || util.IsFalseOrEmpty(dev.Config["dependent"]) || dev.Config["path"] == "/" || dev.Config["pool"] == "" {
+			continue
+		}
+
+		return true
+	}
+
+	return false
+}
+
+// ForEachDependentDiskType executes the given function for each dependent disk on the instance.
+func (d *common) ForEachDependentDiskType(diskAction func(dev deviceConfig.DeviceNamed) error) error {
+	for _, dev := range d.ExpandedDevices().Sorted() {
+		if dev.Config["type"] != "disk" || util.IsFalseOrEmpty(dev.Config["dependent"]) || dev.Config["path"] == "/" || dev.Config["pool"] == "" {
+			continue
+		}
+
+		err := diskAction(dev)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// selinuxCollectUsedLevels loads expanded configs of all instances on
+// this node and asks the selinux package to extract the in-use levels.
+func (d *common) selinuxCollectUsedLevels() (map[string]struct{}, error) {
+	var configs []map[string]string
+	instances, err := instance.LoadNodeAll(d.state, instancetype.Any)
+	if err != nil {
+		return nil, err
+	}
+
+	configs = make([]map[string]string, 0, len(instances))
+
+	for _, inst := range instances {
+		if inst.ID() == d.id {
+			continue
+		}
+
+		configs = append(configs, inst.ExpandedConfig())
+	}
+
+	return selinux.UsedLevels(configs), nil
 }

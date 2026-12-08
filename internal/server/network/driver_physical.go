@@ -9,15 +9,16 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/network/ovs"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/network/ovs"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // physical represents a physical network.
@@ -37,6 +38,7 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 		//
 		// ---
 		// type: string
+		// scope: local
 		// condition: -
 		// shortdesc: Existing interface to use for network
 		"parent": validate.Required(validate.IsNotEmpty, validate.IsInterfaceName),
@@ -57,6 +59,36 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 		// shortdesc: The VLAN ID to attach to
 		"vlan": validate.Optional(validate.IsNetworkVLAN),
 
+		// gendoc:generate(entity=network_physical, group=common, key=vlan.tagged)
+		//
+		// ---
+		// type: integer
+		// condition: Parent must be an existing bridge
+		// shortdesc: Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic
+		"vlan.tagged": func(value string) error {
+			if value == "" {
+				return nil
+			}
+
+			// Check that none of the supplied VLAN IDs are the same as the untagged VLAN ID.
+			for _, vlanID := range util.SplitNTrimSpace(value, ",", -1, true) {
+				_, _, err := validate.ParseNetworkVLANRange(vlanID)
+				if err != nil {
+					return err
+				}
+			}
+
+			return nil
+		},
+
+		// gendoc:generate(entity=network_physical, group=common, key=vlan.ingress)
+		// Used for private VLANs where instances send on the untagged VLAN (`vlan`) and get their return traffic on the ingress VLAN.
+		// ---
+		// type: integer
+		// condition: Parent must be an existing bridge
+		// shortdesc: The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan`)
+		"vlan.ingress": validate.Optional(validate.IsNetworkVLAN),
+
 		// gendoc:generate(entity=network_physical, group=common, key=gvrp)
 		//
 		// ---
@@ -72,7 +104,7 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 		// type: string
 		// condition: standard mode
 		// shortdesc: IPv4 address for the gateway and network (CIDR)
-		"ipv4.gateway": validate.Optional(validate.IsNetworkAddressCIDRV4),
+		"ipv4.gateway": validate.Optional(func(value string) error { return validate.IsNetworkAddressCIDRV4(value, false) }),
 
 		// gendoc:generate(entity=network_physical, group=ipv6, key=ipv6.gateway)
 		//
@@ -80,7 +112,7 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 		// type: string
 		// condition: standard mode
 		// shortdesc: IPv6 address for the gateway and network (CIDR)
-		"ipv6.gateway": validate.Optional(validate.IsNetworkAddressCIDRV6),
+		"ipv6.gateway": validate.Optional(func(value string) error { return validate.IsNetworkAddressCIDRV6(value, false) }),
 
 		// gendoc:generate(entity=network_physical, group=ipv4, key=ipv4.gateway.hwaddr)
 		//
@@ -164,6 +196,7 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 		"ovn.ingress_mode": validate.Optional(validate.IsOneOf("l2proxy", "routed")),
 
 		"volatile.last_state.created": validate.Optional(validate.IsBool),
+		"volatile.last_state.mtu":     validate.Optional(validate.IsNetworkMTU),
 	}
 
 	// gendoc:generate(entity=network_physical, group=bgp, key=bgp.peers.NAME.address)
@@ -173,6 +206,14 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 	// condition: BGP server
 	// defaultdesc: -
 	// shortdesc: Peer address (IPv4 or IPv6) for use by `ovn` downstream networks
+
+	// gendoc:generate(entity=network_physical, group=bgp, key=bgp.peers.NAME.interface)
+	//
+	// ---
+	// type: string
+	// condition: BGP server
+	// defaultdesc: -
+	// shortdesc: Interface name for BGP unnumbered peering (alternative to the peer address)
 
 	// gendoc:generate(entity=network_physical, group=bgp, key=bgp.peers.NAME.asn)
 	//
@@ -212,11 +253,27 @@ func (n *physical) Validate(config map[string]string, clientType request.ClientT
 		return err
 	}
 
+	// The ingress VLAN is delivered next to the untagged VLAN, so it needs one and must differ from it.
+	if config["vlan.ingress"] != "" {
+		if config["vlan"] == "" {
+			return errors.New("Ingress VLAN requires an untagged VLAN ID")
+		}
+
+		if config["vlan.ingress"] == config["vlan"] {
+			return fmt.Errorf("Ingress VLAN ID %q cannot be the same as untagged VLAN ID", config["vlan.ingress"])
+		}
+	}
+
 	return nil
 }
 
 // checkParentUse checks if parent is already in use by another network or instance device.
 func (n *physical) checkParentUse(ourConfig map[string]string) (bool, error) {
+	// Check if we're dealing with a physical network backed by a bridge.
+	if ourConfig["parent"] != "" && IsNativeBridge(ourConfig["parent"]) {
+		return false, nil
+	}
+
 	// Get all managed networks across all projects.
 	var err error
 	var projectNetworks map[string]map[int64]api.Network
@@ -282,7 +339,7 @@ func (n *physical) Delete(clientType request.ClientType) error {
 		return err
 	}
 
-	return n.common.delete(clientType)
+	return n.delete(clientType)
 }
 
 // Rename renames a network.
@@ -290,7 +347,7 @@ func (n *physical) Rename(newName string) error {
 	n.logger.Debug("Rename", logger.Ctx{"newName": newName})
 
 	// Rename common steps.
-	err := n.common.rename(newName)
+	err := n.rename(newName)
 	if err != nil {
 		return err
 	}
@@ -330,26 +387,63 @@ func (n *physical) setup(oldConfig map[string]string) error {
 
 	hostName := GetHostDevice(n.config["parent"], n.config["vlan"])
 
-	created, err := VLANInterfaceCreate(n.config["parent"], hostName, n.config["vlan"], util.IsTrue(n.config["gvrp"]))
-	if err != nil {
-		return err
+	// When the parent is a VLAN filtering native bridge and a VLAN is configured, don't create a
+	// stacked VLAN interface on the bridge. Such an interface would only be reachable if the VLAN was
+	// also present on the bridge's own self port, which would affect the whole bridge. Consumers of
+	// this network (such as OVN uplinks) connect to the parent bridge directly using a per-VLAN access
+	// port instead.
+	bridgeVLAN := false
+	if n.config["vlan"] != "" && IsNativeBridge(n.config["parent"]) {
+		status, err := BridgeVLANFilteringStatus(n.config["parent"])
+		if err == nil && status == "1" {
+			bridgeVLAN = true
+		}
 	}
 
-	if created {
-		reverter.Add(func() { _ = InterfaceRemove(hostName) })
-	}
-
-	// Set the MTU.
-	if n.config["mtu"] != "" {
-		mtu, err := strconv.ParseUint(n.config["mtu"], 10, 32)
+	var err error
+	created := false
+	volatileChanged := false
+	if !bridgeVLAN {
+		created, err = VLANInterfaceCreate(n.config["parent"], hostName, n.config["vlan"], util.IsTrue(n.config["gvrp"]))
 		if err != nil {
-			return fmt.Errorf("Invalid MTU %q: %w", n.config["mtu"], err)
+			return err
 		}
 
-		phyLink := &ip.Link{Name: hostName}
-		err = phyLink.SetMTU(uint32(mtu))
-		if err != nil {
-			return fmt.Errorf("Failed setting MTU %q on %q: %w", n.config["mtu"], phyLink.Name, err)
+		if created {
+			reverter.Add(func() { _ = InterfaceRemove(hostName) })
+		}
+
+		// Set the MTU.
+		if n.config["mtu"] != "" {
+			mtu, err := strconv.ParseUint(n.config["mtu"], 10, 32)
+			if err != nil {
+				return fmt.Errorf("Invalid MTU %q: %w", n.config["mtu"], err)
+			}
+
+			// Record the original MTU so it can be restored on stop.
+			if n.config["volatile.last_state.mtu"] == "" {
+				link, err := ip.LinkByName(hostName)
+				if err != nil {
+					return fmt.Errorf("Failed getting MTU of %q: %w", hostName, err)
+				}
+
+				n.config["volatile.last_state.mtu"] = fmt.Sprintf("%d", link.MTU)
+				volatileChanged = true
+			}
+
+			phyLink := &ip.Link{Name: hostName}
+			err = phyLink.SetMTU(uint32(mtu))
+			if err != nil {
+				return fmt.Errorf("Failed setting MTU %q on %q: %w", n.config["mtu"], phyLink.Name, err)
+			}
+		} else if n.config["volatile.last_state.mtu"] != "" {
+			// Restore the original MTU now that the override is gone.
+			err = n.restoreMTU(hostName)
+			if err != nil {
+				return err
+			}
+
+			volatileChanged = true
 		}
 	}
 
@@ -357,6 +451,10 @@ func (n *physical) setup(oldConfig map[string]string) error {
 	// so it can be removed on stop. This way we won't overwrite the setting on daemon restart.
 	if util.IsFalseOrEmpty(n.config["volatile.last_state.created"]) {
 		n.config["volatile.last_state.created"] = fmt.Sprintf("%t", created)
+		volatileChanged = true
+	}
+
+	if volatileChanged {
 		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			return tx.UpdateNetwork(ctx, n.project, n.name, n.description, n.config)
 		})
@@ -375,7 +473,29 @@ func (n *physical) setup(oldConfig map[string]string) error {
 	return nil
 }
 
-// Stop stops is a no-op.
+// restoreMTU restores the MTU recorded in volatile.last_state.mtu and clears the key.
+func (n *physical) restoreMTU(hostName string) error {
+	if n.config["volatile.last_state.mtu"] == "" {
+		return nil
+	}
+
+	mtu, err := strconv.ParseUint(n.config["volatile.last_state.mtu"], 10, 32)
+	if err != nil {
+		return fmt.Errorf("Invalid MTU %q: %w", n.config["volatile.last_state.mtu"], err)
+	}
+
+	link := &ip.Link{Name: hostName}
+	err = link.SetMTU(uint32(mtu))
+	if err != nil {
+		return fmt.Errorf("Failed setting MTU %d on %q: %w", mtu, link.Name, err)
+	}
+
+	delete(n.config, "volatile.last_state.mtu")
+
+	return nil
+}
+
+// Stop stops the network.
 func (n *physical) Stop() error {
 	n.logger.Debug("Stop")
 
@@ -395,18 +515,17 @@ func (n *physical) Stop() error {
 		}
 	}
 
-	// Reset MTU back to 1500 if overridden in config.
-	if n.config["mtu"] != "" && InterfaceExists(hostName) {
-		var resetMTU uint32 = 1500
-		link := &ip.Link{Name: hostName}
-		err := link.SetMTU(1500)
+	// Restore the original MTU if overridden in config.
+	if InterfaceExists(hostName) {
+		err = n.restoreMTU(hostName)
 		if err != nil {
-			return fmt.Errorf("Failed setting MTU %d on %q: %w", resetMTU, link.Name, err)
+			return err
 		}
 	}
 
 	// Remove last state config.
 	delete(n.config, "volatile.last_state.created")
+	delete(n.config, "volatile.last_state.mtu")
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return tx.UpdateNetwork(ctx, n.project, n.name, n.description, n.config)
 	})
@@ -422,7 +541,7 @@ func (n *physical) Stop() error {
 func (n *physical) Update(newNetwork api.NetworkPut, targetNode string, clientType request.ClientType) error {
 	n.logger.Debug("Update", logger.Ctx{"clientType": clientType, "newNetwork": newNetwork})
 
-	dbUpdateNeeded, changedKeys, oldNetwork, err := n.common.configChanged(newNetwork)
+	dbUpdateNeeded, changedKeys, oldNetwork, err := n.configChanged(newNetwork)
 	if err != nil {
 		return err
 	}
@@ -435,7 +554,7 @@ func (n *physical) Update(newNetwork api.NetworkPut, targetNode string, clientTy
 	// pending, then don't apply the new settings to the node, just to the database record (ready for the
 	// actual global create request to be initiated).
 	if n.Status() == api.NetworkStatusPending || n.LocalStatus() == api.NetworkStatusPending {
-		return n.common.update(newNetwork, targetNode, clientType)
+		return n.update(newNetwork, targetNode, clientType, cluster.NotifyAll)
 	}
 
 	reverter := revert.New()
@@ -470,16 +589,17 @@ func (n *physical) Update(newNetwork api.NetworkPut, targetNode string, clientTy
 
 		// Remove the volatile last state from submitted new config if present.
 		delete(newNetwork.Config, "volatile.last_state.created")
+		delete(newNetwork.Config, "volatile.last_state.mtu")
 	}
 
 	// Define a function which reverts everything.
 	reverter.Add(func() {
 		// Reset changes to all nodes and database.
-		_ = n.common.update(oldNetwork, targetNode, clientType)
+		_ = n.update(oldNetwork, targetNode, clientType, cluster.NotifyAll)
 	})
 
 	// Apply changes to all nodes and database.
-	err = n.common.update(newNetwork, targetNode, clientType)
+	err = n.update(newNetwork, targetNode, clientType, cluster.NotifyAll)
 	if err != nil {
 		return err
 	}
@@ -502,12 +622,15 @@ func (n *physical) Update(newNetwork api.NetworkPut, targetNode string, clientTy
 		if err == nil {
 			ovsBridge := fmt.Sprintf("incusovn%d", n.id)
 
-			err := vswitch.DeleteBridgePort(context.TODO(), ovsBridge, oldNetwork.Config["parent"])
+			oldHostName := GetHostDevice(oldNetwork.Config["parent"], oldNetwork.Config["vlan"])
+			newHostName := GetHostDevice(newNetwork.Config["parent"], newNetwork.Config["vlan"])
+
+			err := vswitch.DeleteBridgePort(context.TODO(), ovsBridge, oldHostName)
 			if err != nil && !errors.Is(err, ovs.ErrNotFound) {
 				return err
 			}
 
-			err = vswitch.CreateBridgePort(context.TODO(), ovsBridge, newNetwork.Config["parent"], true)
+			err = vswitch.CreateBridgePort(context.TODO(), ovsBridge, newHostName, true)
 			if err != nil && !errors.Is(err, ovs.ErrNotFound) {
 				return err
 			}
@@ -520,7 +643,7 @@ func (n *physical) Update(newNetwork api.NetworkPut, targetNode string, clientTy
 	// Do this after the network has been successfully updated so that a failure to notify a dependent network
 	// doesn't prevent the network itself from being updated.
 	if clientType == request.ClientTypeNormal && len(changedKeys) > 0 {
-		n.common.notifyDependentNetworks(changedKeys)
+		n.notifyDependentNetworks(changedKeys)
 	}
 
 	return nil

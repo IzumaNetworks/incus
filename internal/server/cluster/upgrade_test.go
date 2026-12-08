@@ -2,9 +2,7 @@ package cluster_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,17 +10,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cowsql/go-cowsql/client"
+	"github.com/cowsql/go-cowsql/cluster/membership"
+	"github.com/cowsql/go-cowsql/cluster/options"
 	"github.com/cowsql/go-cowsql/driver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/tls/tlstest"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/tls/tlstest"
 )
 
 // A node can unblock other nodes that were waiting for a cluster upgrade to
@@ -35,12 +34,10 @@ func TestNotifyUpgradeCompleted(t *testing.T) {
 	gateway1 := f.Grow()
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
 
-	go func() {
+	wg.Go(func() {
 		gateway1.WaitUpgradeNotification()
-		wg.Done()
-	}()
+	})
 
 	state0 := f.State(gateway0)
 
@@ -55,7 +52,8 @@ func TestNotifyUpgradeCompleted(t *testing.T) {
 
 	state0.LocalConfig = nodeConfig
 
-	serverCert0 := gateway0.ServerCert()
+	serverCert0, ok := gateway0.ServerCert().(*localtls.CertInfo)
+	require.True(t, ok)
 	err = cluster.NotifyUpgradeCompleted(state0, serverCert0, serverCert0)
 	require.NoError(t, err)
 
@@ -65,25 +63,13 @@ func TestNotifyUpgradeCompleted(t *testing.T) {
 // The task function checks if the node is out of date and runs whatever is in
 // INCUS_CLUSTER_UPDATE if so.
 func TestMaybeUpdate_Upgrade(t *testing.T) {
-	dir, err := os.MkdirTemp("", "")
-	require.NoError(t, err)
-
-	defer func() { _ = os.RemoveAll(dir) }()
-
-	// Create a stub upgrade script that just touches a stamp file.
-	stamp := filepath.Join(dir, "stamp")
-	script := filepath.Join(dir, "cluster-upgrade")
-	data := fmt.Appendf(nil, "#!/bin/sh\ntouch %s\n", stamp)
-	err = os.WriteFile(script, data, 0o755)
-	require.NoError(t, err)
-
-	state, cleanup := state.NewTestState(t)
+	s, cleanup := state.NewTestState(t)
 	defer cleanup()
 
-	_ = state.DB.Node.Transaction(context.Background(), func(ctx context.Context, tx *db.NodeTx) error {
+	_ = s.DB.Node.Transaction(context.Background(), func(ctx context.Context, tx *db.NodeTx) error {
 		nodes := []db.RaftNode{
-			{NodeInfo: client.NodeInfo{ID: 1, Address: "0.0.0.0:666"}},
-			{NodeInfo: client.NodeInfo{ID: 2, Address: "1.2.3.4:666"}},
+			{ID: 1, Address: "0.0.0.0:666"},
+			{ID: 2, Address: "1.2.3.4:666"},
 		}
 
 		err := tx.ReplaceRaftNodes(nodes)
@@ -91,14 +77,14 @@ func TestMaybeUpdate_Upgrade(t *testing.T) {
 		return nil
 	})
 
-	_ = state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	_ = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		id, err := tx.CreateNode("buzz", "1.2.3.4:666")
 		require.NoError(t, err)
 
 		node, err := tx.GetNodeByName(ctx, "buzz")
 		require.NoError(t, err)
 
-		version := node.Version()
+		version := db.APINodeInfo{NodeInfo: node}.Version()
 		version[0]++
 
 		err = tx.SetNodeVersion(id, version)
@@ -107,13 +93,19 @@ func TestMaybeUpdate_Upgrade(t *testing.T) {
 		return nil
 	})
 
-	_ = os.Setenv("INCUS_CLUSTER_UPDATE", script)
-	defer func() { _ = os.Unsetenv("INCUS_CLUSTER_UPDATE") }()
+	var update bool
+	preUpdateCheck := options.PreUpdateCheck(func() (func() error, error) {
+		return func() error {
+			update = true
+			return nil
+		}, nil
+	})
 
-	_ = cluster.MaybeUpdate(state)
+	cert := tlstest.TestingKeyPair(t)
+	g := newGateway(t, s.DB.Node, cert, s, preUpdateCheck)
+	_ = membership.MaybeUpdate(g)
 
-	_, err = os.Stat(stamp)
-	require.NoError(t, err)
+	require.True(t, update)
 }
 
 // If the node is up-to-date, nothing is done.
@@ -130,20 +122,29 @@ func TestMaybeUpdate_NothingToDo(t *testing.T) {
 	err = os.WriteFile(script, data, 0o755)
 	require.NoError(t, err)
 
-	state, cleanup := state.NewTestState(t)
+	s, cleanup := state.NewTestState(t)
 	defer cleanup()
 
 	_ = os.Setenv("INCUS_CLUSTER_UPDATE", script)
 	defer func() { _ = os.Unsetenv("INCUS_CLUSTER_UPDATE") }()
 
-	_ = cluster.MaybeUpdate(state)
+	var update bool
+	preUpdateCheck := options.PreUpdateCheck(func() (func() error, error) {
+		return func() error {
+			update = true
+			return nil
+		}, nil
+	})
 
-	_, err = os.Stat(stamp)
-	require.True(t, errors.Is(err, fs.ErrNotExist))
+	cert := tlstest.TestingKeyPair(t)
+	g := newGateway(t, s.DB.Node, cert, s, preUpdateCheck)
+	_ = membership.MaybeUpdate(g)
+
+	require.False(t, update)
 }
 
 func TestUpgradeMembersWithoutRole(t *testing.T) {
-	state, cleanup := state.NewTestState(t)
+	s, cleanup := state.NewTestState(t)
 	defer cleanup()
 
 	serverCert := tlstest.TestingKeyPair(t)
@@ -152,28 +153,28 @@ func TestUpgradeMembersWithoutRole(t *testing.T) {
 	defer server.Close()
 
 	address := server.Listener.Addr().String()
-	setRaftRole(t, state.DB.Node, address)
+	setRaftRole(t, s.DB.Node, address)
 
-	state.ServerCert = func() *localtls.CertInfo { return serverCert }
+	s.ServerCert = func() *localtls.CertInfo { return serverCert }
 
-	gateway := newGateway(t, state.DB.Node, serverCert, state)
-	defer func() { _ = gateway.Shutdown() }()
+	gateway := newGateway(t, s.DB.Node, serverCert, s)
+	defer func() { _ = gateway.ShutdownServer() }()
 
-	for path, handler := range gateway.HandlerFuncs(nil, trustedCerts) {
+	for path, handler := range gateway.HandlerFuncs(gatewayAccess(t, gateway, nil)) {
 		mux.HandleFunc(path, handler)
 	}
 
 	var err error
-	require.NoError(t, state.DB.Cluster.Close())
+	require.NoError(t, s.DB.Cluster.Close())
 	store := gateway.NodeStore()
 	dial := gateway.DialFunc()
-	state.DB.Cluster, err = db.OpenCluster(context.Background(), "db.bin", store, address, "/unused/db/dir", 5*time.Second, driver.WithDialFunc(dial))
+	s.DB.Cluster, err = db.OpenCluster(context.Background(), "db.bin", store, address, "/unused/db/dir", 5*time.Second, driver.WithDialFunc(dial))
 	require.NoError(t, err)
-	gateway.Cluster = state.DB.Cluster
+	cluster.SetClusterDB(gateway, s.DB.Cluster)
 
 	// Add a couple of members to the database.
 	var members []db.NodeInfo
-	err = state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		_, err := tx.CreateNode("foo", "1.2.3.4")
 		require.NoError(t, err)
 		_, err = tx.CreateNode("bar", "5.6.7.8")
@@ -184,11 +185,11 @@ func TestUpgradeMembersWithoutRole(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	err = cluster.UpgradeMembersWithoutRole(gateway, members)
+	err = membership.UpgradeMembersWithoutRole(gateway, members)
 	require.NoError(t, err)
 
 	// The members have been added to the raft configuration.
-	nodes, err := gateway.RaftNodes()
+	nodes, err := gateway.CurrentRaftNodes(context.TODO())
 	require.NoError(t, err)
 
 	assert.Len(t, nodes, 3)

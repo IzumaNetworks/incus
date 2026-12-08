@@ -2,22 +2,27 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 	"time"
 
-	incus "github.com/lxc/incus/v6/client"
-	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	cowsqlcluster "github.com/cowsql/go-cowsql/cluster"
+
+	incus "github.com/lxc/incus/v7/client"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Set references.
@@ -62,6 +67,13 @@ func Connect(address string, networkCert *localtls.CertInfo, serverCert *localtl
 		if r != nil {
 			ctx := r.Context()
 
+			// Only a cluster member may relay requestor details; drop any copied from a client request.
+			if ctx.Value(request.CtxProtocol) != "cluster" {
+				for _, header := range request.ForwardedHeaders {
+					req.Header.Del(header)
+				}
+			}
+
 			val, ok := ctx.Value(request.CtxUsername).(string)
 			if ok {
 				req.Header.Add(request.HeaderForwardedUsername, val)
@@ -70,6 +82,14 @@ func Connect(address string, networkCert *localtls.CertInfo, serverCert *localtl
 			val, ok = ctx.Value(request.CtxProtocol).(string)
 			if ok {
 				req.Header.Add(request.HeaderForwardedProtocol, val)
+			}
+
+			claims, ok := ctx.Value(request.CtxClaims).(map[string]any)
+			if ok && len(claims) > 0 {
+				encoded, err := json.Marshal(claims)
+				if err == nil {
+					req.Header.Add(request.HeaderForwardedClaims, string(encoded))
+				}
 			}
 
 			req.Header.Add(request.HeaderForwardedAddress, r.RemoteAddr)
@@ -81,8 +101,8 @@ func Connect(address string, networkCert *localtls.CertInfo, serverCert *localtl
 	args.Proxy = proxy
 
 	// Connect to the target server.
-	url := fmt.Sprintf("https://%s", address)
-	return incus.ConnectIncus(url, args)
+	serverURL := fmt.Sprintf("https://%s", address)
+	return incus.ConnectIncus(serverURL, args)
 }
 
 // ConnectIfInstanceIsRemote figures out the address of the cluster member which is running the instance with the
@@ -147,6 +167,12 @@ func ConnectIfVolumeIsRemote(s *state.State, poolName string, projectName string
 	// whether it is exclusively attached to remote instance, and if so then we need to forward the request to
 	// the node whereit is currently used. This avoids conflicting with another member when using it locally.
 	if errors.Is(err, db.ErrNoClusterMember) {
+		// Instance volumes are named after their instance, so resolve the owning instance directly.
+		if volumeType == db.StoragePoolVolumeTypeContainer || volumeType == db.StoragePoolVolumeTypeVM {
+			instName, _, _ := strings.Cut(volumeName, "/")
+			return ConnectIfInstanceIsRemote(s, projectName, instName, r)
+		}
+
 		// GetStoragePoolVolume returns a volume with an empty Location field for remote drivers.
 		var dbVolume *db.StorageVolume
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -172,22 +198,22 @@ func ConnectIfVolumeIsRemote(s *state.State, poolName string, projectName string
 			return nil, err
 		}
 
-		if remoteInstance != nil {
-			var instNode db.NodeInfo
-			err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				instNode, err = tx.GetNodeByName(ctx, remoteInstance.Node)
-				return err
-			})
-			if err != nil {
-				return nil, fmt.Errorf("Failed getting cluster member info for %q: %w", remoteInstance.Node, err)
-			}
-
-			// Replace node list with instance's cluster member node (which might be local member).
-			nodes = []db.NodeInfo{instNode}
-		} else {
+		if remoteInstance == nil {
 			// Volume isn't exclusively attached to an instance. Use local cluster member.
 			return nil, nil
 		}
+
+		var instNode db.NodeInfo
+		err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			instNode, err = tx.GetNodeByName(ctx, remoteInstance.Node)
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("Failed getting cluster member info for %q: %w", remoteInstance.Node, err)
+		}
+
+		// Replace node list with instance's cluster member node (which might be local member).
+		nodes = []db.NodeInfo{instNode}
 	}
 
 	nodeCount := len(nodes)
@@ -205,7 +231,64 @@ func ConnectIfVolumeIsRemote(s *state.State, poolName string, projectName string
 	}
 
 	// Connect to remote cluster member.
-	return Connect(node.Address, networkCert, serverCert, r, false)
+	client, err := Connect(node.Address, networkCert, serverCert, r, false)
+	if err != nil {
+		return nil, err
+	}
+
+	client = client.UseProject(projectName)
+
+	return client, nil
+}
+
+// ConnectIfBucketIsRemote figures out the address of the cluster member on which the bucket with the given name
+// is defined. If it's not the local cluster member it will connect to it and return the connected client,
+// otherwise it just returns nil. If there is more than one cluster member with a matching bucket name, an error
+// is returned.
+func ConnectIfBucketIsRemote(s *state.State, poolName string, projectName string, bucketName string, networkCert *localtls.CertInfo, serverCert *localtls.CertInfo, r *http.Request) (incus.InstanceServer, error) {
+	// No need to connect if not clustered.
+	if !s.ServerClustered {
+		return nil, nil
+	}
+
+	var bucket *db.StorageBucket
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		bucket, err = tx.GetStoragePoolBucket(ctx, poolID, projectName, false, bucketName)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Use the local cluster member if the bucket is on a remote pool or belongs to this member.
+	if bucket.Location == "" || bucket.Location == s.ServerName {
+		return nil, nil
+	}
+
+	var node db.NodeInfo
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		node, err = tx.GetNodeByName(ctx, bucket.Location)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("Failed getting cluster member info for %q: %w", bucket.Location, err)
+	}
+
+	// Connect to the remote cluster member.
+	client, err := Connect(node.Address, networkCert, serverCert, r, false)
+	if err != nil {
+		return nil, err
+	}
+
+	client = client.UseProject(projectName)
+
+	return client, nil
 }
 
 // SetupTrust is a convenience around InstanceServer.CreateCertificate that adds the given server certificate to
@@ -319,23 +402,5 @@ func HasConnectivity(networkCert *localtls.CertInfo, serverCert *localtls.CertIn
 		return err == nil
 	}
 
-	// Get the transport.
-	transport, cleanup, err := tlsTransport(networkCert, serverCert)
-	if err != nil {
-		return false
-	}
-
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	var conn net.Conn
-	conn, err = transport.DialTLSContext(ctx, "tcp", address)
-	if err == nil {
-		_ = conn.Close()
-		return true
-	}
-
-	return false
+	return cowsqlcluster.HasConnectivity(networkCert, serverCert, address, !util.IsFalseOrEmpty(os.Getenv("INCUS_INSECURE_TLS")))
 }

@@ -56,16 +56,17 @@
 							"default": "`true`",
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "Only for VMs: Whether the disk is attached or ejected",
+							"shortdesc": "Only for VMs: Whether the disk is attached or ejected (only for custom ISO volumes)",
 							"type": "bool"
 						}
 					},
 					{
 						"boot.priority": {
+							"default": "`0`",
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
 						}
 					},
 					{
@@ -87,8 +88,17 @@
 						}
 					},
 					{
+						"dependent": {
+							"default": "`false`",
+							"longdesc": "A dependent disk ties a custom storage volume to the instance.\nThe volume is snapshotted, restored, copied, moved, exported and deleted together with the instance.\n\nA dependent volume cannot be attached to another instance or snapshotted on its own.\nIt cannot use `security.shared` or any `snapshots.*` option, and a volume that already has snapshots cannot be made dependent.\n\nWhen the instance moves to another cluster member, dependent volumes on shared storage are taken over rather than transferred.\nLive migration is not supported with dependent file system volumes.",
+							"required": "no",
+							"shortdesc": "Specifies if the disk is instance dependent",
+							"type": "bool"
+						}
+					},
+					{
 						"initial.*": {
-							"longdesc": "",
+							"longdesc": "For root disk devices, this is used to override the storage pool's default volume\nconfiguration when creating the instance's root volume.\n\nFor custom volumes, only `initial.uid`, `initial.gid`, `initial.mode` and\n`initial.copy` are accepted. The first three are used when auto-creating\nsub-directories inside the custom volume (when the `source` includes a sub-path\nthat doesn't exist). `initial.copy` copies the container's existing content at\n`path` into the volume the first time it's used, if the volume is empty.\n\n`initial.uid`, `initial.gid` and `initial.mode` are also used to set the ownership\nand mode of the file system when the `source` is `tmpfs:` or `tmpfs-overlay:`.",
 							"required": "no",
 							"shortdesc": "Initial volume configuration for instance root disk devices",
 							"type": "string"
@@ -106,7 +116,7 @@
 					{
 						"io.cache": {
 							"default": "`none`",
-							"longdesc": "This controls what bus a disk device should be attached to.\n\nFor block devices (disks), this is one of:\n- `none` (default)\n- `writeback`\n- `unsafe`\n\nFor file systems (shared directories or custom volumes), this is one of:\n- `none` (default)\n- `metadata`\n- `unsafe`",
+							"longdesc": "This controls the caching mode used for the disk device.\n\nFor block devices (disks), this is one of:\n- `none` (default)\n- `writeback`\n- `unsafe`\n\nFor file systems (shared directories or custom volumes), this is one of:\n- `none` (default)\n- `metadata`\n- `unsafe`",
 							"required": "no",
 							"shortdesc": "Only for VMs: Override the caching mode for the device",
 							"type": "string"
@@ -116,7 +126,24 @@
 						"limits.max": {
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "I/O limit in byte/s or IOPS for both read and write (same as setting both `limits.read` and `limits.write`)",
+							"shortdesc": "I/O limit in byte/s and/or IOPS for both read and write (same as setting both `limits.read` and `limits.write`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.burst": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "I/O limit in byte/s and/or IOPS that both reads and writes may burst up to (same as setting both `limits.read.burst` and `limits.write.burst`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.burst.length": {
+							"default": "`1s`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "How long the burst limits may be sustained for (same as setting both `limits.read.burst.length` and `limits.write.burst.length`)",
 							"type": "string"
 						}
 					},
@@ -124,7 +151,24 @@
 						"limits.read": {
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) or in IOPS (must be suffixed with `iops`) - see also {ref}`storage-configure-IO`",
+							"shortdesc": "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) and/or in IOPS (must be suffixed with `iops`), comma separated when specifying both - see also {ref}`storage-configure-IO`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.read.burst": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "I/O limit in byte/s and/or IOPS that reads may burst up to for `limits.read.burst.length` (only for virtual machines) - see also {ref}`storage-configure-IO`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.read.burst.length": {
+							"default": "`1s`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "How long `limits.read.burst` may be sustained for before falling back to the sustained limit",
 							"type": "string"
 						}
 					},
@@ -132,14 +176,31 @@
 						"limits.write": {
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) or in IOPS (must be suffixed with `iops`) - see also {ref}`storage-configure-IO`",
+							"shortdesc": "I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) and/or in IOPS (must be suffixed with `iops`), comma separated when specifying both - see also {ref}`storage-configure-IO`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.write.burst": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "I/O limit in byte/s and/or IOPS that writes may burst up to for `limits.write.burst.length` (only for virtual machines) - see also {ref}`storage-configure-IO`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.write.burst.length": {
+							"default": "`1s`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "How long `limits.write.burst` may be sustained for before falling back to the sustained limit",
 							"type": "string"
 						}
 					},
 					{
 						"path": {
-							"longdesc": "This controls which path inside the instance the disk should be mounted on.\n\nWith containers, this option supports mounting file system disk devices, and paths and single files within them.\n\nWith VMs, this option supports mounting file system disk devices and paths within them. Mounting single files is not supported.",
-							"required": "yes",
+							"longdesc": "This controls which path inside the instance the disk should be mounted on.\n\nWith containers, this option supports mounting file system disk devices, and paths and single files within them.\n\nWith VMs, this option supports mounting file system disk devices and paths within them. Mounting single files is not supported.\n\nThe path is required for file system disks (`/` identifies the root disk). It cannot be set for block or ISO disks attached to VMs.",
+							"required": "for file system disks",
 							"shortdesc": "Path inside the instance where the disk will be mounted (only for file system disk devices)",
 							"type": "string"
 						}
@@ -234,7 +295,7 @@
 							"longdesc": "",
 							"required": "no",
 							"shortdesc": "Only for VMs: Set the disk World Wide Name (only supported on `virtio-scsi` bus)",
-							"type": "bool"
+							"type": "string"
 						}
 					}
 				]
@@ -335,6 +396,51 @@
 					}
 				]
 			},
+			"gpu_native_context": {
+				"keys": [
+					{
+						"blob.size": {
+							"default": "2GiB",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Size of the host-visible blob memory window for the `virtio-gpu` device",
+							"type": "string"
+						}
+					},
+					{
+						"id": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The DRM card ID of the GPU device",
+							"type": "string"
+						}
+					},
+					{
+						"pci": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The PCI address of the GPU device",
+							"type": "string"
+						}
+					},
+					{
+						"productid": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The product ID of the GPU device",
+							"type": "string"
+						}
+					},
+					{
+						"vendorid": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The vendor ID of the GPU device",
+							"type": "string"
+						}
+					}
+				]
+			},
 			"gpu_physical": {
 				"keys": [
 					{
@@ -364,6 +470,14 @@
 						}
 					},
 					{
+						"nvidia.clique": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "NVIDIA GPUDirect P2P clique ID (0 to 15) shared by GPUs allowed to DMA to each other (VM only)",
+							"type": "int"
+						}
+					},
+					{
 						"pci": {
 							"longdesc": "",
 							"required": "no",
@@ -376,6 +490,14 @@
 							"longdesc": "",
 							"required": "no",
 							"shortdesc": "The product ID of the GPU device",
+							"type": "string"
+						}
+					},
+					{
+						"rebar.\u003cN\u003e.size": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Size to set resizable BAR `N` to before passing the GPU to the VM, for example `8GiB` (VM only)",
 							"type": "string"
 						}
 					},
@@ -472,11 +594,29 @@
 						}
 					},
 					{
+						"node_guid": {
+							"defaultdesc": "kernel assigned",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The node GUID to assign to the virtual function (8 bytes of hex separated by colons)",
+							"type": "string"
+						}
+					},
+					{
 						"parent": {
 							"defaultdesc": "kernel assigned",
 							"longdesc": "",
 							"required": "no",
 							"shortdesc": "The name of the interface inside the instance",
+							"type": "string"
+						}
+					},
+					{
+						"port_guid": {
+							"defaultdesc": "kernel assigned",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The port GUID to assign to the virtual function (8 bytes of hex separated by colons)",
 							"type": "string"
 						}
 					}
@@ -485,11 +625,30 @@
 			"nic_bridged": {
 				"keys": [
 					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
 						"boot.priority": {
+							"default": "`skip`",
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
+						}
+					},
+					{
+						"connected": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is connected to the host network",
+							"type": "bool"
 						}
 					},
 					{
@@ -523,7 +682,15 @@
 						"ipv4.address": {
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "An IPv4 address to assign to the instance through DHCP (can be `none` to restrict all IPv4 traffic when `security.ipv4_filtering` is set)",
+							"shortdesc": "An IPv4 address to assign to the instance through DHCP (can be `none` to disable DHCPv4 inside an OCI container and restrict all IPv4 traffic when `security.ipv4_filtering` is set, or a CIDR value to statically configure the address inside an OCI container)",
+							"type": "string"
+						}
+					},
+					{
+						"ipv4.gateway": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "IPv4 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)",
 							"type": "string"
 						}
 					},
@@ -547,7 +714,15 @@
 						"ipv6.address": {
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "An IPv6 address to assign to the instance through DHCP (can be `none` to restrict all IPv6 traffic when `security.ipv6_filtering` is set)",
+							"shortdesc": "An IPv6 address to assign to the instance through DHCP (can be `none` to disable DHCPv6 and SLAAC inside an OCI container and restrict all IPv6 traffic when `security.ipv6_filtering` is set, or a CIDR value to statically configure the address inside an OCI container)",
+							"type": "string"
+						}
+					},
+					{
+						"ipv6.gateway": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "IPv6 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)",
 							"type": "string"
 						}
 					},
@@ -571,7 +746,23 @@
 						"limits.egress": {
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)",
+							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`",
 							"type": "string"
 						}
 					},
@@ -579,7 +770,23 @@
 						"limits.ingress": {
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)",
+							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`",
 							"type": "string"
 						}
 					},
@@ -588,6 +795,22 @@
 							"longdesc": "",
 							"managed": "no",
 							"shortdesc": "I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)",
 							"type": "string"
 						}
 					},
@@ -630,6 +853,23 @@
 							"longdesc": "",
 							"managed": "yes",
 							"shortdesc": "The name of the parent host device (required if specifying the `nictype` directly)",
+							"type": "string"
+						}
+					},
+					{
+						"queue.discipline": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set",
+							"type": "string"
+						}
+					},
+					{
+						"queue.discipline.attach": {
+							"default": "`queue`",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)",
 							"type": "string"
 						}
 					},
@@ -730,6 +970,14 @@
 						}
 					},
 					{
+						"vlan.ingress": {
+							"longdesc": "Used for private VLANs where the instance sends on the secondary VLAN (`vlan`) and gets its return traffic on the ingress VLAN.\nOnly supported on native Linux bridges.",
+							"managed": "no",
+							"shortdesc": "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)",
+							"type": "integer"
+						}
+					},
+					{
 						"vlan.tagged": {
 							"longdesc": "",
 							"managed": "no",
@@ -741,6 +989,15 @@
 			},
 			"nic_ipvlan": {
 				"keys": [
+					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
 					{
 						"gvrp": {
 							"default": "false",
@@ -844,11 +1101,30 @@
 			"nic_macvlan": {
 				"keys": [
 					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
 						"boot.priority": {
+							"default": "`skip`",
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
+						}
+					},
+					{
+						"connected": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is connected to the host network (VM only)",
+							"type": "bool"
 						}
 					},
 					{
@@ -943,11 +1219,30 @@
 						}
 					},
 					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
 						"boot.priority": {
+							"default": "`skip`",
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
+						}
+					},
+					{
+						"connected": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is connected to the host network (requires `acceleration` set to `none`)",
+							"type": "bool"
 						}
 					},
 					{
@@ -969,10 +1264,19 @@
 						}
 					},
 					{
+						"io.bus": {
+							"default": "`virtio`",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Override the bus for the device (can be `virtio` or `usb`, requires `acceleration` set to `none`) (VM only)",
+							"type": "string"
+						}
+					},
+					{
 						"ipv4.address": {
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "An IPv4 address to assign to the instance through DHCP, `none` can be used to disable IP allocation",
+							"shortdesc": "An IPv4 address to assign to the instance through DHCP, `none` can be used to disable IP allocation (or a CIDR value to statically configure the address inside an OCI container)",
 							"type": "string"
 						}
 					},
@@ -981,6 +1285,14 @@
 							"longdesc": "",
 							"managed": "no",
 							"shortdesc": "Select a specific external address (typically from a network forward)",
+							"type": "string"
+						}
+					},
+					{
+						"ipv4.gateway": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "IPv4 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)",
 							"type": "string"
 						}
 					},
@@ -1004,7 +1316,7 @@
 						"ipv6.address": {
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "An IPv6 address to assign to the instance through DHCP, `none` can be used to disable IP allocation",
+							"shortdesc": "An IPv6 address to assign to the instance through DHCP, `none` can be used to disable IP allocation (or a CIDR value to statically configure the address inside an OCI container)",
 							"type": "string"
 						}
 					},
@@ -1013,6 +1325,14 @@
 							"longdesc": "",
 							"managed": "no",
 							"shortdesc": "Select a specific external address (typically from a network forward)",
+							"type": "string"
+						}
+					},
+					{
+						"ipv6.gateway": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "IPv6 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)",
 							"type": "string"
 						}
 					},
@@ -1030,6 +1350,63 @@
 							"managed": "no",
 							"shortdesc": "Comma-delimited list of IPv6 static routes to route to the NIC and publish on uplink network",
 							"type": "string"
+						}
+					},
+					{
+						"limits.egress": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that outgoing traffic may send in excess of `limits.egress` (mutually exclusive with `limits.max.bucket`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that incoming traffic may send in excess of `limits.ingress` (mutually exclusive with `limits.max.bucket`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s for both incoming and outgoing traffic. (same as setting both limits.ingress and limits.egress / mutually exclusive with limits.ingress and limits.egress)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket` / mutually exclusive with them)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.priority": {
+							"default": "100",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "The priority for outgoing traffic, to be used by the kernel queuing discipline to prioritize network packets",
+							"type": "integer"
 						}
 					},
 					{
@@ -1111,6 +1488,33 @@
 						}
 					},
 					{
+						"security.ipv4_filtering": {
+							"default": "false",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Prevent the instance from spoofing another instance's IPv4 address (enables `security.mac_filtering`)",
+							"type": "bool"
+						}
+					},
+					{
+						"security.ipv6_filtering": {
+							"default": "false",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Prevent the instance from spoofing another instance's IPv6 address (enables `security.mac_filtering`)",
+							"type": "bool"
+						}
+					},
+					{
+						"security.mac_filtering": {
+							"default": "false",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Prevent the instance from spoofing another instance's MAC address",
+							"type": "bool"
+						}
+					},
+					{
 						"security.promiscuous": {
 							"default": "false",
 							"longdesc": "",
@@ -1132,10 +1536,29 @@
 			"nic_p2p": {
 				"keys": [
 					{
-						"boot.priotiry": {
+						"attached": {
+							"default": "`true`",
 							"longdesc": "",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
+						"boot.priority": {
+							"default": "`skip`",
+							"longdesc": "",
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
+						}
+					},
+					{
+						"connected": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is connected to the host network",
+							"type": "bool"
 						}
 					},
 					{
@@ -1179,14 +1602,46 @@
 					{
 						"limits.egress": {
 							"longdesc": "",
-							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)",
+							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`",
 							"type": "string"
 						}
 					},
 					{
 						"limits.ingress": {
 							"longdesc": "",
-							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)",
+							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`",
 							"type": "string"
 						}
 					},
@@ -1194,6 +1649,22 @@
 						"limits.max": {
 							"longdesc": "",
 							"shortdesc": "I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)",
 							"type": "string"
 						}
 					},
@@ -1221,6 +1692,21 @@
 						}
 					},
 					{
+						"queue.discipline": {
+							"longdesc": "",
+							"shortdesc": "The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set",
+							"type": "string"
+						}
+					},
+					{
+						"queue.discipline.attach": {
+							"default": "`queue`",
+							"longdesc": "",
+							"shortdesc": "Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)",
+							"type": "string"
+						}
+					},
+					{
 						"queue.tx.length": {
 							"longdesc": "",
 							"shortdesc": "The transmit queue length for the NIC",
@@ -1232,15 +1718,26 @@
 			"nic_physical": {
 				"keys": [
 					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
 						"boot.priority": {
+							"default": "`skip`",
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
 						}
 					},
 					{
 						"gvrp": {
+							"condition": "container",
 							"default": "false",
 							"longdesc": "",
 							"managed": "no",
@@ -1250,6 +1747,7 @@
 					},
 					{
 						"hwaddr": {
+							"condition": "container",
 							"default": "randomly assigned",
 							"longdesc": "",
 							"managed": "no",
@@ -1259,6 +1757,7 @@
 					},
 					{
 						"mtu": {
+							"condition": "container",
 							"default": "MTU of the parent device",
 							"longdesc": "",
 							"managed": "no",
@@ -1293,9 +1792,28 @@
 					},
 					{
 						"vlan": {
+							"condition": "container",
 							"longdesc": "",
 							"managed": "no",
 							"shortdesc": "The VLAN ID to attach to",
+							"type": "integer"
+						}
+					},
+					{
+						"vlan.ingress": {
+							"condition": "container",
+							"longdesc": "Used for private VLANs where the instance sends on the untagged VLAN (`vlan`) and gets its return traffic on the ingress VLAN.\nOnly supported when the parent is a native Linux bridge.",
+							"managed": "no",
+							"shortdesc": "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)",
+							"type": "integer"
+						}
+					},
+					{
+						"vlan.tagged": {
+							"condition": "container",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic",
 							"type": "integer"
 						}
 					}
@@ -1303,6 +1821,24 @@
 			},
 			"nic_routed": {
 				"keys": [
+					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
+						"connected": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is connected to the host network",
+							"type": "bool"
+						}
+					},
 					{
 						"gvrp": {
 							"default": "false",
@@ -1444,14 +1980,46 @@
 					{
 						"limits.egress": {
 							"longdesc": "",
-							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)",
+							"shortdesc": "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.egress.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`",
 							"type": "string"
 						}
 					},
 					{
 						"limits.ingress": {
 							"longdesc": "",
-							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)",
+							"shortdesc": "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`",
+							"type": "string"
+						}
+					},
+					{
+						"limits.ingress.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`",
 							"type": "string"
 						}
 					},
@@ -1459,6 +2027,22 @@
 						"limits.max": {
 							"longdesc": "",
 							"shortdesc": "I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.bucket": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)",
+							"type": "string"
+						}
+					},
+					{
+						"limits.max.burst": {
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)",
 							"type": "string"
 						}
 					},
@@ -1493,10 +2077,64 @@
 						}
 					},
 					{
+						"queue.discipline": {
+							"longdesc": "",
+							"shortdesc": "The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set",
+							"type": "string"
+						}
+					},
+					{
+						"queue.discipline.attach": {
+							"default": "`queue`",
+							"longdesc": "",
+							"shortdesc": "Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)",
+							"type": "string"
+						}
+					},
+					{
 						"queue.tx.length": {
 							"longdesc": "",
 							"shortdesc": "The transmit queue length for the NIC",
 							"type": "integer"
+						}
+					},
+					{
+						"security.acls": {
+							"longdesc": "",
+							"shortdesc": "Comma-separated list of network ACLs to apply",
+							"type": "string"
+						}
+					},
+					{
+						"security.acls.default.egress.action": {
+							"default": "reject",
+							"longdesc": "",
+							"shortdesc": "Action to use for egress traffic that doesn't match any ACL rule",
+							"type": "string"
+						}
+					},
+					{
+						"security.acls.default.egress.logged": {
+							"default": "false",
+							"longdesc": "",
+							"shortdesc": "Whether to log egress traffic that doesn't match any ACL rule",
+							"type": "bool"
+						}
+					},
+					{
+						"security.acls.default.ingress.action": {
+							"default": "reject",
+							"longdesc": "",
+							"shortdesc": "Action to use for ingress traffic that doesn't match any ACL rule (`reject` drops ingress traffic)",
+							"type": "string"
+						}
+					},
+					{
+						"security.acls.default.ingress.logged": {
+							"default": "false",
+							"longdesc": "",
+							"shortdesc": "Whether to log ingress traffic that doesn't match any ACL rule",
+							"type": "bool"
 						}
 					},
 					{
@@ -1518,11 +2156,29 @@
 			"nic_sriov": {
 				"keys": [
 					{
+						"attached": {
+							"default": "`true`",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether the NIC is plugged in or not",
+							"type": "bool"
+						}
+					},
+					{
 						"boot.priority": {
+							"default": "`skip`",
 							"longdesc": "",
 							"managed": "no",
-							"shortdesc": "Boot priority for VMs (higher value boots first)",
-							"type": "integer"
+							"shortdesc": "Boot priority for VMs (higher value boots first), `skip` to skip",
+							"type": "string"
+						}
+					},
+					{
+						"failover": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Failover bridge to use when live-migrating the NIC",
+							"type": "string"
 						}
 					},
 					{
@@ -1569,12 +2225,53 @@
 						}
 					},
 					{
+						"pci": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The PCI address of the parent host device",
+							"type": "string"
+						}
+					},
+					{
+						"productid": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The product ID of the parent host device",
+							"type": "string"
+						}
+					},
+					{
 						"security.mac_filtering": {
 							"default": "false",
 							"longdesc": "",
 							"managed": "no",
 							"shortdesc": "Prevent the instance from spoofing another instance's MAC address",
 							"type": "bool"
+						}
+					},
+					{
+						"security.trusted": {
+							"default": "false, if supported by parent device",
+							"longdesc": "",
+							"managed": "no",
+							"shortdesc": "Allows the instance to configure the NIC in ways that may negatively impact security.",
+							"type": "bool"
+						}
+					},
+					{
+						"variant": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "VFIO variant to use (registers the NIC with the generic `vfio-pci` driver if unset, or with `mlx5_vfio_pci` if set to `mlx5`)",
+							"type": "string"
+						}
+					},
+					{
+						"vendorid": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "The vendor ID of the parent host device",
+							"type": "string"
 						}
 					},
 					{
@@ -1594,6 +2291,23 @@
 							"longdesc": "",
 							"required": "yes",
 							"shortdesc": "PCI address of the device",
+							"type": "string"
+						}
+					},
+					{
+						"firmware": {
+							"default": "true",
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Whether to expose the device's option ROM to the VM",
+							"type": "bool"
+						}
+					},
+					{
+						"rebar.\u003cN\u003e.size": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Size to set resizable BAR `N` to before passing the device to the VM (for example `8GiB`)",
 							"type": "string"
 						}
 					}
@@ -1649,7 +2363,7 @@
 							"default": "`false`",
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "Whether to optimize proxying via NAT (requires that the instance NIC has a static IP address)",
+							"shortdesc": "Whether to optimize proxying via NAT",
 							"type": "bool"
 						}
 					},
@@ -1724,6 +2438,20 @@
 						}
 					},
 					{
+						"limits.read": {
+							"longdesc": "",
+							"shortdesc": "I/O limit in byte/s and/or IOPS (comma separated) for read operations",
+							"type": "string"
+						}
+					},
+					{
+						"limits.write": {
+							"longdesc": "",
+							"shortdesc": "I/O limit in byte/s and/or IOPS (comma separated) for write operations",
+							"type": "string"
+						}
+					},
+					{
 						"major": {
 							"default": "device on host",
 							"longdesc": "",
@@ -1795,6 +2523,13 @@
 							"longdesc": "",
 							"shortdesc": "Mode of the device in the instance",
 							"type": "int"
+						}
+					},
+					{
+						"pci": {
+							"longdesc": "",
+							"shortdesc": "The PCI address of a USB controller to monitor",
+							"type": "string"
 						}
 					},
 					{
@@ -1921,6 +2656,13 @@
 						}
 					},
 					{
+						"requirements.cdrom_cloud_init": {
+							"longdesc": "",
+							"shortdesc": "If set to `true`, indicates that the VM requires a `cloud-init:config` disk be present every time `cloud-init` should be run.",
+							"type": "bool"
+						}
+					},
+					{
 						"requirements.cgroup": {
 							"longdesc": "",
 							"shortdesc": "If set to `v1`, indicates that the image requires the host to run cgroup v1.",
@@ -1947,12 +2689,15 @@
 							"shortdesc": "If set to `false`, indicates that the image cannot boot under secure boot.",
 							"type": "bool"
 						}
-					},
+					}
+				]
+			},
+			"volume": {
+				"keys": [
 					{
-						"requirements.vm_driver": {
-							"defaultdesc": "`qemu`",
-							"longdesc": "Each VM driver boots a different image format, so an image only serves instances of its driver.",
-							"shortdesc": "VM driver the image is built for",
+						"volume.size_hint": {
+							"longdesc": "Size of the cached image volume. For a container image on a block backed storage pool, it is used\nwhen it is smaller than the pool's `volume.size` (or the default size). For a virtual machine image,\nit is used when it is larger than that size, so the volume doesn't need a resize after unpacking.\nIt is ignored if invalid or smaller than the image file, and doesn't affect instance volume sizes.",
+							"shortdesc": "Size of the cached image volume",
 							"type": "string"
 						}
 					}
@@ -1973,7 +2718,7 @@
 					{
 						"boot.autostart": {
 							"liveupdate": "no",
-							"longdesc": "If set to `false`, restore the last state.",
+							"longdesc": "If unset or set to `last-state`, restores the last state.",
 							"shortdesc": "Whether to always start the instance when the daemon starts",
 							"type": "bool"
 						}
@@ -1982,16 +2727,15 @@
 						"boot.autostart.delay": {
 							"defaultdesc": "0",
 							"liveupdate": "no",
-							"longdesc": "The number of seconds to wait after the instance started before starting the next one.",
+							"longdesc": "The number of seconds to wait after the instance started before starting the next one in its project.",
 							"shortdesc": "Delay after starting the instance",
 							"type": "integer"
 						}
 					},
 					{
 						"boot.autostart.priority": {
-							"defaultdesc": "0",
 							"liveupdate": "no",
-							"longdesc": "The instance with the highest value is started first.",
+							"longdesc": "The instance with the highest value is started first.\nInstances without a priority set will be started (with some parallelism) ahead of\ninstances with a priority set.\nThe order only applies within a project, projects are started in parallel.",
 							"shortdesc": "What order to start the instances in",
 							"type": "integer"
 						}
@@ -2015,10 +2759,29 @@
 						}
 					},
 					{
+						"boot.kernel.cmdline": {
+							"condition": "virtual machine",
+							"liveupdate": "no",
+							"longdesc": "This overrides the command line passed to a kernel booted directly from the configuration volume.",
+							"shortdesc": "Command-line arguments to pass to the kernel",
+							"type": "string"
+						}
+					},
+					{
+						"boot.pxe": {
+							"condition": "virtual machine",
+							"defaultdesc": "no",
+							"liveupdate": "no",
+							"longdesc": "This controls IPv4 and IPv6 PXE support in the UEFI firmware of the virtual machine.\n\nThe option is read when the virtual machine starts and must be set on the instance itself, a value inherited from a profile is ignored.",
+							"shortdesc": "Whether to enable PXE boot",
+							"type": "bool"
+						}
+					},
+					{
 						"boot.stop.priority": {
 							"defaultdesc": "0",
 							"liveupdate": "no",
-							"longdesc": "The instance with the highest value is shut down first.",
+							"longdesc": "The instance with the highest value is shut down first.\nThe order only applies within a project, projects are shut down in parallel.",
 							"shortdesc": "What order to shut down the instances in",
 							"type": "integer"
 						}
@@ -2147,8 +2910,8 @@
 					{
 						"cluster.evacuate": {
 							"defaultdesc": "`auto`",
-							"liveupdate": "no",
-							"longdesc": "The `cluster.evacuate` provides control over how instances are handled when a cluster member is being\nevacuated.\n\nAvailable Modes:\n  - `auto` *(default)*: The system will automatically decide the best evacuation method based on the\n     instance's type and configured devices:\n    + If any device is not suitable for migration, the instance will not be migrated (only stopped).\n    + Live migration will be used only for virtual machines with the `migration.stateful` setting\n      enabled and for which all its devices can be migrated as well.\n  - `live-migrate`: Instances are live-migrated to another server. This means the instance remains running\n     and operational during the migration process, ensuring minimal disruption.\n  - `migrate`: In this mode, instances are migrated to another server in the cluster. The migration\n     process will not be live, meaning there will be a brief downtime for the instance during the\n     migration.\n  -  `stop`: Instances are not migrated. Instead, they are stopped on the current server.\n  -  `stateful-stop`: Instances are not migrated. Instead, they are stopped on the current server\n     but with their runtime state (memory) stored on disk for resuming on restore.\n  -  `force-stop`: Instances are not migrated. Instead, they are forcefully stopped.\n\nSee {ref}`cluster-evacuate` for more information.",
+							"liveupdate": "yes",
+							"longdesc": "The `cluster.evacuate` provides control over how instances are handled when a cluster member is being\nevacuated.\n\nAvailable Modes:\n  - `auto` *(default)*: The system will automatically decide the best evacuation method based on the\n     instance's type and configured devices:\n    + If any device is not suitable for migration, the instance will not be migrated (only stopped).\n    + Live migration will be used only for virtual machines with the `migration.stateful` setting\n      enabled and for which all its devices can be migrated as well.\n  - `live-migrate`: Instances are live-migrated to another server. This means the instance remains running\n     and operational during the migration process, ensuring minimal disruption.\n  - `refresh-migrate`: Instances are migrated to another server through a series of incremental\n     transfers, keeping the instance running until the last one. This isn't a live migration, but the\n     downtime is limited to the final transfer. Only supported for containers.\n  - `migrate`: In this mode, instances are migrated to another server in the cluster. The migration\n     process will not be live, meaning there will be a brief downtime for the instance during the\n     migration.\n  -  `stop`: Instances are not migrated. Instead, they are stopped on the current server.\n  -  `stateful-stop`: Instances are not migrated. Instead, they are stopped on the current server\n     but with their runtime state (memory) stored on disk for resuming on restore.\n  -  `force-stop`: Instances are not migrated. Instead, they are forcefully stopped.\n\nSee {ref}`cluster-evacuate` for more information.",
 							"shortdesc": "What to do when evacuating the instance",
 							"type": "string"
 						}
@@ -2181,7 +2944,7 @@
 					},
 					{
 						"smbios11.*": {
-							"liveupdate": "yes",
+							"liveupdate": "no",
 							"longdesc": "`SMBIOS Type 11` configuration keys.",
 							"shortdesc": "Free-form `SMBIOS Type 11` key/value",
 							"type": "string"
@@ -2189,7 +2952,7 @@
 					},
 					{
 						"systemd.credential-binary.*": {
-							"liveupdate": "yes",
+							"liveupdate": "yes (containers only)",
 							"longdesc": "Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines. The value is Base64 encoded.",
 							"shortdesc": "Systemd credential key/value, where value is Base64 encoded",
 							"type": "string"
@@ -2197,7 +2960,7 @@
 					},
 					{
 						"systemd.credential.*": {
-							"liveupdate": "yes",
+							"liveupdate": "yes (containers only)",
 							"longdesc": "Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines.",
 							"shortdesc": "Systemd credential key/value",
 							"type": "string"
@@ -2208,16 +2971,6 @@
 							"liveupdate": "yes",
 							"longdesc": "User keys can be used in search.",
 							"shortdesc": "Free-form user key/value storage",
-							"type": "string"
-						}
-					},
-					{
-						"vm.driver": {
-							"condition": "virtual machine",
-							"defaultdesc": "`qemu`",
-							"liveupdate": "no",
-							"longdesc": "The VM driver (VMM) that runs the virtual machine, for example `qemu` or `k7d`.\nSet it when creating the instance. It can't be changed afterwards and can't be set in a profile.",
-							"shortdesc": "VM driver that runs the instance",
 							"type": "string"
 						}
 					}
@@ -2272,7 +3025,34 @@
 							"condition": "OCI container",
 							"liveupdate": "no",
 							"longdesc": "Override the working directory of an OCI container.",
-							"shortdesc": "OCI container working directory",
+							"shortdesc": "Working directory",
+							"type": "string"
+						}
+					},
+					{
+						"oci.dns.domain": {
+							"condition": "OCI container",
+							"liveupdate": "no",
+							"longdesc": "Domain name for `resolv.conf`.\nWhen set, the domain name received over DHCP is ignored.",
+							"shortdesc": "DNS domain",
+							"type": "string"
+						}
+					},
+					{
+						"oci.dns.nameservers": {
+							"condition": "OCI container",
+							"liveupdate": "no",
+							"longdesc": "Comma-separated list of name server addresses for `resolv.conf`.\nWhen set, name servers received over DHCP are ignored.",
+							"shortdesc": "DNS name servers",
+							"type": "string"
+						}
+					},
+					{
+						"oci.dns.search": {
+							"condition": "OCI container",
+							"liveupdate": "no",
+							"longdesc": "Comma-separated list of search domains for `resolv.conf`.\nWhen set, search domains received over DHCP are ignored.",
+							"shortdesc": "DNS search domains",
 							"type": "string"
 						}
 					},
@@ -2281,7 +3061,7 @@
 							"condition": "OCI container",
 							"liveupdate": "no",
 							"longdesc": "Override the entry point of an OCI container.",
-							"shortdesc": "OCI container entry point",
+							"shortdesc": "Entry point",
 							"type": "string"
 						}
 					},
@@ -2290,7 +3070,7 @@
 							"condition": "OCI container",
 							"liveupdate": "no",
 							"longdesc": "Override the GID of the process run in an OCI container.",
-							"shortdesc": "OCI container GID",
+							"shortdesc": "Process GID",
 							"type": "string"
 						}
 					},
@@ -2299,7 +3079,7 @@
 							"condition": "OCI container",
 							"liveupdate": "no",
 							"longdesc": "Override the UID of the process run in an OCI container.",
-							"shortdesc": "OCI container UID",
+							"shortdesc": "Process UID",
 							"type": "string"
 						}
 					}
@@ -2308,8 +3088,26 @@
 			"raw": {
 				"keys": [
 					{
-						"raw.apparmor": {
+						"initial.nvram-binary.\u003cGUID\u003e.\u003cname\u003e": {
+							"condition": "virtual machine",
 							"liveupdate": "yes",
+							"longdesc": "Base64-encoded variable value to set when generating the NVRAM, optionally prefixed by `\u003cattributes\u003e:`, with `\u003cattributes\u003e` an integer.",
+							"shortdesc": "Base64-encoded NVRAM variable value to set when generating the NVRAM, optionally prefixed by its attributes",
+							"type": "blob"
+						}
+					},
+					{
+						"initial.nvram.\u003cGUID\u003e.\u003cname\u003e": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "",
+							"shortdesc": "Dissected NVRAM variable value to set when generating the NVRAM",
+							"type": "blob"
+						}
+					},
+					{
+						"raw.apparmor": {
+							"liveupdate": "yes (containers only)",
 							"longdesc": "The specified entries are appended to the generated profile.",
 							"shortdesc": "AppArmor profile entries",
 							"type": "blob"
@@ -2404,7 +3202,7 @@
 						"limits.cpu": {
 							"defaultdesc": "1 (VMs)",
 							"liveupdate": "yes",
-							"longdesc": "A number or a specific range of CPUs to expose to the instance.\n\nSee {ref}`instance-options-limits-cpu` for more information.",
+							"longdesc": "A number or a specific range of CPUs to expose to the instance.\nFor virtual machines, a CPU topology of the form `sockets=2,cores=4,threads=2` may also be provided.\n\nSee {ref}`instance-options-limits-cpu` for more information.",
 							"shortdesc": "Which CPUs to expose to the instance",
 							"type": "string"
 						}
@@ -2421,7 +3219,7 @@
 					},
 					{
 						"limits.cpu.nodes": {
-							"liveupdate": "yes",
+							"liveupdate": "yes (containers only)",
 							"longdesc": "A comma-separated list of NUMA node IDs or ranges to place the instance CPUs on.\nAlternatively, the value `balanced` may be used to have Incus pick the least busy NUMA node on startup.\n\nSee {ref}`instance-options-limits-cpu-container` for more information.",
 							"shortdesc": "Which NUMA nodes to place the instance CPUs on",
 							"type": "string"
@@ -2440,7 +3238,7 @@
 					{
 						"limits.disk.priority": {
 							"defaultdesc": "`5` (medium)",
-							"liveupdate": "yes",
+							"liveupdate": "yes (containers only)",
 							"longdesc": "Controls how much priority to give to the instance's I/O requests when under load.\n\nSpecify an integer between 0 and 10.",
 							"shortdesc": "Priority of the instance's I/O requests",
 							"type": "integer"
@@ -2505,7 +3303,7 @@
 						"limits.memory.hotplug": {
 							"condition": "virtual machine",
 							"defaultdesc": "`true`",
-							"liveupdate": "yes",
+							"liveupdate": "no",
 							"longdesc": "If this option is set to `false`, disable memory hotplug entirely.\nAlternatively, it can be set to a bytes value which will define an upper limit for hotplugged memory.\nThe value must be greater than or equal to limits.memory.",
 							"shortdesc": "Control upper limit for hotplugged memory or disable memory hotplug.",
 							"type": "string"
@@ -2535,7 +3333,7 @@
 							"condition": "container",
 							"defaultdesc": "`true`",
 							"liveupdate": "yes",
-							"longdesc": "When set to `true` or `false`, it controls whether the container is likely to get some of\nits memory swapped by the kernel. Alternatively, it can be set to a bytes value which will\nthen allow the container to make use of additional memory through swap.",
+							"longdesc": "When set to `true` or `false`, it controls whether the container is likely to get some of\nits memory swapped by the kernel. Alternatively, it can be set to a bytes value which will\nthen allow the container to make use of additional memory through swap.\n\nSupport for this is limited on cgroup2 systems due to lack of swap priority control.",
 							"shortdesc": "Control swap usage by the instance",
 							"type": "string"
 						}
@@ -2545,7 +3343,7 @@
 							"condition": "container",
 							"defaultdesc": "`10` (maximum)",
 							"liveupdate": "yes",
-							"longdesc": "Specify an integer between 0 and 10.\nThe higher the value, the less likely the instance is to be swapped to disk.",
+							"longdesc": "Specify an integer between 0 and 10.\nThe higher the value, the less likely the instance is to be swapped to disk.\n\nThis currently doesn't have any effect on cgroup2 systems.",
 							"shortdesc": "Prevents the instance from being swapped to disk",
 							"type": "integer"
 						}
@@ -2565,13 +3363,113 @@
 			"security": {
 				"keys": [
 					{
+						"initial.secureboot.db": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "This option accepts signatures armored with `SIGNATURE` in addition to certificates.",
+							"shortdesc": "Initial authorized signature database entries to enroll when generating the NVRAM (PEM certificate and signature bundle)",
+							"type": "string"
+						}
+					},
+					{
+						"initial.secureboot.dbt": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "",
+							"shortdesc": "Initial authorized timestamp signature database certificates to enroll when generating the NVRAM (PEM certificate bundle)",
+							"type": "string"
+						}
+					},
+					{
+						"initial.secureboot.dbx": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "This option accepts signatures armored with `SIGNATURE` in addition to certificates.",
+							"shortdesc": "Initial forbidden signature database entries to enroll when generating the NVRAM (PEM certificate and signature bundle)",
+							"type": "string"
+						}
+					},
+					{
+						"initial.secureboot.kek": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "",
+							"shortdesc": "Initial key exchange keys to enroll when generating the NVRAM (PEM certificate bundle)",
+							"type": "string"
+						}
+					},
+					{
+						"initial.secureboot.mok": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "This option accepts signatures armored with `SIGNATURE` in addition to certificates.",
+							"shortdesc": "Initial machine owner key entries to enroll when generating the NVRAM (PEM certificate and signature bundle)",
+							"type": "string"
+						}
+					},
+					{
+						"initial.secureboot.pk": {
+							"condition": "virtual machine",
+							"liveupdate": "yes",
+							"longdesc": "",
+							"shortdesc": "Initial platform key to enroll when generating the NVRAM (PEM certificate)",
+							"type": "string"
+						}
+					},
+					{
 						"security.agent.metrics": {
 							"condition": "virtual machine",
 							"defaultdesc": "`true`",
-							"liveupdate": "no",
+							"liveupdate": "yes",
 							"longdesc": "",
 							"shortdesc": "Whether the `incus-agent` is queried for state information and metrics",
 							"type": "bool"
+						}
+					},
+					{
+						"security.bpffs.delegate_attachs": {
+							"condition": "unprivileged container",
+							"liveupdate": "no",
+							"longdesc": "See {ref}`bpf-tokens` for more information.\n",
+							"shortdesc": "What BPF attach types to delegate",
+							"type": "string"
+						}
+					},
+					{
+						"security.bpffs.delegate_cmds": {
+							"condition": "unprivileged container",
+							"liveupdate": "no",
+							"longdesc": "See {ref}`bpf-tokens` for more information.\n",
+							"shortdesc": "What BPF command types to delegate",
+							"type": "string"
+						}
+					},
+					{
+						"security.bpffs.delegate_maps": {
+							"condition": "unprivileged container",
+							"liveupdate": "no",
+							"longdesc": "See {ref}`bpf-tokens` for more information.\n",
+							"shortdesc": "What BPF map types to delegate",
+							"type": "string"
+						}
+					},
+					{
+						"security.bpffs.delegate_progs": {
+							"condition": "unprivileged container",
+							"liveupdate": "no",
+							"longdesc": "See {ref}`bpf-tokens` for more information.\n",
+							"shortdesc": "What BPF program types to delegate",
+							"type": "string"
+						}
+					},
+					{
+						"security.bpffs.path": {
+							"condition": "unprivileged container",
+							"defaultdesc": "`/sys/fs/bpf`",
+							"liveupdate": "no",
+							"longdesc": "The specified path must exist in the container.\nThe BPF file system is only mounted if any of the `security.bpffs.delegate_*` options are set.\nSee {ref}`bpf-tokens` for more information.\n",
+							"shortdesc": "The path to mount the BPF file system at",
+							"type": "string"
 						}
 					},
 					{
@@ -2587,7 +3485,7 @@
 					{
 						"security.guestapi": {
 							"defaultdesc": "`true`",
-							"liveupdate": "no",
+							"liveupdate": "yes",
 							"longdesc": "See {ref}`dev-incus` for more information.",
 							"shortdesc": "Whether `/dev/incus` is present in the instance",
 							"type": "bool"
@@ -2607,8 +3505,8 @@
 						"security.idmap.base": {
 							"condition": "unprivileged container",
 							"liveupdate": "no",
-							"longdesc": "Setting this option overrides auto-detection.",
-							"shortdesc": "The base host ID to use for the allocation",
+							"longdesc": "The range can be shared by other containers using the same base and can't be combined with `security.idmap.isolated`.",
+							"shortdesc": "The base host ID to use for the ID map",
 							"type": "integer"
 						}
 					},
@@ -2643,11 +3541,10 @@
 					},
 					{
 						"security.nesting": {
-							"condition": "container",
-							"defaultdesc": "`false`",
-							"liveupdate": "yes",
-							"longdesc": "",
-							"shortdesc": "Whether to support running Incus (nested) inside the instance",
+							"defaultdesc": "`false` (containers), `true` (VMs)",
+							"liveupdate": "yes (containers only)",
+							"longdesc": "For containers, this controls whether Incus (nested) can be run inside of the instance.\nFor virtual machines, setting this to `false` disables nested virtualization (turns off the `svm` and `vmx` CPU flags).\nExplicitly setting this to `true` on a virtual machine also makes it use non-shared memory (allowing transparent huge pages) unless a device requires shared memory, see {ref}`performance-tuning-vm-memory`.",
+							"shortdesc": "Whether to allow nesting inside of the instance",
 							"type": "bool"
 						}
 					},
@@ -2681,6 +3578,15 @@
 						}
 					},
 					{
+						"security.protection.start": {
+							"defaultdesc": "`false`",
+							"liveupdate": "yes",
+							"longdesc": "",
+							"shortdesc": "Prevents the instance from being started",
+							"type": "bool"
+						}
+					},
+					{
 						"security.secureboot": {
 							"condition": "virtual machine",
 							"defaultdesc": "`true`",
@@ -2688,6 +3594,46 @@
 							"longdesc": "When disabling this option, consider enabling {config:option}`instance-security:security.csm`.",
 							"shortdesc": "Whether UEFI secure boot is enforced with the default Microsoft keys",
 							"type": "bool"
+						}
+					},
+					{
+						"security.selinux.domain": {
+							"condition": "container or virtual machine",
+							"defaultdesc": "auto-detected (`container_init_t` or `spc_t` for containers, `qemu_t` or `svirt_t` for VMs)",
+							"liveupdate": "no",
+							"longdesc": "Override the SELinux process domain for the instance.",
+							"shortdesc": "SELinux process domain override",
+							"type": "string"
+						}
+					},
+					{
+						"security.selinux.label_rootfs": {
+							"condition": "container",
+							"defaultdesc": "`auto`",
+							"liveupdate": "no",
+							"longdesc": "Control SELinux rootfs labeling behavior.\nThe default (`auto`) will label rootfs files if it is required. Labeling will be skipped\nonly if `security.selinux.level` is explicitly set for the instance, it is not started for\nthe first time and the persisted SELinux context is still valid.\nSetting to `always` will label rootfs files on every start and `never` will never touch any\nfile labels in the rootfs.",
+							"shortdesc": "SELinux rootfs labeling mode (auto, always, never)",
+							"type": "string"
+						}
+					},
+					{
+						"security.selinux.level": {
+							"condition": "container or virtual machine",
+							"defaultdesc": "auto-generated",
+							"liveupdate": "no",
+							"longdesc": "Override the SELinux MCS level for the instance.\nThis key must only be set on individual instances, never on profiles,\nsince using the same MCS level across instances breaks isolation.\nValues set via profiles are ignored.",
+							"shortdesc": "SELinux MCS level override",
+							"type": "string"
+						}
+					},
+					{
+						"security.selinux.type": {
+							"condition": "container or virtual machine",
+							"defaultdesc": "auto-detected (`container_file_t` for containers, `qemu_image_t` or `svirt_image_t` for VMs)",
+							"liveupdate": "no",
+							"longdesc": "Override the SELinux file type used for labeling instance storage.",
+							"shortdesc": "SELinux file type override",
+							"type": "string"
 						}
 					},
 					{
@@ -2865,6 +3811,14 @@
 							"shortdesc": "Whether to handle the `sysinfo` system call",
 							"type": "bool"
 						}
+					},
+					{
+						"security.tags": {
+							"liveupdate": "yes",
+							"longdesc": "Tags are made of lowercase letters, digits, dots, dashes and underscores and are at most 64 characters long.\nThey are exposed to the authorization backend but don't affect Incus' own authorization decisions.",
+							"shortdesc": "Comma-separated list of security tags for the authorization backend",
+							"type": "string"
+						}
 					}
 				]
 			},
@@ -2873,16 +3827,16 @@
 					{
 						"snapshots.expiry": {
 							"liveupdate": "no",
-							"longdesc": "Specify an expression like `1M 2H 3d 4w 5m 6y`.",
-							"shortdesc": "When snapshots are to be deleted",
+							"longdesc": "Specify an expression like `1M 2H 3d 4w 5m 6y`.\n\nThis value is used to compute the expiry date of newly created snapshots.\nIt is added to the current time when a snapshot is taken, and the resulting timestamp is stored as that snapshot's individual expiry date.\nChanging this value only affects snapshots created after the change; the expiry date of existing snapshots is not modified.\n\nThe supported units are `S` (seconds), `M` (minutes), `H` (hours), `d` (days), `w` (weeks), `m` (months) and `y` (years).",
+							"shortdesc": "When newly created snapshots are to be deleted",
 							"type": "string"
 						}
 					},
 					{
 						"snapshots.expiry.manual": {
 							"liveupdate": "no",
-							"longdesc": "Specify an expression like `1M 2H 3d 4w 5m 6y`.",
-							"shortdesc": "When snapshots are to be deleted (for those not created through scheduling)",
+							"longdesc": "Specify an expression like `1M 2H 3d 4w 5m 6y`.\n\nThis value is used to compute the expiry date of newly created snapshots that are not created through scheduling.\nIt is added to the current time when a snapshot is taken, and the resulting timestamp is stored as that snapshot's individual expiry date.\nChanging this value only affects snapshots created after the change; the expiry date of existing snapshots is not modified.\n\nSee {config:option}`instance-snapshots:snapshots.expiry` for the supported units.",
+							"shortdesc": "When newly created snapshots are to be deleted (for those not created through scheduling)",
 							"type": "string"
 						}
 					},
@@ -2932,6 +3886,13 @@
 						}
 					},
 					{
+						"volatile.\u003cname\u003e.failover.host_name": {
+							"longdesc": "",
+							"shortdesc": "Network device name on the host for the failover interface",
+							"type": "string"
+						}
+					},
+					{
 						"volatile.\u003cname\u003e.host_name": {
 							"longdesc": "",
 							"shortdesc": "Network device name on the host",
@@ -2974,6 +3935,20 @@
 						}
 					},
 					{
+						"volatile.\u003cname\u003e.last_state.kind": {
+							"longdesc": "The kind of physical device that was moved into an instance.",
+							"shortdesc": "Network device original kind",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.migratable": {
+							"longdesc": "The original NIC migratable capability",
+							"shortdesc": "NIC original migratable capability",
+							"type": "string"
+						}
+					},
+					{
 						"volatile.\u003cname\u003e.last_state.mtu": {
 							"longdesc": "The original MTU that was used when moving a physical device into an instance.",
 							"shortdesc": "Network device original MTU",
@@ -2998,6 +3973,55 @@
 						"volatile.\u003cname\u003e.last_state.pci.slot.name": {
 							"longdesc": "The parent host device PCI slot name.",
 							"shortdesc": "PCI parent slot name",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.rebar.\u003cN\u003e.size": {
+							"longdesc": "The original size in bytes of resizable BAR `N` of the PCI device.",
+							"shortdesc": "PCI original resizable BAR size",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.representor": {
+							"longdesc": "The representor port name",
+							"shortdesc": "Representor name",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.representor.mtu": {
+							"longdesc": "The original representor MTU",
+							"shortdesc": "Representor original MTU",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.representor.pvid": {
+							"longdesc": "The original representor PVID",
+							"shortdesc": "Representor original PVID",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.representor.tagged": {
+							"longdesc": "The original representor tagged VLANs",
+							"shortdesc": "Representor original tagged VLANs",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.representor.untagged": {
+							"longdesc": "The original representor untagged VLANs",
+							"shortdesc": "Representor original untagged VLANs",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.representor.up": {
+							"longdesc": "The original representor state",
+							"shortdesc": "Representor original state",
 							"type": "string"
 						}
 					},
@@ -3047,6 +4071,13 @@
 						"volatile.\u003cname\u003e.last_state.vf.spoofcheck": {
 							"longdesc": "The original spoof check setting used when moving a VF into an instance.",
 							"shortdesc": "SR-IOV virtual function original spoof check setting",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.\u003cname\u003e.last_state.vf.trusted": {
+							"longdesc": "The original trusted setting used when moving a VF into an instance.",
+							"shortdesc": "SR-IOV virtual function original trusted setting",
 							"type": "string"
 						}
 					},
@@ -3157,24 +4188,17 @@
 						}
 					},
 					{
-						"volatile.k7d.paused": {
+						"volatile.last_state.agent": {
 							"longdesc": "",
-							"shortdesc": "Whether the k7d VM's vCPUs are paused",
+							"shortdesc": "Last recorded instance agent state",
+							"type": "string"
+						}
+					},
+					{
+						"volatile.last_state.agent.once": {
+							"longdesc": "",
+							"shortdesc": "Whether the agent has been seen at least once since last boot",
 							"type": "bool"
-						}
-					},
-					{
-						"volatile.k7d.sandbox_id": {
-							"longdesc": "The project-scoped identity Incus gives k7d for the instance. It stays stable across renames.",
-							"shortdesc": "k7d identity of the instance",
-							"type": "string"
-						}
-					},
-					{
-						"volatile.k7d.vm_id": {
-							"longdesc": "",
-							"shortdesc": "k7d VM identifier of the current boot",
-							"type": "string"
 						}
 					},
 					{
@@ -3220,10 +4244,17 @@
 						}
 					},
 					{
-						"volatile.vm.definition": {
+						"volatile.vm.boot_state": {
 							"longdesc": "",
-							"shortdesc": "QEMU VM definition name (used for migration between versions)",
+							"shortdesc": "JSON encoded VM properties used during live migration and other state restoration.",
 							"type": "string"
+						}
+					},
+					{
+						"volatile.vm.needs_reset": {
+							"longdesc": "",
+							"shortdesc": "Indicates that the VM needs a full reset on next reboot",
+							"type": "bool"
 						}
 					},
 					{
@@ -3396,6 +4427,15 @@
 						}
 					},
 					{
+						"bgp.peers.NAME.interface": {
+							"condition": "BGP server",
+							"defaultdesc": "-",
+							"longdesc": "",
+							"shortdesc": "Interface name for BGP unnumbered peering (alternative to the peer address)",
+							"type": "string"
+						}
+					},
+					{
 						"bgp.peers.NAME.password": {
 							"condition": "BGP server",
 							"defaultdesc": "- (no password)",
@@ -3409,12 +4449,41 @@
 			"common": {
 				"keys": [
 					{
+						"bgp.communities": {
+							"condition": "BGP server",
+							"default": "-",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Comma-separated BGP communities to attach to advertised prefixes",
+							"type": "string"
+						}
+					},
+					{
+						"bgp.ipv4.instances": {
+							"condition": "BGP server",
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Whether to advertise a /32 route for the IPv4 address of each running instance",
+							"type": "bool"
+						}
+					},
+					{
 						"bgp.ipv4.nexthop": {
 							"condition": "BGP server",
 							"default": "local address",
 							"longdesc": "",
+							"scope": "local",
 							"shortdesc": "Override the next-hop for advertised prefixes",
 							"type": "string"
+						}
+					},
+					{
+						"bgp.ipv6.instances": {
+							"condition": "BGP server",
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Whether to advertise a /128 route for the IPv6 address of each running instance",
+							"type": "bool"
 						}
 					},
 					{
@@ -3422,6 +4491,7 @@
 							"condition": "BGP server",
 							"default": "local address",
 							"longdesc": "",
+							"scope": "local",
 							"shortdesc": "Override the next-hop for advertised prefixes",
 							"type": "string"
 						}
@@ -3463,12 +4533,30 @@
 						}
 					},
 					{
+						"bridge.multicast_snooping": {
+							"condition": "native bridge",
+							"default": "`true`",
+							"longdesc": "",
+							"shortdesc": "Whether to enable multicast snooping on the bridge",
+							"type": "bool"
+						}
+					},
+					{
 						"dns.domain": {
 							"condition": "-",
 							"default": "`incus`",
-							"longdesc": "",
+							"longdesc": "Set to `none` to not advertise a domain and resolve instance names without one.",
 							"shortdesc": "Domain to advertise to DHCP clients and use for DNS resolution",
 							"type": "string"
+						}
+					},
+					{
+						"dns.include_hosts": {
+							"condition": "-",
+							"default": "`true`",
+							"longdesc": "",
+							"shortdesc": "Whether to serve records from the host's `/etc/hosts` file",
+							"type": "bool"
 						}
 					},
 					{
@@ -3493,7 +4581,7 @@
 						"dns.search": {
 							"condition": "-",
 							"default": "-",
-							"longdesc": "",
+							"longdesc": "Set to `none` to not advertise a search list.",
 							"shortdesc": "Full comma-separated domain search list, defaulting to `dns.domain` value",
 							"type": "string"
 						}
@@ -3557,7 +4645,7 @@
 							"condition": "IPv4 DHCP",
 							"default": "IPv4 address",
 							"longdesc": "",
-							"shortdesc": "Address of the gateway for the subnet",
+							"shortdesc": "Address of the gateway for the subnet (use `none` to turn off gateway announcement)",
 							"type": "string"
 						}
 					},
@@ -3611,7 +4699,7 @@
 							"condition": "IPv4 address",
 							"default": "`before`",
 							"longdesc": "",
-							"shortdesc": "Whether to add the required NAT rules before or after any pre-existing rules",
+							"shortdesc": "Whether to add the required NAT rules before or after any pre-existing rules (no effect with the `nftables` firewall driver)",
 							"type": "string"
 						}
 					},
@@ -3719,7 +4807,7 @@
 							"condition": "IPv6 address",
 							"default": "`before`",
 							"longdesc": "",
-							"shortdesc": "Whether to add the required NAT rules before or after any pre-existing rules",
+							"shortdesc": "Whether to add the required NAT rules before or after any pre-existing rules (no effect with the `nftables` firewall driver)",
 							"type": "string"
 						}
 					},
@@ -3730,6 +4818,15 @@
 							"longdesc": "",
 							"shortdesc": "Comma-separated list of IPv6 ranges to use for child OVN network routers (FIRST-LAST format)",
 							"type": "string"
+						}
+					},
+					{
+						"ipv6.ra": {
+							"condition": "IPv6 address",
+							"default": "`true`",
+							"longdesc": "",
+							"shortdesc": "Whether to send IPv6 router advertisements",
+							"type": "bool"
 						}
 					},
 					{
@@ -3926,7 +5023,7 @@
 						"ovn.ca_cert": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "OVN SSL certificate authority for the inter-connection database",
+							"shortdesc": "OVN SSL certificate authorities for the inter-connection database (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -3934,7 +5031,7 @@
 						"ovn.client_cert": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "OVN SSL client certificate",
+							"shortdesc": "OVN SSL client certificate (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -3942,7 +5039,7 @@
 						"ovn.client_key": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "OVN SSL client key",
+							"shortdesc": "OVN SSL client key (PEM private key)",
 							"type": "string"
 						}
 					},
@@ -4050,6 +5147,7 @@
 						"parent": {
 							"condition": "-",
 							"longdesc": "",
+							"scope": "local",
 							"shortdesc": "Parent interface to create macvlan NICs on",
 							"type": "string"
 						}
@@ -4076,8 +5174,18 @@
 			"common": {
 				"keys": [
 					{
+						"bgp.communities": {
+							"condition": "BGP server",
+							"default": "-",
+							"longdesc": "",
+							"shortdesc": "Comma-separated BGP communities to attach to advertised prefixes",
+							"type": "string"
+						}
+					},
+					{
 						"bridge.external_interfaces": {
 							"longdesc": "",
+							"scope": "local",
 							"shortdesc": "Comma-separated list of unconfigured network interfaces to include in the bridge",
 							"type": "string"
 						}
@@ -4098,9 +5206,25 @@
 						}
 					},
 					{
+						"bridge.multicast_relay": {
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Whether to relay multicast traffic through the network's logical router",
+							"type": "bool"
+						}
+					},
+					{
+						"bridge.multicast_snooping": {
+							"default": "`true`",
+							"longdesc": "",
+							"shortdesc": "Whether to enable multicast snooping on the virtual network",
+							"type": "bool"
+						}
+					},
+					{
 						"dns.domain": {
 							"default": "`incus`",
-							"longdesc": "",
+							"longdesc": "Set to `none` to not advertise a domain and register instance names without one.",
 							"shortdesc": "Domain to advertise to DHCP clients and use for DNS resolution",
 							"type": "string"
 						}
@@ -4124,7 +5248,7 @@
 					},
 					{
 						"dns.search": {
-							"longdesc": "",
+							"longdesc": "Set to `none` to not advertise a search list.",
 							"shortdesc": "Full comma-separated domain search list, defaulting to `dns.domain` value",
 							"type": "string"
 						}
@@ -4178,6 +5302,15 @@
 						}
 					},
 					{
+						"ipv4.dhcp.gateway": {
+							"condition": "IPv4 DHCP",
+							"default": "IPv4 address",
+							"longdesc": "",
+							"shortdesc": "Address of the gateway for the subnet (use `none` to turn off gateway announcement)",
+							"type": "string"
+						}
+					},
+					{
 						"ipv4.dhcp.ranges": {
 							"condition": "IPv4 DHCP",
 							"default": "all addresses",
@@ -4216,7 +5349,7 @@
 						"ipv4.nat.address": {
 							"condition": "IPv4 address",
 							"longdesc": "",
-							"shortdesc": "The source address used for outbound traffic from the network (requires uplink `ovn.ingress_mode=routed`)",
+							"shortdesc": "The source address used for outbound traffic from the network",
 							"type": "string"
 						}
 					},
@@ -4269,14 +5402,30 @@
 						"ipv6.nat.address": {
 							"condition": "IPv6 address",
 							"longdesc": "",
-							"shortdesc": "The source address used for outbound traffic from the network (requires uplink `ovn.ingress_mode=routed`)",
+							"shortdesc": "The source address used for outbound traffic from the network",
 							"type": "string"
+						}
+					},
+					{
+						"ipv6.ra": {
+							"condition": "IPv6 address",
+							"default": "`true`",
+							"longdesc": "",
+							"shortdesc": "Whether to send IPv6 router advertisements",
+							"type": "bool"
 						}
 					},
 					{
 						"network": {
 							"longdesc": "",
 							"shortdesc": "Uplink network to use for external network access or `none` to keep isolated",
+							"type": "string"
+						}
+					},
+					{
+						"parent": {
+							"longdesc": "The parent can be an OVN network of the same project or one shared from the default project through `restricted.networks.access`.",
+							"shortdesc": "Parent OVN network whose logical router and uplink to share",
 							"type": "string"
 						}
 					},
@@ -4436,6 +5585,15 @@
 						}
 					},
 					{
+						"bgp.peers.NAME.interface": {
+							"condition": "BGP server",
+							"defaultdesc": "-",
+							"longdesc": "",
+							"shortdesc": "Interface name for BGP unnumbered peering (alternative to the peer address)",
+							"type": "string"
+						}
+					},
+					{
 						"bgp.peers.NAME.password": {
 							"condition": "BGP server",
 							"defaultdesc": "- (no password)",
@@ -4469,6 +5627,7 @@
 						"parent": {
 							"condition": "-",
 							"longdesc": "",
+							"scope": "local",
 							"shortdesc": "Existing interface to use for network",
 							"type": "string"
 						}
@@ -4478,6 +5637,22 @@
 							"condition": "-",
 							"longdesc": "",
 							"shortdesc": "The VLAN ID to attach to",
+							"type": "integer"
+						}
+					},
+					{
+						"vlan.ingress": {
+							"condition": "Parent must be an existing bridge",
+							"longdesc": "Used for private VLANs where instances send on the untagged VLAN (`vlan`) and get their return traffic on the ingress VLAN.",
+							"shortdesc": "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan`)",
+							"type": "integer"
+						}
+					},
+					{
+						"vlan.tagged": {
+							"condition": "Parent must be an existing bridge",
+							"longdesc": "",
+							"shortdesc": "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic",
 							"type": "integer"
 						}
 					}
@@ -4601,6 +5776,15 @@
 			"common": {
 				"keys": [
 					{
+						"failover": {
+							"condition": "-",
+							"longdesc": "",
+							"scope": "local",
+							"shortdesc": "Failover bridge to use when live-migrating `sriov` NICs",
+							"type": "string"
+						}
+					},
+					{
 						"mtu": {
 							"condition": "-",
 							"longdesc": "",
@@ -4612,6 +5796,7 @@
 						"parent": {
 							"condition": "-",
 							"longdesc": "",
+							"scope": "local",
 							"shortdesc": "Parent interface to create `sriov` NICs on",
 							"type": "string"
 						}
@@ -4621,6 +5806,13 @@
 							"condition": "-",
 							"longdesc": "",
 							"shortdesc": "User-provided free-form key/value pairs",
+							"type": "string"
+						}
+					},
+					{
+						"variant": {
+							"longdesc": "",
+							"shortdesc": "VFIO variant to use (registers `sriov` NICs with the generic `vfio-pci` driver if unset, or with `mlx5_vfio_pci` if set to `mlx5`)",
 							"type": "string"
 						}
 					},
@@ -4638,6 +5830,14 @@
 		"network_zone": {
 			"common": {
 				"keys": [
+					{
+						"dns.contact": {
+							"longdesc": "",
+							"required": "no",
+							"shortdesc": "Admin contact email for DNS server",
+							"type": "string"
+						}
+					},
 					{
 						"dns.nameservers": {
 							"longdesc": "",
@@ -4698,7 +5898,7 @@
 						"features.networks": {
 							"defaultdesc": "`false`",
 							"initialvaluedesc": "`false`",
-							"longdesc": "",
+							"longdesc": "This feature requires the server to be configured for OVN.",
 							"shortdesc": "Whether to use a separate set of networks for the project",
 							"type": "bool"
 						}
@@ -4725,7 +5925,7 @@
 						"features.storage.buckets": {
 							"defaultdesc": "`false`",
 							"initialvaluedesc": "`true`",
-							"longdesc": "",
+							"longdesc": "When disabled, the project shares the buckets of the `default` project.",
 							"shortdesc": "Whether to use a separate set of storage buckets for the project",
 							"type": "bool"
 						}
@@ -4734,7 +5934,7 @@
 						"features.storage.volumes": {
 							"defaultdesc": "`false`",
 							"initialvaluedesc": "`true`",
-							"longdesc": "",
+							"longdesc": "When disabled, the project shares the storage volumes of the `default` project.",
 							"shortdesc": "Whether to use a separate set of storage volumes for the project",
 							"type": "bool"
 						}
@@ -4827,8 +6027,15 @@
 						}
 					},
 					{
+						"restricted.backups.servers": {
+							"longdesc": "Specify a comma-delimited list of servers (`host` or `host:port`, as they appear in the URL) from which backups can be imported.\nIf this option is not set, a restricted project can't import backups from a URL.",
+							"shortdesc": "Servers that backups can be imported from",
+							"type": "string"
+						}
+					},
+					{
 						"restricted.cluster.groups": {
-							"longdesc": "If specified, this option prevents targeting cluster groups other than the provided ones.",
+							"longdesc": "If specified, this option prevents targeting cluster groups other than the provided ones.\nWhen a single group is listed, instances created without a target are placed in that group.",
 							"shortdesc": "Cluster groups that can be targeted",
 							"type": "string"
 						}
@@ -4868,7 +6075,7 @@
 					{
 						"restricted.containers.privilege": {
 							"defaultdesc": "`unprivileged`",
-							"longdesc": "Possible values are `unprivileged`, `isolated`, and `allow`.\n\n- When set to `unprivileged`, this option prevents setting {config:option}`instance-security:security.privileged` to `true`.\n- When set to `isolated`, this option prevents setting {config:option}`instance-security:security.privileged` and {config:option}`instance-security:security.idmap.isolated` to `true`.\n- When set to `allow`, there is no restriction.",
+							"longdesc": "Possible values are `unprivileged`, `isolated`, and `allow`.\n\n- When set to `unprivileged`, this option prevents setting {config:option}`instance-security:security.privileged` to `true`.\n- When set to `isolated`, this option prevents setting {config:option}`instance-security:security.privileged` to `true` and {config:option}`instance-security:security.idmap.isolated` to `false`.\n- When set to `allow`, there is no restriction.",
 							"shortdesc": "Which settings for privileged containers to prevent",
 							"type": "string"
 						}
@@ -4907,7 +6114,7 @@
 					{
 						"restricted.devices.nic": {
 							"defaultdesc": "`managed`",
-							"longdesc": "Possible values are `allow`, `block`, or `managed`.\n\n- When set to `block`, this option prevents using all network devices.\n- When set to `managed`, this option allows using network devices only if `network=` is set.\n- When set to `allow`, there is no restriction on which network devices can be used.",
+							"longdesc": "Possible values are `allow`, `block`, or `managed`.\n\n- When set to `block`, this option prevents using all network devices.\n- When set to `managed`, this option allows using network devices only if `network=` is set.\n- When set to `allow`, there is no restriction on which network devices can be used.\n\nUnless set to `allow`, the `host_name` option of network devices can't be set.",
 							"shortdesc": "Which network devices can be used",
 							"type": "string"
 						}
@@ -4975,8 +6182,15 @@
 						}
 					},
 					{
+						"restricted.images.servers": {
+							"longdesc": "Specify a comma-delimited list of image servers domains that are allowed for use in this project.\nIf this option is not set, all image servers are accessible.",
+							"shortdesc": "Which image servers (HTTP host) are allowed for us in this project",
+							"type": "string"
+						}
+					},
+					{
 						"restricted.networks.access": {
-							"longdesc": "Specify a comma-delimited list of network names that are allowed for use in this project.\nIf this option is not set, all networks are accessible.\n\nNote that this setting depends on the {config:option}`project-restricted:restricted.devices.nic` setting.",
+							"longdesc": "Specify a comma-delimited list of network names that are allowed for use in this project.\nIf this option is not set, all networks are accessible.\n\nIn restricted projects with {config:option}`project-features:features.networks` enabled,\nthe listed networks from the default project are shared into the project and their names\ncan't be used for the project's own networks. A shared OVN network can be the `parent` of\nthe project's own OVN networks.\n\nNote that this setting depends on the {config:option}`project-restricted:restricted.devices.nic` setting.",
 							"shortdesc": "Which network names are allowed for use in this project",
 							"type": "string"
 						}
@@ -4991,7 +6205,7 @@
 					{
 						"restricted.networks.subnets": {
 							"defaultdesc": "`block`",
-							"longdesc": "Specify a comma-delimited list of network subnets from the uplink networks that are allocated for use in this project.\nUse the form `\u003cuplink\u003e:\u003csubnet\u003e`.",
+							"longdesc": "Specify a comma-delimited list of network subnets from the uplink networks that are allocated for use in this project.\nUse the form `\u003cuplink\u003e:\u003csubnet\u003e`.\nHost-side routes on bridged NICs must fall within the subnets listed for their network.",
 							"shortdesc": "Which network subnets are allocated for use in this project",
 							"type": "string"
 						}
@@ -5020,10 +6234,25 @@
 						}
 					},
 					{
+						"restricted.storage-pools.access": {
+							"longdesc": "Specify a comma-delimited list of storage pool names that are allowed for use in this project.\nIf this option is not set, all storage pools are accessible.",
+							"shortdesc": "Which storage pool names are allowed for use in this project",
+							"type": "string"
+						}
+					},
+					{
 						"restricted.virtual-machines.lowlevel": {
 							"defaultdesc": "`block`",
 							"longdesc": "Possible values are `allow` or `block`.\nWhen set to `allow`, low-level VM options like {config:option}`instance-raw:raw.qemu`, `volatile.*`, etc. can be used.",
 							"shortdesc": "Whether to prevent using low-level VM options",
+							"type": "string"
+						}
+					},
+					{
+						"restricted.virtual-machines.nesting": {
+							"defaultdesc": "`allow`",
+							"longdesc": "Possible values are `allow` or `block`.\nWhen set to `block`, {config:option}`instance-security:security.nesting` must be set to `false` on all virtual machines, turning off nested virtualization.",
+							"shortdesc": "Whether to prevent using nested virtualization",
 							"type": "string"
 						}
 					}
@@ -5074,6 +6303,14 @@
 						}
 					},
 					{
+						"network.hwaddr_pattern": {
+							"longdesc": "Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.\nEvery `x` in the template will be replaced by a random character in `0`–`f`.\nBeware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.",
+							"scope": "global",
+							"shortdesc": "MAC address template",
+							"type": "string"
+						}
+					},
+					{
 						"user.*": {
 							"longdesc": "",
 							"shortdesc": "User-provided free-form key/value pairs",
@@ -5115,9 +6352,25 @@
 					},
 					{
 						"acme.domain": {
-							"longdesc": "",
+							"longdesc": "Comma separated list of domains, wildcard domains (`*.example.com`) require the `DNS-01` challenge.",
 							"scope": "global",
 							"shortdesc": "Domain for which the certificate is issued",
+							"type": "string"
+						}
+					},
+					{
+						"acme.eab.hmac": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "HMAC key for External Account Binding",
+							"type": "string"
+						}
+					},
+					{
+						"acme.eab.kid": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Key identifier for External Account Binding",
 							"type": "string"
 						}
 					},
@@ -5167,8 +6420,102 @@
 					}
 				]
 			},
+			"authorization": {
+				"keys": [
+					{
+						"authorization.client.default": {
+							"longdesc": "Routes clients that do not match a more specific class to an authorization driver.\nPossible values are `allow`, `deny`, `openfga` and `scriptlet`.",
+							"scope": "global",
+							"shortdesc": "Authorization driver for clients without a more specific class route",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.client.oidc": {
+							"longdesc": "Routes OIDC-authenticated clients to an authorization driver.\nPossible values are `allow`, `deny`, `openfga` and `scriptlet`.",
+							"scope": "global",
+							"shortdesc": "Authorization driver for OIDC-authenticated clients",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.client.tls": {
+							"longdesc": "Routes clients using an unrestricted client certificate to an authorization driver.\nPossible values are `allow`, `deny`, `openfga` and `scriptlet`.",
+							"scope": "global",
+							"shortdesc": "Authorization driver for unrestricted TLS clients",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.client.tls-restricted": {
+							"longdesc": "Routes clients using a restricted (project-scoped) client certificate to an authorization driver.\nPossible values are `allow`, `deny`, `tls`, `openfga` and `scriptlet`.",
+							"scope": "global",
+							"shortdesc": "Authorization driver for restricted TLS clients",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.client.unix": {
+							"longdesc": "Routes local clients connecting over the `unix` socket to an authorization driver.\nPossible values are `allow`, `deny`, `openfga` and `scriptlet`.",
+							"scope": "global",
+							"shortdesc": "Authorization driver for local (`unix` socket) clients",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.openfga.api.token": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "API token of the OpenFGA server",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.openfga.api.url": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "URL of the OpenFGA server",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.openfga.store.id": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "ID of the OpenFGA permission store",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.openfga.tls.identifier": {
+							"defaultdesc": "`name`",
+							"longdesc": "When a TLS client is authorized by OpenFGA, this selects the certificate\nattribute used as the OpenFGA user: `fingerprint` or `name`.",
+							"scope": "global",
+							"shortdesc": "Certificate attribute used as the OpenFGA user for TLS clients",
+							"type": "string"
+						}
+					},
+					{
+						"authorization.scriptlet": {
+							"longdesc": "When using scriptlet-based authorization, this option stores the scriptlet.",
+							"scope": "global",
+							"shortdesc": "Authorization scriptlet",
+							"type": "string"
+						}
+					}
+				]
+			},
 			"cluster": {
 				"keys": [
+					{
+						"cluster.healing_delay": {
+							"defaultdesc": "`0`",
+							"longdesc": "Specify the number of seconds to wait between an offline cluster member being detected and its evacuation.\nThe `cluster-member-offline` event is sent at the start of that delay, giving external tooling time to power off the member.",
+							"scope": "global",
+							"shortdesc": "Delay between detecting an offline cluster member and evacuating it",
+							"type": "integer"
+						}
+					},
 					{
 						"cluster.healing_threshold": {
 							"defaultdesc": "`0`",
@@ -5234,7 +6581,7 @@
 					{
 						"cluster.rebalance.batch": {
 							"defaultdesc": "`1`",
-							"longdesc": "",
+							"longdesc": "Only virtual machines that can be live-migrated are moved.\nA re-balancing run stops once this number of instances has been moved.",
 							"scope": "global",
 							"shortdesc": "Maximum number of instances to move during one re-balancing run",
 							"type": "integer"
@@ -5243,7 +6590,7 @@
 					{
 						"cluster.rebalance.cooldown": {
 							"defaultdesc": "`6H`",
-							"longdesc": "",
+							"longdesc": "An instance moved by a re-balancing run is not considered again until this amount of time has passed.\nThe value is a sequence of space-separated `\u003cinteger\u003e\u003cunit\u003e` fields, with the unit being one of `S`, `M`, `H`, `d`, `w`, `m` or `y`.",
 							"scope": "global",
 							"shortdesc": "Amount of time during which an instance will not be moved again",
 							"type": "string"
@@ -5252,7 +6599,7 @@
 					{
 						"cluster.rebalance.interval": {
 							"defaultdesc": "`0`",
-							"longdesc": "",
+							"longdesc": "On every run, the cluster leader scores each online cluster member by averaging its memory usage and its 1-minute load average relative to its CPU count, both as percentages.\nMembers are compared per CPU architecture, and virtual machines are live-migrated from the most loaded member to less loaded ones.",
 							"scope": "global",
 							"shortdesc": "How often (in minutes) to consider re-balancing things. 0 to disable (default)",
 							"type": "integer"
@@ -5261,7 +6608,7 @@
 					{
 						"cluster.rebalance.threshold": {
 							"defaultdesc": "`20`",
-							"longdesc": "",
+							"longdesc": "The difference is the gap between the scores of the most and least loaded servers, as a percentage of the score of the most loaded one.\nThis must be a number between `10` and `100`.",
 							"scope": "global",
 							"shortdesc": "Percentage load difference between most and least busy server needed to trigger a migration",
 							"type": "integer"
@@ -5353,6 +6700,14 @@
 						}
 					},
 					{
+						"core.https_allowed_websocket_origin": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Allowed `Origin` values for WebSocket connections",
+							"type": "string"
+						}
+					},
+					{
 						"core.https_trusted_proxy": {
 							"longdesc": "Specify a comma-separated list of IP addresses of trusted servers that provide the client's address through the proxy connection header.",
 							"scope": "global",
@@ -5411,6 +6766,15 @@
 						}
 					},
 					{
+						"core.shutdown_action": {
+							"defaultdesc": "`shutdown`",
+							"longdesc": "Specify the action to take when the daemon is being shut down.\nSupported values are `shutdown` (stop all instances) and `evacuate` (attempt to evacuate the clustered server).",
+							"scope": "global",
+							"shortdesc": "Action to perform on server shutdown",
+							"type": "string"
+						}
+					},
+					{
 						"core.shutdown_timeout": {
 							"defaultdesc": "`5`",
 							"longdesc": "Specify the number of minutes to wait for running operations to complete before the daemon shuts down.",
@@ -5439,7 +6803,7 @@
 					{
 						"core.trust_ca_certificates": {
 							"defaultdesc": "`false`",
-							"longdesc": "",
+							"longdesc": "This only applies when a `server.ca` file is present.\nWhen enabled, any valid client certificate issued by the CA and not listed in `ca.crl` is trusted without being added to the trust store.\nSuch certificates get full access to the server unless they are added to the trust store as restricted certificates.\nWhen disabled, certificates issued by the CA still need to be added to the trust store.",
 							"scope": "global",
 							"shortdesc": "Whether to automatically trust clients signed by the CA",
 							"type": "bool"
@@ -5533,7 +6897,7 @@
 						"logging.NAME.target.ca_cert": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "CA certificate for the server",
+							"shortdesc": "CA certificates for the server (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -5611,7 +6975,7 @@
 						"loki.api.ca_cert": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "CA certificate for the Loki server",
+							"shortdesc": "CA certificates for the Loki server (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -5679,14 +7043,6 @@
 			"miscellaneous": {
 				"keys": [
 					{
-						"authorization.scriptlet": {
-							"longdesc": "When using scriptlet-based authorization, this option stores the scriptlet.",
-							"scope": "global",
-							"shortdesc": "Authorization scriptlet",
-							"type": "string"
-						}
-					},
-					{
 						"backups.compression_algorithm": {
 							"defaultdesc": "`gzip`",
 							"longdesc": "Possible values are `bzip2`, `gzip`, `lz4`, `lzma`, `xz`, `zstd` or `none`.",
@@ -5702,6 +7058,15 @@
 							"scope": "global",
 							"shortdesc": "Whether to run LXCFS on a per-instance basis",
 							"type": "bool"
+						}
+					},
+					{
+						"instances.migration.bwlimit": {
+							"defaultdesc": "`128MiB` (QEMU default)",
+							"longdesc": "The upper limit to be placed on the bandwidth used by the memory and state\ntransfer of each virtual machine live migration.\nWhen unset, the QEMU default of 128MiB/s (about 1Gbit/s) applies.",
+							"scope": "global",
+							"shortdesc": "Bandwidth limit for virtual machine live migrations",
+							"type": "string"
 						}
 					},
 					{
@@ -5722,11 +7087,27 @@
 						}
 					},
 					{
+						"instances.tpm.platform_cert": {
+							"longdesc": "PEM encoded platform CA certificate used to sign the Endorsement\nKey and platform certificate of newly created TPM devices.\nMust be set together with `instances.tpm.platform_key`.",
+							"scope": "global",
+							"shortdesc": "Platform CA certificate used to provision TPM Endorsement Keys (PEM bundle)",
+							"type": "string"
+						}
+					},
+					{
+						"instances.tpm.platform_key": {
+							"longdesc": "PEM encoded private key matching `instances.tpm.platform_cert`.\nUsed to sign the Endorsement Key and platform certificate of newly\ncreated TPM devices.",
+							"scope": "global",
+							"shortdesc": "Private key for the TPM platform CA certificate (PEM private key)",
+							"type": "string"
+						}
+					},
+					{
 						"network.ovn.ca_cert": {
 							"defaultdesc": "Content of `/etc/ovn/ovn-central.crt` if present",
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "OVN SSL certificate authority",
+							"shortdesc": "OVN SSL certificate authorities (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -5735,7 +7116,7 @@
 							"defaultdesc": "Content of `/etc/ovn/cert_host` if present",
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "OVN SSL client certificate",
+							"shortdesc": "OVN SSL client certificate (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -5744,7 +7125,7 @@
 							"defaultdesc": "Content of `/etc/ovn/key_host` if present",
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "OVN SSL client key",
+							"shortdesc": "OVN SSL client key (PEM private key)",
 							"type": "string"
 						}
 					},
@@ -5795,7 +7176,7 @@
 						"storage.linstor.ca_cert": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "LINSTOR SSL certificate authority",
+							"shortdesc": "LINSTOR SSL certificate authorities (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -5803,7 +7184,7 @@
 						"storage.linstor.client_cert": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "LINSTOR SSL client certificate",
+							"shortdesc": "LINSTOR SSL client certificate (PEM bundle)",
 							"type": "string"
 						}
 					},
@@ -5811,7 +7192,7 @@
 						"storage.linstor.client_key": {
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "LINSTOR SSL client key",
+							"shortdesc": "LINSTOR SSL client key (PEM private key)",
 							"type": "string"
 						}
 					},
@@ -5830,6 +7211,27 @@
 							"shortdesc": "LINSTOR satellite node name override",
 							"type": "string"
 						}
+					},
+					{
+						"storage.logs_volume": {
+							"longdesc": "Specify the volume using the syntax `POOL/VOLUME`.",
+							"scope": "local",
+							"shortdesc": "Volume to use to store instance log directories",
+							"type": "string"
+						}
+					}
+				]
+			},
+			"network": {
+				"keys": [
+					{
+						"network.hwaddr_pattern": {
+							"defaultdesc": "`10:66:6a:xx:xx:xx`",
+							"longdesc": "Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.\nEvery `x` in the template will be replaced by a random character in `0`–`f`.\nBeware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.",
+							"scope": "global",
+							"shortdesc": "MAC address template",
+							"type": "string"
+						}
 					}
 				]
 			},
@@ -5837,7 +7239,7 @@
 				"keys": [
 					{
 						"oidc.audience": {
-							"longdesc": "This value is required by some providers.",
+							"longdesc": "This value is required by some providers.\nOpaque access tokens are rejected when set as the audience can't be verified on those.",
 							"scope": "global",
 							"shortdesc": "Expected audience value for the application",
 							"type": "string"
@@ -5845,7 +7247,7 @@
 					},
 					{
 						"oidc.claim": {
-							"longdesc": "",
+							"longdesc": "Note that the claim must be contained in the access token or, for opaque access tokens, in the ID token.",
 							"scope": "global",
 							"shortdesc": "OpenID Connect claim to use as the username",
 							"type": "string"
@@ -5876,39 +7278,20 @@
 						}
 					}
 				]
-			},
-			"openfga": {
-				"keys": [
-					{
-						"openfga.api.token": {
-							"longdesc": "",
-							"scope": "global",
-							"shortdesc": "API token of the OpenFGA server",
-							"type": "string"
-						}
-					},
-					{
-						"openfga.api.url": {
-							"longdesc": "",
-							"scope": "global",
-							"shortdesc": "URL of the OpenFGA server",
-							"type": "string"
-						}
-					},
-					{
-						"openfga.store.id": {
-							"longdesc": "",
-							"scope": "global",
-							"shortdesc": "ID of the OpenFGA permission store",
-							"type": "string"
-						}
-					}
-				]
 			}
 		},
 		"storage_btrfs": {
 			"common": {
 				"keys": [
+					{
+						"btrfs.create_options": {
+							"default": "-",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Additional options to pass to `mkfs.btrfs` when creating the pool",
+							"type": "string"
+						}
+					},
 					{
 						"btrfs.mount_options": {
 							"default": "`user_subvol_rm_allowed`",
@@ -6056,9 +7439,18 @@
 						}
 					},
 					{
+						"ceph.rbd.backend": {
+							"default": "`krbd`",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Whether to use the RBD kernel driver (`krbd`) or `librbd` through `qemu-nbd` (`librbd`)",
+							"type": "string"
+						}
+					},
+					{
 						"ceph.rbd.clone_copy": {
 							"default": "`true`",
-							"longdesc": "",
+							"longdesc": "When disabled, new volumes are still cloned from their source but flattened in the\nbackground right after creation, so the source can only be fully removed once that\nhas completed.",
 							"scope": "global",
 							"shortdesc": "Whether to use RBD lightweight clones rather than full dataset copies",
 							"type": "bool"
@@ -6239,11 +7631,11 @@
 						}
 					},
 					{
-						"cephobject.radosgw.endpoint_cert_file": {
+						"cephobject.radosgw.endpoint_cert": {
 							"default": "-",
 							"longdesc": "",
 							"scope": "global",
-							"shortdesc": "Path to the file containing the TLS client certificate to use for endpoint communication",
+							"shortdesc": "TLS certificate (PEM bundle) to trust for endpoint communication",
 							"type": "string"
 						}
 					},
@@ -6332,6 +7724,14 @@
 						}
 					},
 					{
+						"linstor.raw.*": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Extra LINSTOR properties to set. For example, `BCache/PoolName` is encoded as `linstor.raw.BCache/PoolName`.",
+							"type": "string"
+						}
+					},
+					{
 						"linstor.resource_group.name": {
 							"default": "`incus`",
 							"longdesc": "",
@@ -6364,6 +7764,15 @@
 							"longdesc": "",
 							"scope": "global",
 							"shortdesc": "The prefix to use for the internal names of LINSTOR-managed volumes. Cannot be updated after the storage pool is created",
+							"type": "string"
+						}
+					},
+					{
+						"source": {
+							"default": "`incus`",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "LINSTOR storage pool name. Alias for `linstor.resource_group.name`. Use either either one or the other or make sure they have the same value.",
 							"type": "string"
 						}
 					},
@@ -6438,10 +7847,10 @@
 					},
 					{
 						"size": {
-							"default": "auto (20% of free disk space, \u003e= 5 GiB and \u003c= 30 GiB)",
+							"default": "auto (20% of free disk space, \u003e= 5 GiB and \u003c= 30 GiB) for `lvm`.",
 							"longdesc": "",
 							"scope": "local",
-							"shortdesc": "Size of the storage pool when creating loop-based pools (in bytes, suffixes supported, can be increased to grow storage pool). Not usable with `lvmcluster`.",
+							"shortdesc": "Storage pool size (in bytes, suffixes supported, can be increased to grow storage pool). `lvmcluster` pools: cannot set at creation, but can be updated.",
 							"type": "string"
 						}
 					},
@@ -6566,6 +7975,15 @@
 			"common": {
 				"keys": [
 					{
+						"btrfs.compression": {
+							"condition": "appropriate driver",
+							"default": "same as `volume.btrfs.compression`",
+							"longdesc": "",
+							"shortdesc": "Compression algorithm to set on the volume, mapping to the Btrfs `compression` property (for example `zstd`, `lzo`, `zlib` or `none`)",
+							"type": "string"
+						}
+					},
+					{
 						"initial.gid": {
 							"condition": "custom volume with content type `filesystem`",
 							"default": "same as `volume.initial.gid` or `0`",
@@ -6590,6 +8008,15 @@
 							"longdesc": "",
 							"shortdesc": "UID of the volume owner in the instance",
 							"type": "int"
+						}
+					},
+					{
+						"migration.follow_instance": {
+							"condition": "custom volume",
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Move the volume along with the virtual machine it's attached to when it moves to another cluster member",
+							"type": "bool"
 						}
 					},
 					{
@@ -6632,7 +8059,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6641,7 +8068,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6670,6 +8097,15 @@
 		"storage_volume_ceph": {
 			"common": {
 				"keys": [
+					{
+						"block.create_options": {
+							"condition": "block-based volume with content type `filesystem`",
+							"default": "same as `volume.block.create_options`",
+							"longdesc": "",
+							"shortdesc": "Additional options to pass to the file system creation tool when formatting the volume",
+							"type": "string"
+						}
+					},
 					{
 						"block.filesystem": {
 							"condition": "block-based volume with content type `filesystem`",
@@ -6755,7 +8191,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6764,7 +8200,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6860,7 +8296,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6869,7 +8305,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6926,6 +8362,15 @@
 						}
 					},
 					{
+						"migration.follow_instance": {
+							"condition": "custom volume",
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Move the volume along with the virtual machine it's attached to when it moves to another cluster member",
+							"type": "bool"
+						}
+					},
+					{
 						"security.shared": {
 							"condition": "custom block volume",
 							"default": "same as `volume.security.shared` or `false`",
@@ -6965,7 +8410,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -6974,7 +8419,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7003,6 +8448,15 @@
 		"storage_volume_linstor": {
 			"common": {
 				"keys": [
+					{
+						"block.create_options": {
+							"condition": "block-based volume with content type `filesystem`",
+							"default": "same as `volume.block.create_options`",
+							"longdesc": "",
+							"shortdesc": "Additional options to pass to the file system creation tool when formatting the volume",
+							"type": "string"
+						}
+					},
 					{
 						"block.filesystem": {
 							"condition": "block-based volume with content type `filesystem`",
@@ -7076,6 +8530,14 @@
 						}
 					},
 					{
+						"linstor.raw.*": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Extra LINSTOR properties to set. For example, `BCache/PoolName` is encoded as `linstor.raw.BCache/PoolName`.",
+							"type": "string"
+						}
+					},
+					{
 						"linstor.remove_snapshots": {
 							"condition": "-",
 							"default": "same as `volume.linstor.remove_snapshots` or `false`",
@@ -7124,7 +8586,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7133,7 +8595,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7163,6 +8625,15 @@
 			"common": {
 				"keys": [
 					{
+						"block.create_options": {
+							"condition": "block-based volume with content type `filesystem`",
+							"default": "same as `volume.block.create_options`",
+							"longdesc": "",
+							"shortdesc": "Additional options to pass to the file system creation tool when formatting the volume",
+							"type": "string"
+						}
+					},
+					{
 						"block.filesystem": {
 							"condition": "block-based volume with content type `filesystem`",
 							"default": "same as `volume.block.filesystem`",
@@ -7177,6 +8648,15 @@
 							"default": "same as `volume.block.mount_options`",
 							"longdesc": "",
 							"shortdesc": "Mount options for block-backed file system volumes",
+							"type": "string"
+						}
+					},
+					{
+						"block.type": {
+							"condition": "`lvmcluster` driver, VM or custom volume with content type `block`",
+							"default": "same as `volume.block.type` or `qcow2`",
+							"longdesc": "Possible values are `qcow2` and `raw`.\nThe type cannot be changed after the volume is created.",
+							"shortdesc": "Type of the block volume",
 							"type": "string"
 						}
 					},
@@ -7208,8 +8688,17 @@
 						}
 					},
 					{
+						"lvm.snapshots.chunk_size": {
+							"condition": "pool without a thin pool",
+							"default": "same as `volume.lvm.snapshots.chunk_size` or LVM's default (4KiB)",
+							"longdesc": "",
+							"shortdesc": "Copy-on-write chunk size of new snapshots (power of two between 4KiB and 512KiB)",
+							"type": "string"
+						}
+					},
+					{
 						"lvm.stripes": {
-							"condition": "-",
+							"condition": "pool not using a thin pool (`lvm.use_thinpool=false` or `lvmcluster` driver)",
 							"default": "same as `volume.lvm.stripes`",
 							"longdesc": "",
 							"shortdesc": "Number of stripes to use for new volumes (or thin pool volume)",
@@ -7218,11 +8707,29 @@
 					},
 					{
 						"lvm.stripes.size": {
-							"condition": "-",
+							"condition": "pool not using a thin pool (`lvm.use_thinpool=false` or `lvmcluster` driver)",
 							"default": "same as `volume.lvm.stripes.size`",
 							"longdesc": "",
 							"shortdesc": "Size of stripes to use (at least 4096 bytes and multiple of 512 bytes)",
 							"type": "string"
+						}
+					},
+					{
+						"lvmcluster.remove_snapshots": {
+							"condition": "`lvmcluster` driver",
+							"default": "same as `volume.lvmcluster.remove_snapshots` or `false`",
+							"longdesc": "Only the most recent snapshot of a `qcow2` volume can be restored.\nWhen this option is enabled, restoring an older snapshot deletes all the snapshots taken after it.",
+							"shortdesc": "Remove snapshots as needed",
+							"type": "bool"
+						}
+					},
+					{
+						"migration.follow_instance": {
+							"condition": "custom volume",
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Move the volume along with the virtual machine it's attached to when it moves to another cluster member",
+							"type": "bool"
 						}
 					},
 					{
@@ -7264,7 +8771,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7273,7 +8780,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7302,6 +8809,15 @@
 		"storage_volume_truenas": {
 			"common": {
 				"keys": [
+					{
+						"block.create_options": {
+							"condition": "-",
+							"default": "same as `volume.block.create_options`",
+							"longdesc": "",
+							"shortdesc": "Additional options to pass to the file system creation tool when formatting the volume",
+							"type": "string"
+						}
+					},
 					{
 						"block.filesystem": {
 							"condition": "-",
@@ -7387,7 +8903,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7396,7 +8912,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7453,6 +8969,15 @@
 			"common": {
 				"keys": [
 					{
+						"block.create_options": {
+							"condition": "block-based volume with content type `filesystem` (`zfs.block_mode` enabled)",
+							"default": "same as `volume.block.create_options`",
+							"longdesc": "",
+							"shortdesc": "Additional options to pass to the file system creation tool when formatting the volume",
+							"type": "string"
+						}
+					},
+					{
 						"block.filesystem": {
 							"condition": "block-based volume with content type `filesystem` (`zfs.block_mode` enabled)",
 							"default": "same as `volume.block.filesystem`",
@@ -7498,6 +9023,15 @@
 						}
 					},
 					{
+						"migration.follow_instance": {
+							"condition": "custom volume",
+							"default": "`false`",
+							"longdesc": "",
+							"shortdesc": "Move the volume along with the virtual machine it's attached to when it moves to another cluster member",
+							"type": "bool"
+						}
+					},
+					{
 						"security.shared": {
 							"condition": "custom block volume",
 							"default": "same as `volume.security.shared` or `false`",
@@ -7537,7 +9071,7 @@
 						"snapshots.expiry": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}
@@ -7546,7 +9080,7 @@
 						"snapshots.expiry.manual": {
 							"condition": "custom volume",
 							"default": "same as `volume.snapshot.expiry.manual`",
-							"longdesc": "",
+							"longdesc": "{{snapshot_expiry_detail}}",
 							"shortdesc": "{{snapshot_expiry_format}}",
 							"type": "string"
 						}

@@ -6,10 +6,10 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 func registerDBOperation(op *Operation, opType operationtype.Type) error {
@@ -58,6 +58,16 @@ func removeDBOperation(op *Operation) error {
 func (op *Operation) sendEvent(eventMessage any) {
 	if op.events == nil {
 		return
+	}
+
+	// Token operations carry a secret in their metadata, keep it out of the event stream.
+	if op.class == OperationClassToken {
+		apiOp, ok := eventMessage.(*api.Operation)
+		if ok {
+			opCopy := *apiOp
+			opCopy.Metadata = nil
+			eventMessage = &opCopy
+		}
 	}
 
 	_ = op.events.Send(op.projectName, api.EventTypeOperation, eventMessage)

@@ -261,6 +261,15 @@ static inline int bpf(int cmd, union bpf_attr *attr, size_t size)
 	return syscall(__NR_bpf, cmd, attr, size);
 }
 
+// seccomp_notify_id_valid reports whether the notification is still pending.
+static int seccomp_notify_id_valid(int notify_fd, __u64 id)
+{
+	if (ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) < 0)
+		return -errno;
+
+	return 0;
+}
+
 static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 			      int tgid, struct seccomp_notify_proxy_msg *msg,
 			      struct seccomp_notif *req, struct seccomp_notif_resp *resp,
@@ -465,24 +474,23 @@ import (
 	"time"
 	"unsafe"
 
-	liblxc "github.com/lxc/go-lxc"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/netutils"
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	_ "github.com/lxc/incus/v6/shared/cgo" // Used by cgo
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/netutils"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	_ "github.com/lxc/incus/v7/shared/cgo" // Used by cgo
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const (
@@ -509,7 +517,7 @@ delete_module errno 38
 
 //	8 == SECCOMP_FILTER_FLAG_NEW_LISTENER
 //
-// 2146435072 == SECCOMP_RET_TRACE
+// 2146435072 == SECCOMP_RET_TRACE .
 const seccompNotifyDisallow = `seccomp errno 22 [1,2146435072,SCMP_CMP_MASKED_EQ,2146435072]
 seccomp errno 22 [1,8,SCMP_CMP_MASKED_EQ,8]
 `
@@ -531,12 +539,6 @@ const seccompNotifySysinfo = `sysinfo notify
 
 const seccompBlockNewMountAPI = `fsopen errno 38
 fsconfig errno 38
-fsinfo errno 38
-fsmount errno 38
-fspick errno 38
-open_tree errno 38
-move_mount errno 38
-openat2 errno 38
 `
 
 // We don't want to filter any of the following flag combinations since they do
@@ -573,7 +575,7 @@ const seccompNotifyMount = `mount notify [3,0,SCMP_CMP_MASKED_EQ,184467440704224
 
 // 5 == BPF_PROG_LOAD
 // 8 == BPF_PROG_ATTACH
-// 9 == BPF_PROG_DETACH
+// 9 == BPF_PROG_DETACH .
 const seccompNotifyBpf = `bpf notify [0,5,SCMP_CMP_EQ]
 bpf notify [0,8,SCMP_CMP_EQ]
 bpf notify [0,9,SCMP_CMP_EQ]
@@ -704,44 +706,42 @@ func InstanceNeedsIntercept(s *state.State, c Instance) (bool, error) {
 
 	config := c.ExpandedConfig()
 
-	keys := map[string]func(*state.State) error{
-		"security.syscalls.intercept.mknod":              lxcSupportSeccompNotify,
-		"security.syscalls.intercept.sched_setscheduler": lxcSupportSeccompNotify,
-		"security.syscalls.intercept.setxattr":           lxcSupportSeccompNotify,
-		"security.syscalls.intercept.sysinfo":            lxcSupportSeccompNotify,
-		"security.syscalls.intercept.mount":              lxcSupportSeccompNotifyContinue,
-		"security.syscalls.intercept.bpf":                lxcSupportSeccompNotifyAddfd,
+	keys := []string{
+		"security.syscalls.intercept.mknod",
+		"security.syscalls.intercept.sched_setscheduler",
+		"security.syscalls.intercept.setxattr",
+		"security.syscalls.intercept.sysinfo",
+		"security.syscalls.intercept.mount",
+		"security.syscalls.intercept.bpf",
 	}
 
-	needed := false
-	for key, check := range keys {
+	for _, key := range keys {
 		if util.IsFalseOrEmpty(config[key]) {
 			continue
 		}
 
-		err := check(s)
-		if err != nil {
-			return needed, err
-		}
-
-		needed = true
+		return true, nil
 	}
 
-	return needed, nil
+	return false, nil
 }
 
 // MakePidFd prepares a pidfd to inherit for the init process of the container.
-func MakePidFd(pid int, s *state.State) (int, *os.File) {
-	if s.OS.PidFds {
-		pidFdFile, err := linux.PidFdOpen(pid, 0)
-		if err != nil {
-			return -1, nil
+func MakePidFd(pid int) (int, *os.File, error) {
+	pidFdFile, err := linux.PidFdOpen(pid, 0)
+	if err != nil {
+		// Non-leader threads require PIDFD_THREAD (EINVAL before Linux 6.16, ENOENT since).
+		if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOENT) {
+			return -1, nil, err
 		}
 
-		return 3, pidFdFile
+		pidFdFile, err = linux.PidFdOpen(pid, C.PIDFD_THREAD)
+		if err != nil {
+			return -1, nil, err
+		}
 	}
 
-	return -1, nil
+	return 3, pidFdFile, nil
 }
 
 func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
@@ -761,19 +761,10 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 	}
 
 	if allowlist != "" {
-		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
-			policy += "allowlist\n[all]\n"
-		} else {
-			policy += "whitelist\n[all]\n"
-		}
-
+		policy += "allowlist\n[all]\n"
 		policy += allowlist
 	} else {
-		if s.OS.LXCFeatures["seccomp_allow_deny_syntax"] {
-			policy += "denylist\n[all]\n"
-		} else {
-			policy += "blacklist\n[all]\n"
-		}
+		policy += "denylist\n[all]\n"
 
 		defaultFlag, ok := config["security.syscalls.deny_default"]
 		if !ok {
@@ -814,10 +805,9 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 		if util.IsTrue(config["security.syscalls.intercept.mount"]) {
 			policy += seccompNotifyMount
-			// We block the new mount api for now to simplify mount
-			// syscall interception. Since it keeps state over
-			// multiple syscalls we'd need more invasive changes to
-			// make this work.
+			// We block a subset of the new mount api as we can't easily intercept those mounts.
+			// Specifically, we're blocking fsopen and fsconfig which is
+			// enough to get /sbin/mount to fallback to the old mount API.
 			policy += seccompBlockNewMountAPI
 		}
 
@@ -971,7 +961,7 @@ func (siov *Iovec) PutSeccompIovec() {
 // ReceiveSeccompIovec receives a seccomp iovec.
 func (siov *Iovec) ReceiveSeccompIovec(fd int) (uint64, error) {
 	bytes, fds, err := netutils.AbstractUnixReceiveFdData(fd, 3, netutils.UnixFdsAcceptLess, unsafe.Pointer(siov.iov), 4)
-	if err != nil || err == io.EOF {
+	if err != nil {
 		return 0, err
 	}
 
@@ -1046,7 +1036,7 @@ retry:
 }
 
 // NewSeccompServer creates a new seccomp server.
-func NewSeccompServer(s *state.State, path string, findPID func(pid int32, state *state.State) (Instance, error)) (*Server, error) {
+func NewSeccompServer(s *state.State, path string, findPID func(pid int32, s *state.State) (Instance, error)) (*Server, error) {
 	ret := C.seccomp_notify_get_sizes(&C.expected_sizes)
 	if ret < 0 {
 		return nil, errors.New("Failed to query kernel for seccomp notifier sizes")
@@ -1146,7 +1136,7 @@ func TaskIDs(pid int) (int64, int64, int64, int64, error) {
 	var fsGID int64 = -1
 	UIDFound := false
 	GIDFound := false
-	for _, line := range strings.Split(string(status), "\n") {
+	for line := range strings.SplitSeq(string(status), "\n") {
 		if UIDFound && GIDFound {
 			break
 		}
@@ -1207,7 +1197,7 @@ func TaskIDs(pid int) (int64, int64, int64, int64, error) {
 	return UID, GID, fsUID, fsGID, nil
 }
 
-// FindTGID returns the task group leader ID from /proc/<pid> fd
+// FindTGID returns the task group leader ID from /proc/<pid> fd.
 func FindTGID(procFd int) (int, error) {
 	var statusFile *os.File
 	fd, err := unix.Openat(procFd, "status", unix.O_RDONLY|unix.O_CLOEXEC, 0)
@@ -1227,7 +1217,7 @@ func FindTGID(procFd int) (int, error) {
 		return -1, err
 	}
 
-	for _, line := range strings.Split(string(status), "\n") {
+	for line := range strings.SplitSeq(string(status), "\n") {
 		m := reTGID.FindStringSubmatch(line)
 		if len(m) > 1 {
 			result, err := strconv.ParseUint(m[1], 10, 32)
@@ -1249,10 +1239,12 @@ func CallForkmknod(c Instance, dev deviceConfig.Device, requestPID int, s *state
 		return int(-C.EPERM)
 	}
 
-	pidFdNr, pidFd := MakePidFd(requestPID, s)
-	if pidFdNr >= 0 {
-		defer func() { _ = pidFd.Close() }()
+	pidFdNr, pidFd, err := MakePidFd(requestPID)
+	if err != nil {
+		return int(-C.EPERM)
 	}
+
+	defer logger.WarnOnError(pidFd.Close, "Failed to close pidfd")
 
 	_, stderr, err := subprocess.RunCommandSplit(
 		context.TODO(),
@@ -1269,7 +1261,8 @@ func CallForkmknod(c Instance, dev deviceConfig.Device, requestPID int, s *state
 		fmt.Sprintf("%d", uid),
 		fmt.Sprintf("%d", gid),
 		fmt.Sprintf("%d", fsuid),
-		fmt.Sprintf("%d", fsgid))
+		fmt.Sprintf("%d", fsgid),
+	)
 	if err != nil {
 		errno, err := strconv.Atoi(stderr)
 		if err != nil || errno == C.ENOANO {
@@ -1284,7 +1277,7 @@ func CallForkmknod(c Instance, dev deviceConfig.Device, requestPID int, s *state
 
 // HandleInvalid sends a placeholder message to LXC. LXC will notice the short write
 // and send a default message to the kernel thereby avoiding a 30s block.
-func (s *Server) HandleInvalid(fd int, siov *Iovec) {
+func (srv *Server) HandleInvalid(fd int, siov *Iovec) {
 	msghdr := C.struct_msghdr{}
 	C.sendmsg(C.int(fd), &msghdr, C.MSG_NOSIGNAL)
 	siov.PutSeccompIovec()
@@ -1298,7 +1291,20 @@ type MknodArgs struct {
 	path  string
 }
 
-func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
+// NotifIDValid reports whether the seccomp notification is still pending, meaning the caller is
+// still blocked in its syscall and its PID can't have been recycled.
+func (siov *Iovec) NotifIDValid() bool {
+	ret, err := C.seccomp_notify_id_valid(C.int(siov.notifyFd), siov.req.id)
+	return ret == 0 && err == nil
+}
+
+func (srv *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
+	// The path was read from the caller's memory, which the guest can stall; make sure the caller
+	// is still the one blocked in the syscall before acting on its PID.
+	if !siov.NotifIDValid() {
+		return int(-C.EPERM)
+	}
+
 	dev := deviceConfig.Device{}
 	dev["type"] = "unix-char"
 	dev["mode"] = fmt.Sprintf("%#o", args.cMode)
@@ -1309,9 +1315,15 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 	dev["mode_t"] = fmt.Sprintf("%d", args.cMode)
 	dev["dev_t"] = fmt.Sprintf("%d", args.cDev)
 
-	errno := CallForkmknod(c, dev, int(args.cPid), s.s)
-	if errno != int(-C.ENOMEDIUM) {
-		return errno
+	// /dev is typically mounted by real root, so even though we can
+	// mknod stuff in it, access will ultimately be denied.
+	//
+	// Instead go straight to the fallback mechanism of using a bind-mount.
+	if !strings.HasPrefix(dev["path"], "/dev") {
+		errno := CallForkmknod(c, dev, int(args.cPid), srv.s)
+		if errno != int(-C.ENOMEDIUM) {
+			return errno
+		}
 	}
 
 	err := c.InsertSeccompUnixDevice(fmt.Sprintf("forkmknod.unix.%d", int(args.cPid)), dev, int(args.cPid))
@@ -1323,7 +1335,7 @@ func (s *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 }
 
 // HandleMknodSyscall handles a mknod syscall.
-func (s *Server) HandleMknodSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleMknodSyscall(c Instance, siov *Iovec) int {
 	ctx := logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -1340,26 +1352,18 @@ func (s *Server) HandleMknodSyscall(c Instance, siov *Iovec) int {
 
 	if C.device_allowed(C.dev_t(siov.req.data.args[2]), C.mode_t(siov.req.data.args[1])) < 0 {
 		ctx["err"] = "Device not allowed"
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(siov.resp.error)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
-	cPathBuf := [unix.PathMax]C.char{}
+	cPathBuf := [unix.PathMax + 1]C.char{}
 	_, err := C.pread(C.int(siov.memFd), unsafe.Pointer(&cPathBuf[0]), C.size_t(unix.PathMax), C.off_t(siov.req.data.args[0]))
 	if err != nil {
 		ctx["err"] = fmt.Sprintf("Failed to read memory for mknod syscall: %s", err)
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args := MknodArgs{
@@ -1371,11 +1375,11 @@ func (s *Server) HandleMknodSyscall(c Instance, siov *Iovec) int {
 
 	ctx["syscall_args"] = &args
 
-	return s.doDeviceSyscall(c, &args, siov)
+	return srv.doDeviceSyscall(c, &args, siov)
 }
 
 // HandleMknodatSyscall handles a mknodat syscall.
-func (s *Server) HandleMknodatSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleMknodatSyscall(c Instance, siov *Iovec) int {
 	ctx := logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -1394,38 +1398,26 @@ func (s *Server) HandleMknodatSyscall(c Instance, siov *Iovec) int {
 	if int32(siov.req.data.args[0]) != int32(C.AT_FDCWD) {
 		ctx["err"] = "Non AT_FDCWD mknodat calls are not allowed"
 		logger.Debug("bla", ctx)
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EINVAL)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	siov.resp.error = C.device_allowed(C.dev_t(siov.req.data.args[3]), C.mode_t(siov.req.data.args[2]))
 	if siov.resp.error != 0 {
 		ctx["err"] = "Device not allowed"
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(siov.resp.error)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
-	cPathBuf := [unix.PathMax]C.char{}
+	cPathBuf := [unix.PathMax + 1]C.char{}
 	_, err := C.pread(C.int(siov.memFd), unsafe.Pointer(&cPathBuf[0]), C.size_t(unix.PathMax), C.off_t(siov.req.data.args[1]))
 	if err != nil {
 		ctx["err"] = "Failed to read memory for mknodat syscall: %s"
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args := MknodArgs{
@@ -1437,7 +1429,7 @@ func (s *Server) HandleMknodatSyscall(c Instance, siov *Iovec) int {
 
 	ctx["syscall_args"] = &args
 
-	return s.doDeviceSyscall(c, &args, siov)
+	return srv.doDeviceSyscall(c, &args, siov)
 }
 
 // SetxattrArgs arguments for setxattr.
@@ -1455,7 +1447,7 @@ type SetxattrArgs struct {
 }
 
 // HandleSetxattrSyscall handles setxattr syscalls.
-func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 	ctx := logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -1474,48 +1466,41 @@ func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 
 	args.pid = int(siov.req.pid)
 
-	pidFdNr, pidFd := MakePidFd(args.pid, s.s)
-	if pidFdNr >= 0 {
-		defer func() { _ = pidFd.Close() }()
+	pidFdNr, pidFd, err := MakePidFd(args.pid)
+	if err != nil {
+		ctx["err"] = fmt.Sprintf("Failed to open pidfd: %s", err)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
+
+	defer logger.WarnOnError(pidFd.Close, "Failed to close pidfd")
 
 	uid, gid, fsuid, fsgid, err := TaskIDs(args.pid)
 	if err != nil {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	idmapset, err := c.CurrentIdmap()
 	if err != nil {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EINVAL)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args.nsuid, args.nsgid = idmapset.ShiftFromNS(uid, gid)
 	args.nsfsuid, args.nsfsgid = idmapset.ShiftFromNS(fsuid, fsgid)
 
 	// const char *path
-	cBuf := [unix.PathMax]C.char{}
+	cBuf := [unix.PathMax + 1]C.char{}
 	_, err = C.pread(C.int(siov.memFd), unsafe.Pointer(&cBuf[0]), C.size_t(unix.PathMax), C.off_t(siov.req.data.args[0]))
 	if err != nil {
 		ctx["err"] = fmt.Sprintf("Failed to read memory for setxattr syscall: %s", err)
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args.path = C.GoString(&cBuf[0])
@@ -1524,13 +1509,9 @@ func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 	_, err = C.pread(C.int(siov.memFd), unsafe.Pointer(&cBuf[0]), C.size_t(unix.PathMax), C.off_t(siov.req.data.args[1]))
 	if err != nil {
 		ctx["err"] = fmt.Sprintf("Failed to read memory for setxattr syscall: %s", err)
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args.name = C.GoString(&cBuf[0])
@@ -1541,29 +1522,32 @@ func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 	// int flags
 	args.flags = C.int(siov.req.data.args[4])
 
+	// The policy only intercepts a one byte value.
+	if args.size != 1 {
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
+	}
+
 	buf := make([]byte, args.size)
 	_, err = C.pread(C.int(siov.memFd), unsafe.Pointer(&buf[0]), C.size_t(args.size), C.off_t(siov.req.data.args[2]))
 	if err != nil {
 		ctx["err"] = fmt.Sprintf("Failed to read memory for setxattr syscall: %s", err)
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args.value = buf
 
 	whiteout := 0
-	if string(args.name) == "trusted.overlay.opaque" && string(args.value) == "y" {
-		whiteout = 1
-	} else if s.s.OS.SeccompListenerContinue {
+	if string(args.name) != "trusted.overlay.opaque" || string(args.value) != "y" {
 		ctx["syscall_continue"] = "true"
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
 		return 0
 	}
+
+	whiteout = 1
 
 	_, stderr, err := subprocess.RunCommandSplit(
 		context.TODO(),
@@ -1583,7 +1567,8 @@ func (s *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 		fmt.Sprintf("%d", args.flags),
 		fmt.Sprintf("%d", whiteout),
 		fmt.Sprintf("%d", args.size),
-		string(args.value))
+		string(args.value),
+	)
 	if err != nil {
 		errno, err := strconv.Atoi(stderr)
 		if err != nil || errno == C.ENOANO {
@@ -1608,7 +1593,7 @@ type SchedSetschedulerArgs struct {
 }
 
 // HandleSchedSetschedulerSyscall handles sched_setscheduler syscalls.
-func (s *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
 	ctx := logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -1626,56 +1611,45 @@ func (s *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
 	args := SchedSetschedulerArgs{}
 	args.pidCaller = int(siov.req.pid)
 
-	pidFdNr, pidFd := MakePidFd(args.pidCaller, s.s)
-	if pidFdNr >= 0 {
-		defer func() { _ = pidFd.Close() }()
+	pidFdNr, pidFd, err := MakePidFd(args.pidCaller)
+	if err != nil {
+		ctx["err"] = fmt.Sprintf("Failed to open pidfd: %s", err)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
+
+	defer logger.WarnOnError(pidFd.Close, "Failed to close pidfd")
 
 	uid, gid, _, _, err := TaskIDs(args.pidCaller)
 	if err != nil {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	idmapset, err := c.CurrentIdmap()
 	if err != nil {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EINVAL)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	// Only care about userns root for now.
 	args.nsuid, args.nsgid = idmapset.ShiftFromNS(uid, gid)
 	if args.nsuid != 0 || args.nsgid != 0 {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EINVAL)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	// The target pid is only valid in the container's pid namespace as
 	// we're taking it from the raw system call arguments.
 	args.pidTarget = int(siov.req.data.args[0])
 	if args.pidTarget < 0 {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EINVAL)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	// If the caller passed zero they want to change their own attributes.
@@ -1692,13 +1666,9 @@ func (s *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
 
 	// error out if policy < 0
 	if args.policy < 0 {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EINVAL)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	// int policy
@@ -1707,13 +1677,9 @@ func (s *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
 	schedParamArgs := C.struct_sched_param{}
 	_, err = C.pread(C.int(siov.memFd), unsafe.Pointer(&schedParamArgs), C.INCUS_SCHED_PARAM_SIZE, C.off_t(siov.req.data.args[2]))
 	if err != nil {
-		if s.s.OS.SeccompListenerContinue {
-			ctx["syscall_continue"] = "true"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-
-		return int(-C.EPERM)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
 	args.schedPriority = schedParamArgs.sched_priority
@@ -1745,7 +1711,7 @@ func (s *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
 }
 
 // HandleSysinfoSyscall handles sysinfo syscalls.
-func (s *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 	l := logger.AddContext(logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -1778,7 +1744,7 @@ func (s *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 		instMetrics.Unit = 4096
 	}
 
-	cg, err := cgroup.NewFileReadWriter(int(siov.msg.init_pid), liblxc.HasAPIExtension("cgroup2"))
+	cg, err := cgroup.NewFileReadWriter(int(siov.msg.init_pid))
 	if err != nil {
 		l.Warn("Failed loading cgroup", logger.Ctx{"err": err, "pid": siov.msg.init_pid})
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
@@ -1806,7 +1772,7 @@ func (s *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 
 	age := float64(tickValue / 100)
 	if age > 0 {
-		instMetrics.Uptime = int64(time.Since(s.s.OS.BootTime).Seconds() - age)
+		instMetrics.Uptime = int64(time.Since(srv.s.OS.BootTime).Seconds() - age)
 	}
 
 	// Get instance process count.
@@ -1860,7 +1826,7 @@ func (s *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 	instMetrics.Freeram = instMetrics.Totalram - uint64(memoryUsage) - instMetrics.Bufferram
 
 	// Get instance swap info.
-	if s.s.OS.CGInfo.Supports(cgroup.MemorySwapUsage, cg) {
+	if cgroup.Supports(cgroup.MemorySwap) {
 		swapLimit, err := cg.GetMemorySwapLimit()
 		if err != nil {
 			l.Warn("Failed getting swap limit", logger.Ctx{"err": err})
@@ -1987,7 +1953,7 @@ func mountFlagsToOpts(flags C.ulong) string {
 
 // mountHandleHugetlbfsArgs adds user namespace root uid and gid to the
 // hugetlbfs mount options to make it usable in unprivileged containers.
-func (s *Server) mountHandleHugetlbfsArgs(c Instance, args *MountArgs, nsuid int64, nsgid int64) error {
+func (srv *Server) mountHandleHugetlbfsArgs(c Instance, args *MountArgs, nsuid int64, nsgid int64) error {
 	if args.fstype != "hugetlbfs" {
 		return nil
 	}
@@ -2058,7 +2024,7 @@ func (s *Server) mountHandleHugetlbfsArgs(c Instance, args *MountArgs, nsuid int
 }
 
 // HandleMountSyscall handles mount syscalls.
-func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	ctx := logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -2077,15 +2043,20 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 		pid: int(siov.req.pid),
 	}
 
-	pidFdNr, pidFd := MakePidFd(args.pid, s.s)
-	if pidFdNr >= 0 {
-		defer func() { _ = pidFd.Close() }()
+	pidFdNr, pidFd, err := MakePidFd(args.pid)
+	if err != nil {
+		ctx["err"] = fmt.Sprintf("Failed to open pidfd: %s", err)
+		ctx["syscall_continue"] = "true"
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
 	}
 
-	mntSource := [unix.PathMax]C.char{}
-	mntTarget := [unix.PathMax]C.char{}
-	mntFs := [unix.PathMax]C.char{}
-	mntData := [unix.PathMax]C.char{}
+	defer logger.WarnOnError(pidFd.Close, "Failed to close pidfd")
+
+	mntSource := [unix.PathMax + 1]C.char{}
+	mntTarget := [unix.PathMax + 1]C.char{}
+	mntFs := [unix.PathMax + 1]C.char{}
+	mntData := [unix.PathMax + 1]C.char{}
 
 	// const char *source
 	if siov.req.data.args[0] != 0 {
@@ -2129,9 +2100,9 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	// idmap shift
 	fullSrcPath := filepath.Join(fmt.Sprintf("/proc/%d/root/", args.pid), args.source)
 	if util.PathExists(fullSrcPath) {
-		args.idmapType = s.MountSyscallShift(c, fullSrcPath, args.fstype)
+		args.idmapType = srv.MountSyscallShift(c, fullSrcPath, args.fstype)
 	} else {
-		args.idmapType = s.MountSyscallShift(c, args.source, args.fstype)
+		args.idmapType = srv.MountSyscallShift(c, args.source, args.fstype)
 	}
 
 	// unsigned long mountflags
@@ -2150,7 +2121,7 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	args.data = C.GoString(&mntData[0])
 	ctx["data"] = args.data
 
-	err := linux.PidfdSendSignal(int(pidFd.Fd()), 0, 0)
+	err = linux.PidfdSendSignal(int(pidFd.Fd()), 0, 0)
 	if err != nil {
 		ctx["err"] = fmt.Sprintf("Failed to send signal to target process for of mount syscall: %s", err)
 		ctx["syscall_continue"] = "true"
@@ -2158,7 +2129,7 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 		return 0
 	}
 
-	ok, fuseBinary := s.MountSyscallValid(c, &args)
+	ok, fuseBinary := srv.MountSyscallValid(c, &args)
 	if !ok {
 		ctx["syscall_continue"] = "true"
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
@@ -2191,7 +2162,7 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	ctx["ns_fsuid"] = args.nsfsuid
 	ctx["ns_fsgid"] = args.nsfsgid
 
-	err = s.mountHandleHugetlbfsArgs(c, &args, args.uid, args.gid)
+	err = srv.mountHandleHugetlbfsArgs(c, &args, args.uid, args.gid)
 	if err != nil {
 		ctx["syscall_continue"] = "true"
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
@@ -2228,13 +2199,14 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			fmt.Sprintf("%d", args.pid),
 			fmt.Sprintf("%d", pidFdNr),
 			fmt.Sprintf("%d", 1),
-			fmt.Sprintf("%d", args.uid),
-			fmt.Sprintf("%d", args.gid),
-			fmt.Sprintf("%d", args.fsuid),
-			fmt.Sprintf("%d", args.fsgid),
+			fmt.Sprintf("%d", args.nsuid),
+			fmt.Sprintf("%d", args.nsgid),
+			fmt.Sprintf("%d", args.nsfsuid),
+			fmt.Sprintf("%d", args.nsfsgid),
 			fuseSource,
 			args.target,
-			fuseOpts)
+			fuseOpts,
+		)
 	} else {
 		_, _, err = subprocess.RunCommandSplit(
 			context.TODO(),
@@ -2259,10 +2231,12 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			fmt.Sprintf("%d", args.nsgid),
 			fmt.Sprintf("%d", args.nsfsuid),
 			fmt.Sprintf("%d", args.nsfsgid),
-			args.data)
+			args.data,
+		)
 	}
 
 	if err != nil {
+		ctx["err"] = err
 		ctx["syscall_continue"] = "true"
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
 		return 0
@@ -2272,7 +2246,7 @@ func (s *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 }
 
 // HandleBpfSyscall handles mount syscalls.
-func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 	ctx := logger.Ctx{
 		"container":             c.Name(),
 		"project":               c.Project().Name,
@@ -2296,18 +2270,8 @@ func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 		return 0
 	}
 
-	if s.s.OS.PidFdsThread {
-		flags |= C.PIDFD_THREAD
-		tgid = -1
-	} else {
-		tgid, err := FindTGID(siov.procFd)
-		if err != nil || tgid == -1 {
-			ctx["syscall_continue"] = "true"
-			ctx["syscall_handler_reason"] = "Could not find thread group leader ID"
-			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
-			return 0
-		}
-	}
+	flags |= C.PIDFD_THREAD
+	tgid = -1
 
 	// Locking to a thread shouldn't be necessary but it still makes me
 	// queezy that Go could just wander off to somewhere.
@@ -2322,7 +2286,8 @@ func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 		siov.resp,
 		&bpfCmd,
 		&bpfProgType,
-		&bpfAttachType, flags)
+		&bpfAttachType, flags,
+	)
 	runtime.UnlockOSThread()
 	ctx["bpf_cmd"] = fmt.Sprintf("%d", bpfCmd)
 	ctx["bpf_prog_type"] = fmt.Sprintf("%d", bpfProgType)
@@ -2337,22 +2302,22 @@ func (s *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 	return 0
 }
 
-func (s *Server) handleSyscall(c Instance, siov *Iovec) int {
+func (srv *Server) handleSyscall(c Instance, siov *Iovec) int {
 	switch int(C.seccomp_notify_get_syscall(siov.req, siov.resp)) {
 	case incusSeccompNotifyMknod:
-		return s.HandleMknodSyscall(c, siov)
+		return srv.HandleMknodSyscall(c, siov)
 	case incusSeccompNotifyMknodat:
-		return s.HandleMknodatSyscall(c, siov)
+		return srv.HandleMknodatSyscall(c, siov)
 	case incusSeccompNotifySetxattr:
-		return s.HandleSetxattrSyscall(c, siov)
+		return srv.HandleSetxattrSyscall(c, siov)
 	case incusSeccompNotifyMount:
-		return s.HandleMountSyscall(c, siov)
+		return srv.HandleMountSyscall(c, siov)
 	case incusSeccompNotifyBpf:
-		return s.HandleBpfSyscall(c, siov)
+		return srv.HandleBpfSyscall(c, siov)
 	case incusSeccompNotifySchedSetscheduler:
-		return s.HandleSchedSetschedulerSyscall(c, siov)
+		return srv.HandleSchedSetschedulerSyscall(c, siov)
 	case incusSeccompNotifySysinfo:
-		return s.HandleSysinfoSyscall(c, siov)
+		return srv.HandleSysinfoSyscall(c, siov)
 	}
 
 	return int(-C.EINVAL)
@@ -2361,22 +2326,18 @@ func (s *Server) handleSyscall(c Instance, siov *Iovec) int {
 const seccompUserNotifFlagContinue uint32 = 0x00000001
 
 // HandleValid handles a valid seccomp notifier message.
-func (s *Server) HandleValid(fd int, siov *Iovec, findPID func(pid int32, state *state.State) (Instance, error)) error {
+func (srv *Server) HandleValid(fd int, siov *Iovec, findPID func(pid int32, s *state.State) (Instance, error)) error {
 	defer siov.PutSeccompIovec()
 
-	c, err := findPID(int32(siov.msg.monitor_pid), s.s)
+	c, err := findPID(int32(siov.msg.monitor_pid), srv.s)
 	if err != nil {
-		if s.s.OS.SeccompListenerContinue {
-			_ = siov.SendSeccompIovec(fd, 0, seccompUserNotifFlagContinue)
-		} else {
-			_ = siov.SendSeccompIovec(fd, int(-C.EPERM), 0)
-		}
+		_ = siov.SendSeccompIovec(fd, 0, seccompUserNotifFlagContinue)
 
 		logger.Errorf("Failed to find container for monitor %d", siov.msg.monitor_pid)
 		return err
 	}
 
-	errno := s.handleSyscall(c, siov)
+	errno := srv.handleSyscall(c, siov)
 
 	err = siov.SendSeccompIovec(fd, errno, 0)
 	if err != nil {
@@ -2387,62 +2348,9 @@ func (s *Server) HandleValid(fd int, siov *Iovec, findPID func(pid int32, state 
 }
 
 // Stop stops a seccomp server.
-func (s *Server) Stop() error {
-	_ = os.Remove(s.path)
-	return s.l.Close()
-}
-
-func lxcSupportSeccompNotifyContinue(state *state.State) error {
-	err := lxcSupportSeccompNotify(state)
-	if err != nil {
-		return err
-	}
-
-	if !state.OS.SeccompListenerContinue {
-		return errors.New("Seccomp notify doesn't support continuing syscalls")
-	}
-
-	return nil
-}
-
-func lxcSupportSeccompNotifyAddfd(state *state.State) error {
-	err := lxcSupportSeccompNotify(state)
-	if err != nil {
-		return err
-	}
-
-	if !state.OS.SeccompListenerContinue {
-		return errors.New("Seccomp notify doesn't support continuing syscalls")
-	}
-
-	if !state.OS.SeccompListenerAddfd {
-		return errors.New("Seccomp notify doesn't support adding file descriptors")
-	}
-
-	return nil
-}
-
-func lxcSupportSeccompNotify(state *state.State) error {
-	if !state.OS.SeccompListener {
-		return errors.New("Seccomp notify not supported")
-	}
-
-	if !state.OS.LXCFeatures["seccomp_notify"] {
-		return errors.New("LXC doesn't support seccomp notify")
-	}
-
-	c, err := liblxc.NewContainer("test-seccomp", state.OS.LxcPath)
-	if err != nil {
-		return errors.New("Failed to load seccomp notify test container")
-	}
-
-	err = c.SetConfigItem("lxc.seccomp.notify.proxy", fmt.Sprintf("unix:%s", internalUtil.RunPath("seccomp.socket")))
-	if err != nil {
-		return fmt.Errorf("LXC doesn't support notify proxy: %w", err)
-	}
-
-	_ = c.Release()
-	return nil
+func (srv *Server) Stop() error {
+	_ = os.Remove(srv.path)
+	return srv.l.Close()
 }
 
 // MountSyscallFilter creates a mount syscall filter from the config.
@@ -2461,7 +2369,7 @@ func MountSyscallFilter(config map[string]string) []string {
 	return fs
 }
 
-// SyscallInterceptMountFilter creates a new mount syscall interception filter
+// SyscallInterceptMountFilter creates a new mount syscall interception filter.
 func SyscallInterceptMountFilter(config map[string]string) (map[string]string, error) {
 	if util.IsFalseOrEmpty(config["security.syscalls.intercept.mount"]) {
 		return map[string]string{}, nil
@@ -2497,7 +2405,7 @@ func SyscallInterceptMountFilter(config map[string]string) (map[string]string, e
 }
 
 // MountSyscallValid checks whether this is a mount syscall we intercept.
-func (s *Server) MountSyscallValid(c Instance, args *MountArgs) (bool, string) {
+func (srv *Server) MountSyscallValid(c Instance, args *MountArgs) (bool, string) {
 	fsMap, err := SyscallInterceptMountFilter(c.ExpandedConfig())
 	if err != nil {
 		return false, ""
@@ -2512,7 +2420,7 @@ func (s *Server) MountSyscallValid(c Instance, args *MountArgs) (bool, string) {
 }
 
 // MountSyscallShift checks whether this mount syscall needs shifting.
-func (s *Server) MountSyscallShift(c Instance, path string, fsType string) idmap.StorageType {
+func (srv *Server) MountSyscallShift(c Instance, path string, fsType string) idmap.StorageType {
 	if util.IsTrue(c.ExpandedConfig()["security.syscalls.intercept.mount.shift"]) {
 		diskIdmap, err := c.DiskIdmap()
 		if err != nil {

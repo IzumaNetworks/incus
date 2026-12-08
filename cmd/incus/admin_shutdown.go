@@ -12,9 +12,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdAdminShutdown struct {
@@ -24,27 +26,32 @@ type cmdAdminShutdown struct {
 	flagTimeout int
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdAdminShutdown) Command() *cobra.Command {
+var cmdAdminShutdownUsage = u.Usage{}
+
+func (c *cmdAdminShutdown) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("shutdown")
+	cmd.Use = cli.U("shutdown", cmdAdminShutdownUsage...)
 	cmd.Short = i18n.G("Tell the daemon to shutdown all instances and exit")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Tell the daemon to shutdown all instances and exit
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Tell the daemon to shutdown all instances and exit
 
   This will tell the daemon to start a clean shutdown of all instances,
   followed by having itself shutdown and exit.
 
   This can take quite a while as instances can take a long time to
   shutdown, especially if a non-standard timeout was configured for them.`))
-	cmd.RunE = c.Run
-	cmd.Flags().IntVarP(&c.flagTimeout, "timeout", "t", 0, "Number of seconds to wait before giving up"+"``")
-	cmd.Flags().BoolVarP(&c.flagForce, "force", "f", false, "Force shutdown instead of waiting for running operations to finish"+"``")
+	cmd.RunE = c.run
+	cli.AddIntFlag(cmd.Flags(), &c.flagTimeout, "timeout|t", "Number of seconds to wait before giving up", 0)
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", "Force shutdown instead of waiting for running operations to finish")
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdAdminShutdown) Run(_ *cobra.Command, _ []string) error {
+func (c *cmdAdminShutdown) run(cmd *cobra.Command, args []string) error {
+	_, err := c.global.Parse(cmdAdminShutdownUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
 	connArgs := &incus.ConnectionArgs{
 		SkipGetServer: true,
 	}

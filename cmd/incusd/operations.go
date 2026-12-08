@@ -5,29 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/gorilla/mux"
+	"github.com/cowsql/go-cowsql/cluster/membership"
 
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/internal/server/task"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/internal/server/task"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var operationCmd = APIEndpoint{
@@ -57,18 +58,17 @@ var operationWebsocket = APIEndpoint{
 
 // waitForOperations waits for operations to finish.
 // There's a timeout for console/exec operations that when reached will shut down the instances forcefully.
-func waitForOperations(ctx context.Context, cluster *db.Cluster, consoleShutdownTimeout time.Duration) {
+func waitForOperations(ctx context.Context, clusterDB *db.Cluster, consoleShutdownTimeout time.Duration) {
 	timeout := time.After(consoleShutdownTimeout)
 
 	defer func() {
-		_ = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			err := dbCluster.DeleteOperations(ctx, tx.Tx(), cluster.GetNodeID())
-			if err != nil {
-				logger.Error("Failed cleaning up operations")
-			}
-
-			return nil
+		// Return the error so the transaction gets retried when the database is busy.
+		err := clusterDB.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return dbCluster.DeleteOperations(ctx, tx.Tx(), clusterDB.GetNodeID())
 		})
+		if err != nil {
+			logger.Error("Failed cleaning up operations", logger.Ctx{"err": err})
+		}
 	}()
 
 	// Check operation status every second.
@@ -135,6 +135,187 @@ func waitForOperations(ctx context.Context, cluster *db.Cluster, consoleShutdown
 
 // API functions
 
+// operationCheckTokenAccess restricts operations carrying server access
+// tokens to callers allowed to create those tokens.
+func operationCheckTokenAccess(s *state.State, r *http.Request, op *operations.Operation) error {
+	switch op.Type() {
+	case operationtype.CertificateAddToken:
+		return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanCreateCertificates)
+	case operationtype.ClusterJoinToken:
+		return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanEdit)
+	}
+
+	return nil
+}
+
+// operationCheckPermission checks the caller against the permission the
+// operation requires on each of its resources.
+func operationCheckPermission(s *state.State, r *http.Request, op *operations.Operation) error {
+	objectType, entitlement := op.Permission()
+	if objectType == "" {
+		return api.StatusErrorf(http.StatusForbidden, "Operation has no associated permission")
+	}
+
+	projectName := op.Project()
+	if projectName == "" {
+		projectName = api.ProjectDefaultName
+	}
+
+	for _, v := range op.Resources() {
+		for _, u := range v {
+			// When dealing with specific objects, get the arguments from the URL.
+			var pathArgs []string
+
+			if objectType != auth.ObjectTypeProject {
+				var err error
+
+				_, _, _, pathArgs, err = dbCluster.URLToEntityType(u.String())
+				if err != nil {
+					return fmt.Errorf("Unable to parse operation resource URL: %w", err)
+				}
+			}
+
+			// Check that the access is allowed.
+			object, err := auth.NewObject(objectType, projectName, pathArgs...)
+			if err != nil {
+				return fmt.Errorf("Unable to create authorization object for operation: %w", err)
+			}
+
+			err = s.Authorizer.CheckPermission(r.Context(), r, object, entitlement)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// operationRequestorTrusted returns false if the operation's TLS requestor is gone from the trust store.
+func operationRequestorTrusted(d *Daemon, op *operations.Operation) bool {
+	requestor := op.Requestor()
+	if requestor == nil || requestor.Protocol != api.AuthenticationMethodTLS {
+		return true
+	}
+
+	// With a CA, certificates are trusted without being in the trust store.
+	if util.PathExists(internalUtil.VarPath("server.ca")) {
+		return true
+	}
+
+	certs, _ := d.clientCerts.GetCertificatesAndProjects()
+	_, ok := certs[certificate.TypeClient][requestor.Username]
+
+	return ok
+}
+
+// operationsRecheckAccessTask cancels the running operations whose requestor lost the required permission.
+func operationsRecheckAccessTask(d *Daemon) (task.Func, task.Schedule) {
+	f := func(ctx context.Context) {
+		s := d.State()
+
+		for _, op := range operations.Clone() {
+			if ctx.Err() != nil {
+				return
+			}
+
+			if op.Status() != api.Running || op.Class() == operations.OperationClassToken || !op.Cancelable() {
+				continue
+			}
+
+			objectType, _ := op.Permission()
+			r := op.Request()
+			if r == nil || objectType == "" {
+				continue
+			}
+
+			l := logger.AddContext(logger.Ctx{"operation": op.ID(), "project": op.Project(), "requestor": op.Requestor().Username})
+
+			var err error
+			if operationRequestorTrusted(d, op) {
+				err = operationCheckPermission(s, r, op)
+			} else {
+				err = api.StatusErrorf(http.StatusForbidden, "Requestor is no longer trusted")
+			}
+
+			if err == nil {
+				continue
+			}
+
+			// A backend failure must not cut off users, only a clean deny does.
+			if !auth.IsDenied(err) {
+				l.Warn("Failed re-checking operation access", logger.Ctx{"err": err})
+				continue
+			}
+
+			l.Warn("Canceling operation as its requestor lost access", logger.Ctx{"err": err})
+
+			_, err = op.Cancel()
+			if err != nil {
+				l.Warn("Failed canceling operation", logger.Ctx{"err": err})
+			}
+		}
+	}
+
+	return f, task.Every(30 * time.Second)
+}
+
+// operationCheckCancelAccess checks whether the requestor may cancel the operation.
+func operationCheckCancelAccess(s *state.State, r *http.Request, op *operations.Operation) error {
+	err := operationCheckTokenAccess(s, r, op)
+	if err != nil {
+		return err
+	}
+
+	objectType, _ := op.Permission()
+	if objectType != "" {
+		return operationCheckPermission(s, r, op)
+	}
+
+	// Operations without a specific permission can be cancelled by their requestor.
+	if op.IsSameRequestor(r) {
+		return nil
+	}
+
+	projectName := op.Project()
+	if projectName == "" {
+		projectName = api.ProjectDefaultName
+	}
+
+	return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanEdit)
+}
+
+// operationCheckViewAccess allows viewing an operation to callers with
+// can_view_operations on its project or with the permission the operation
+// itself requires, so that users scoped to a single resource can follow
+// their own operations.
+func operationCheckViewAccess(s *state.State, r *http.Request, op *operations.Operation) error {
+	err := operationCheckTokenAccess(s, r, op)
+	if err != nil {
+		return err
+	}
+
+	projectName := op.Project()
+	if projectName == "" {
+		projectName = api.ProjectDefaultName
+	}
+
+	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanViewOperations)
+	if err == nil {
+		return nil
+	}
+
+	if !api.StatusErrorCheck(err, http.StatusForbidden) {
+		return err
+	}
+
+	if operationCheckPermission(s, r, op) != nil {
+		return err
+	}
+
+	return nil
+}
+
 // swagger:operation GET /1.0/operations/{id} operations operation_get
 //
 //	Get the operation state
@@ -144,6 +325,12 @@ func waitForOperations(ctx context.Context, cluster *db.Cluster, consoleShutdown
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: id
+//	    description: Operation ID
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Operation
@@ -165,14 +352,20 @@ func waitForOperations(ctx context.Context, cluster *db.Cluster, consoleShutdown
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Operation"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func operationGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -182,6 +375,11 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 	// First check if the query is for a local operation from this node
 	op, err := operations.OperationGetInternal(id)
 	if err == nil {
+		err = operationCheckViewAccess(s, r, op)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		_, body, err = op.Render()
 		if err != nil {
 			return response.SmartError(err)
@@ -233,6 +431,12 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: id
+//	    description: Operation ID
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -240,12 +444,16 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func operationDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -258,34 +466,9 @@ func operationDelete(d *Daemon, r *http.Request) response.Response {
 			projectName = api.ProjectDefaultName
 		}
 
-		objectType, entitlement := op.Permission()
-		if objectType != "" {
-			for _, v := range op.Resources() {
-				for _, u := range v {
-					// When dealing with specific objects, get the arguments from the URL.
-					var pathArgs []string
-
-					if objectType != auth.ObjectTypeProject {
-						var err error
-
-						_, _, _, pathArgs, err = dbCluster.URLToEntityType(u.String())
-						if err != nil {
-							return response.InternalError(fmt.Errorf("Unable to parse operation resource URL: %w", err))
-						}
-					}
-
-					// Check that the access is allowed.
-					object, err := auth.NewObject(objectType, projectName, pathArgs...)
-					if err != nil {
-						return response.InternalError(fmt.Errorf("Unable to create authorization object for operation: %w", err))
-					}
-
-					err = s.Authorizer.CheckPermission(r.Context(), r, object, entitlement)
-					if err != nil {
-						return response.SmartError(err)
-					}
-				}
-			}
+		err = operationCheckCancelAccess(s, r, op)
+		if err != nil {
+			return response.SmartError(err)
 		}
 
 		_, err = op.Cancel()
@@ -403,7 +586,7 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: all-projects
 //      description: Retrieve operations from all projects
@@ -434,14 +617,17 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //              items:
 //                type: string
 //            description: JSON object of operation types to operation URLs
-//            example: |-
-//              {
-//                "running": [
-//                  "/1.0/operations/6916c8a6-9b7d-4abd-90b3-aedfec7ec7da"
-//                ]
-//              }
+//            example:
+//              running:
+//                - /1.0/operations/6916c8a6-9b7d-4abd-90b3-aedfec7ec7da
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -459,7 +645,7 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: all-projects
 //	    description: Retrieve operations from all projects
@@ -488,8 +674,14 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //	          description: List of operations
 //	          items:
 //	            $ref: "#/definitions/Operation"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func operationsGet(d *Daemon, r *http.Request) response.Response {
@@ -528,6 +720,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 				continue
 			}
 
+			if operationCheckTokenAccess(s, r, v) != nil {
+				continue
+			}
+
 			status := strings.ToLower(v.Status().String())
 			_, ok := body[status]
 			if !ok {
@@ -553,6 +749,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 			}
 
 			if !userHasPermission(auth.ObjectProject(v.Project())) {
+				continue
+			}
+
+			if operationCheckTokenAccess(s, r, v) != nil {
 				continue
 			}
 
@@ -839,16 +1039,21 @@ func operationsGetByType(s *state.State, r *http.Request, projectName string, op
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: id
+//      description: Operation ID
+//      type: string
+//      required: true
 //    - in: query
 //      name: secret
 //      description: Authentication token
 //      type: string
-//      example: random-string
+//      x-example: random-string
 //    - in: query
 //      name: timeout
 //      description: Timeout in seconds (-1 means never)
 //      type: integer
-//      example: -1
+//      x-example: -1
 //  responses:
 //    "200":
 //      description: Operation
@@ -870,8 +1075,14 @@ func operationsGetByType(s *state.State, r *http.Request, projectName string, op
 //            example: 200
 //          metadata:
 //            $ref: "#/definitions/Operation"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -885,11 +1096,16 @@ func operationsGetByType(s *state.State, r *http.Request, projectName string, op
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: id
+//	    description: Operation ID
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: timeout
 //	    description: Timeout in seconds (-1 means never)
 //	    type: integer
-//	    example: -1
+//	    x-example: -1
 //	responses:
 //	  "200":
 //	    description: Operation
@@ -911,21 +1127,27 @@ func operationsGetByType(s *state.State, r *http.Request, projectName string, op
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Operation"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func operationWaitGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
 	secret := r.FormValue("secret")
 
-	trusted, _, _, _ := d.Authenticate(nil, r)
+	trusted, _, _, _, _ := d.Authenticate(nil, r)
 	if !trusted && secret == "" {
 		return response.Forbidden(nil)
 	}
@@ -941,8 +1163,15 @@ func operationWaitGet(d *Daemon, r *http.Request) response.Response {
 	// First check if the query is for a local operation from this node
 	op, err := operations.OperationGetInternal(id)
 	if err == nil {
-		if secret != "" && op.Metadata()["secret"] != secret {
-			return response.Forbidden(nil)
+		if secret != "" {
+			if !util.CompareSecret(op.Metadata()["secret"], secret) {
+				return response.Forbidden(nil)
+			}
+		} else {
+			err = operationCheckViewAccess(s, r, op)
+			if err != nil {
+				return response.SmartError(err)
+			}
 		}
 
 		var ctx context.Context
@@ -1064,16 +1293,27 @@ func (r *operationWebSocket) Code() int {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: id
+//      description: Operation ID
+//      type: string
+//      required: true
 //    - in: query
 //      name: secret
 //      description: Authentication token
 //      type: string
-//      example: random-string
+//      x-example: random-string
 //  responses:
-//    "200":
+//    "101":
 //      description: Websocket operation messages (dependent on operation)
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -1090,22 +1330,33 @@ func (r *operationWebSocket) Code() int {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: id
+//	    description: Operation ID
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: secret
 //	    description: Authentication token
 //	    type: string
-//	    example: random-string
+//	    x-example: random-string
 //	responses:
-//	  "200":
+//	  "101":
 //	    description: Websocket operation messages (dependent on operation)
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func operationWebsocketGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1166,7 +1417,7 @@ func autoRemoveOrphanedOperationsTask(s *state.State) (task.Func, task.Schedule)
 
 		leader, err := s.Cluster.LeaderAddress()
 		if err != nil {
-			if errors.Is(err, cluster.ErrNodeIsNotClustered) {
+			if errors.Is(err, membership.ErrNodeIsNotClustered) {
 				return // No error if not clustered.
 			}
 

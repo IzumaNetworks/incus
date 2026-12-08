@@ -3,7 +3,7 @@ package firewall
 import (
 	"net"
 
-	"github.com/lxc/incus/v6/internal/server/firewall/drivers"
+	"github.com/lxc/incus/v7/internal/server/firewall/drivers"
 )
 
 // FirewallRules represents a set of firewall rules.
@@ -21,7 +21,8 @@ type Firewall interface {
 	Compat() (bool, error)
 
 	NetworkSetup(networkName string, opts drivers.Opts) error
-	NetworkClear(networkName string, delete bool, ipVersions []uint) error
+	NetworkSetupOutboundNAT(networkName string, SNATV4 *drivers.SNATOpts, SNATV6 *drivers.SNATOpts) error
+	NetworkClear(networkName string, removeChains bool, ipVersions []uint) error
 	NetworkApplyACLRules(networkName string, rules []drivers.ACLRule) error
 	NetworkApplyForwards(networkName string, rules []drivers.AddressForward) error
 	NetworkApplyAddressSets(sets []drivers.AddressSet, nftTable string) error
@@ -32,6 +33,9 @@ type Firewall interface {
 
 	InstanceSetupProxyNAT(projectName string, instanceName string, deviceName string, forward *drivers.AddressForward) error
 	InstanceClearProxyNAT(projectName string, instanceName string, deviceName string) error
+
+	InstanceSetupRoutedFilter(projectName string, instanceName string, deviceName string, hostName string, vrf bool, aclRules []drivers.ACLRule) error
+	InstanceClearRoutedFilter(projectName string, instanceName string, deviceName string) error
 
 	InstanceSetupRPFilter(projectName string, instanceName string, deviceName string, hostName string) error
 	InstanceClearRPFilter(projectName string, instanceName string, deviceName string) error

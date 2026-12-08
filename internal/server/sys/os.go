@@ -10,19 +10,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/incusos"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/incusos"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // InotifyTargetInfo records the inotify information associated with a given
@@ -74,35 +75,25 @@ type OS struct {
 	AppArmorStacked   bool
 	AppArmorStacking  bool
 
-	// Cgroup features
-	CGInfo cgroup.Info
-
-	// Kernel features
-	CloseRange              bool // CloseRange indicates support for the close_range syscall.
-	ContainerCoreScheduling bool // ContainerCoreScheduling indicates LXC and kernel support for core scheduling.
-	CoreScheduling          bool // CoreScheduling indicates support for core scheduling syscalls.
-	IdmappedMounts          bool // IdmappedMounts indicates kernel support for VFS idmap.
-	NativeTerminals         bool // NativeTerminals indicates support for TIOGPTPEER ioctl.
-	NetnsGetifaddrs         bool // NetnsGetifaddrs indicates support for NETLINK_GET_STRICT_CHK.
-	PidFds                  bool // PidFds indicates support for PID fds.
-	PidFdsThread            bool // PidFds indicates support for thread PID fds.
-	PidFdSetns              bool // PidFdSetns indicates support for setns through PID fds.
-	SeccompListenerAddfd    bool // SeccompListenerAddfd indicates support for passing new FD to process through seccomp notify.
-	SeccompListener         bool // SeccompListener indicates support for seccomp notify.
-	SeccompListenerContinue bool // SeccompListenerContinue indicates support continuing syscalls path for process through seccomp notify.
-	UeventInjection         bool // UeventInjection indicates support for injecting uevents to a specific netns.
-	UnprivBinfmt            bool // UnprivBinfmt indicates support for mounting binfmt_misc inside of a user namespace.
-	VFS3Fscaps              bool // VFS3FScaps indicates support for v3 filesystem capacbilities.
+	// SELinux features
+	SELinuxEnabled           bool
+	SELinuxContextDaemon     string
+	SELinuxContainerType     string
+	SELinuxContainerFileType string
+	SELinuxVMType            string
+	SELinuxVMFileType        string
 
 	// LXC features
 	LXCFeatures map[string]bool
 
+	// Kernel features
+	CoreScheduling bool
+
 	// OS info
-	ReleaseInfo   map[string]string
-	KernelVersion version.DottedVersion
-	Uname         *linux.Utsname
-	BootTime      time.Time
-	IncusOS       *incusos.Client
+	ReleaseInfo map[string]string
+	Uname       *linux.Utsname
+	BootTime    time.Time
+	IncusOS     *incusos.Client
 }
 
 // DefaultOS returns a fresh uninitialized OS instance with default values.
@@ -122,7 +113,7 @@ func DefaultOS() *OS {
 
 // Init our internal data structures.
 func (s *OS) Init() ([]cluster.Warning, error) {
-	var dbWarnings []cluster.Warning
+	dbWarnings := []cluster.Warning{}
 
 	err := s.initDirs()
 	if err != nil {
@@ -182,9 +173,9 @@ func (s *OS) Init() ([]cluster.Warning, error) {
 		return nil, err
 	}
 
-	dbWarnings = s.initAppArmor()
+	dbWarnings = append(dbWarnings, s.initAppArmor()...)
+	dbWarnings = append(dbWarnings, s.initSELinux()...)
 	cgroup.Init()
-	s.CGInfo = cgroup.GetInfo()
 
 	// Fill in the OS release info.
 	osInfo, err := osarch.GetOSRelease()
@@ -201,11 +192,13 @@ func (s *OS) Init() ([]cluster.Warning, error) {
 
 	s.Uname = uname
 
-	kernelVersion, err := version.Parse(uname.Release)
-	if err == nil {
-		s.KernelVersion = *kernelVersion
+	// Detect kernel core scheduling support.
+	if !testing.Testing() {
+		_, err = subprocess.RunCommand(s.ExecPath, "forkcoresched", "0")
+		s.CoreScheduling = err == nil
 	}
 
+	// Detect IncusOS.
 	if util.PathExists("/var/lib/incus-os/") {
 		c, err := incusos.NewClient()
 		if err != nil {
@@ -222,7 +215,7 @@ func (s *OS) Init() ([]cluster.Warning, error) {
 	}
 
 	btime := int64(0)
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if !strings.HasPrefix(line, "btime ") {
 			continue
 		}

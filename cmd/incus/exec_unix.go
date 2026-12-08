@@ -9,12 +9,22 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 func (c *cmdExec) getTERM() (string, bool) {
 	return os.LookupEnv("TERM")
+}
+
+// isForeground checks whether the process is in the foreground process group of the terminal.
+func (c *cmdExec) isForeground(fd int) bool {
+	pgrp, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	if err != nil {
+		return true
+	}
+
+	return pgrp == unix.Getpgrp()
 }
 
 func (c *cmdExec) controlSocketHandler(control *websocket.Conn) {
@@ -35,7 +45,7 @@ func (c *cmdExec) controlSocketHandler(control *websocket.Conn) {
 		unix.SIGCONT)
 
 	closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-	defer func() { _ = control.WriteMessage(websocket.CloseMessage, closeMsg) }()
+	defer logger.WarnOnError(func() error { return control.WriteMessage(websocket.CloseMessage, closeMsg) }, "Failed to write close message")
 
 	for {
 		sig := <-ch

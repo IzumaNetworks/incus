@@ -10,8 +10,8 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/sys/windows"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // Windows doesn't process ANSI sequences natively, so we wrap
@@ -27,6 +27,11 @@ func (wwc *WrappedWriteCloser) Write(p []byte) (int, error) {
 
 func (c *cmdExec) getTERM() (string, bool) {
 	return "dumb", true
+}
+
+// isForeground always returns true as Windows has no terminal process groups.
+func (c *cmdExec) isForeground(fd int) bool {
+	return true
 }
 
 func (c *cmdExec) controlSocketHandler(control *websocket.Conn) {

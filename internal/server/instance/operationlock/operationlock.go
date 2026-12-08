@@ -7,9 +7,9 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // Action indicates the operation action type.
@@ -36,6 +36,9 @@ const ActionUpdate Action = "update"
 // ActionDelete for deleting an instance.
 const ActionDelete Action = "delete"
 
+// ActionRename for renaming an instance.
+const ActionRename Action = "rename"
+
 // ActionMigrate for migrating an instance.
 const ActionMigrate Action = "migrate"
 
@@ -44,7 +47,7 @@ const ActionConsoleRetrieve Action = "console_retrieve"
 
 // ErrNonReusuableSucceeded is returned when no operation is created due to having to wait for a matching
 // non-reusuable operation that has now completed successfully.
-var ErrNonReusuableSucceeded error = errors.New("A matching non-reusable operation has now succeeded")
+var ErrNonReusuableSucceeded = errors.New("A matching non-reusable operation has now succeeded")
 
 var (
 	instanceOperationsLock sync.Mutex
@@ -54,7 +57,7 @@ var (
 // InstanceOperation operation locking.
 type InstanceOperation struct {
 	action            Action
-	chanDone          chan error
+	chanDone          chan struct{}
 	err               error
 	projectName       string
 	instanceName      string
@@ -93,7 +96,7 @@ func Create(projectName string, instanceName string, apiOp *operations.Operation
 	op.instanceName = instanceName
 	op.action = action
 	op.reusable = createReusuable
-	op.chanDone = make(chan error)
+	op.chanDone = make(chan struct{})
 	op.op = apiOp
 
 	instanceOperations[opKey] = op
@@ -139,7 +142,8 @@ func CreateWaitGet(projectName string, instanceName string, apiOp *operations.Op
 	}
 
 	// Operation action matches one the inheritable actions, return the operation.
-	if op.ActionMatch(inheritableActions...) {
+	// Locks taken by the instance itself (stop hook) are never shared with other requests.
+	if op.ActionMatch(inheritableActions...) && !op.GetInstanceInitiated() {
 		logger.Debug("Instance operation lock inherited", logger.Ctx{"project": op.projectName, "instance": op.instanceName, "action": op.action, "reusable": op.reusable, "inheritedByAction": action})
 
 		return op, nil

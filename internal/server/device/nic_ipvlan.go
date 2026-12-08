@@ -7,15 +7,15 @@ import (
 	"slices"
 	"strings"
 
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/network"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/network"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 const (
@@ -33,7 +33,7 @@ func (d *nicIPVLAN) CanHotPlug() bool {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *nicIPVLAN) validateConfig(instConf instance.ConfigReader) error {
+func (d *nicIPVLAN) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container) {
 		return ErrUnsupportedDevType
 	}
@@ -108,6 +108,15 @@ func (d *nicIPVLAN) validateConfig(instConf instance.ConfigReader) error {
 		//  default: false
 		//  shortdesc: Register VLAN using GARP VLAN Registration Protocol
 		"gvrp",
+
+		// gendoc:generate(entity=devices, group=nic_ipvlan, key=attached)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is plugged in or not
+		"attached",
 	}
 
 	rules := nicValidationRules(requiredFields, optionalFields, instConf)
@@ -124,7 +133,7 @@ func (d *nicIPVLAN) validateConfig(instConf instance.ConfigReader) error {
 		}
 
 		if d.config["mode"] == ipvlanModeL2 {
-			for _, v := range strings.Split(value, ",") {
+			for v := range strings.SplitSeq(value, ",") {
 				v = strings.TrimSpace(v)
 
 				// If valid non-CIDR address specified, append a /24 subnet.
@@ -159,7 +168,7 @@ func (d *nicIPVLAN) validateConfig(instConf instance.ConfigReader) error {
 		}
 
 		if d.config["mode"] == ipvlanModeL2 {
-			for _, v := range strings.Split(value, ",") {
+			for v := range strings.SplitSeq(value, ",") {
 				v = strings.TrimSpace(v)
 
 				// If valid non-CIDR address specified, append a /64 subnet.
@@ -223,11 +232,6 @@ func (d *nicIPVLAN) validateConfig(instConf instance.ConfigReader) error {
 func (d *nicIPVLAN) validateEnvironment() error {
 	if d.inst.Type() == instancetype.Container && d.config["name"] == "" {
 		return errors.New("Requires name property to start")
-	}
-
-	extensions := d.state.OS.LXCFeatures
-	if !extensions["network_ipvlan"] || !extensions["network_l2proxy"] || !extensions["network_gateway_device_route"] {
-		return errors.New("Requires liblxc has following API extensions: network_ipvlan, network_l2proxy, network_gateway_device_route")
 	}
 
 	// gendoc:generate(entity=devices, group=nic_ipvlan, key=parent)
@@ -301,6 +305,11 @@ func (d *nicIPVLAN) validateEnvironment() error {
 
 // Start is run when the instance is starting up (IPVLAN doesn't support hot plugging).
 func (d *nicIPVLAN) Start() (*deviceConfig.RunConfig, error) {
+	// Ignore detached NICs.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil, nil
+	}
+
 	err := d.validateEnvironment()
 	if err != nil {
 		return nil, err
@@ -390,7 +399,7 @@ func (d *nicIPVLAN) Start() (*deviceConfig.RunConfig, error) {
 
 			// Perform host-side address configuration.
 			if mode == ipvlanModeL3S {
-				// Apply host-side static routes to main routing table to allow neighbour proxy.
+				// Apply host-side static routes to main routing table to allow neighbor proxy.
 				r := ip.Route{
 					DevName: "lo",
 					Route:   addr,
@@ -423,7 +432,7 @@ func (d *nicIPVLAN) Start() (*deviceConfig.RunConfig, error) {
 					reverter.Add(func() { _ = r.Delete() })
 				}
 
-				// Add neighbour proxy entries on the host for l3s mode.
+				// Add neighbor proxy entries on the host for l3s mode.
 				np := ip.NeighProxy{
 					DevName: parentName,
 					Addr:    addr.IP,
@@ -431,7 +440,7 @@ func (d *nicIPVLAN) Start() (*deviceConfig.RunConfig, error) {
 
 				err = np.Add()
 				if err != nil {
-					return nil, fmt.Errorf("Failed adding neighbour proxy %q to %q: %w", np.Addr.String(), np.DevName, err)
+					return nil, fmt.Errorf("Failed adding neighbor proxy %q to %q: %w", np.Addr.String(), np.DevName, err)
 				}
 
 				reverter.Add(func() { _ = np.Delete() })
@@ -559,7 +568,7 @@ func (d *nicIPVLAN) postStop() error {
 				continue
 			}
 
-			// Remove static routes and neighbour proxy rules to instance IPs from main routing table.
+			// Remove static routes and neighbor proxy rules to instance IPs from main routing table.
 			if mode == ipvlanModeL3S {
 				r := ip.Route{
 					DevName: "lo",

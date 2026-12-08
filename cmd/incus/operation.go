@@ -3,47 +3,42 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdOperation struct {
 	global *cmdGlobal
 }
 
-type operationColumn struct {
-	Name string
-	Data func(api.Operation) string
-}
-
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdOperation) Command() *cobra.Command {
+func (c *cmdOperation) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("operation")
+	cmd.Use = cli.U("operation")
 	cmd.Short = i18n.G("List, show and delete background operations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List, show and delete background operations`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`List, show and delete background operations`,
+	))
 	cmd.Hidden = true
 
 	// Delete
 	operationDeleteCmd := cmdOperationDelete{global: c.global, operation: c}
-	cmd.AddCommand(operationDeleteCmd.Command())
+	cmd.AddCommand(operationDeleteCmd.command())
 
 	// List
-	operationListCmd := cmdOperationList{global: c.global, operation: c}
-	cmd.AddCommand(operationListCmd.Command())
+	operationListCmd := cmdOperationList{global: c.global, operation: c, lister: &listable[api.Operation]{global: c.global}}
+	cmd.AddCommand(operationListCmd.command())
 
 	// Show
 	operationShowCmd := cmdOperationShow{global: c.global, operation: c}
-	cmd.AddCommand(operationShowCmd.Command())
+	cmd.AddCommand(operationShowCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -57,44 +52,48 @@ type cmdOperationDelete struct {
 	operation *cmdOperation
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdOperationDelete) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<operation>"))
-	cmd.Aliases = []string{"cancel", "rm", "remove"}
-	cmd.Short = i18n.G("Delete a background operation (will attempt to cancel)")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Delete a background operation (will attempt to cancel)`))
+var cmdOperationDeleteUsage = u.Usage{u.Operation.Remote().List(1)}
 
-	cmd.RunE = c.Run
+func (c *cmdOperationDelete) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("delete", cmdOperationDeleteUsage...)
+	cmd.Aliases = []string{"cancel", "rm", "remove"}
+	cmd.Short = i18n.G("Delete background operations (will attempt to cancel)")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Delete background operations (will attempt to cancel)`,
+	))
+
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdOperationDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdOperationDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdOperationDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	var errs []error
 
-	// Delete the operation
-	err = resource.server.DeleteOperation(resource.name)
-	if err != nil {
-		return err
+	for _, p := range parsed[0].List {
+		d := p.RemoteServer
+		operationName := p.RemoteObject.String
+
+		// Delete the operation
+		err = d.DeleteOperation(operationName)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		if !c.global.flagQuiet {
+			fmt.Printf(i18n.G("Operation %s deleted")+"\n", formatRemote(c.global.conf, p))
+		}
 	}
 
-	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Operation %s deleted")+"\n", resource.name)
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 
 	return nil
@@ -104,89 +103,34 @@ func (c *cmdOperationDelete) Run(cmd *cobra.Command, args []string) error {
 type cmdOperationList struct {
 	global    *cmdGlobal
 	operation *cmdOperation
+	lister    *listable[api.Operation]
 
-	flagFormat      string
-	flagColumns     string
 	flagAllProjects bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdOperationList) Command() *cobra.Command {
+var cmdOperationListUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdOperationList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]"))
+	cmd.Use = cli.U("list", cmdOperationListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List background operations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List background operations
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List background operations"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllProjects, "all-projects", i18n.G("List operations from all projects"))
 
-Default column layout: itdscCl
+	c.lister.init(cmd, "itdscC", map[rune]listColumn[api.Operation]{
+		'i': {i18n.G("ID"), i18n.G("ID"), c.operationIDcolumnData},
+		't': {i18n.G("TYPE"), i18n.G("Type"), c.typeColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+		's': {i18n.G("STATE"), i18n.G("State"), c.stateColumnData},
+		'c': {i18n.G("CANCELABLE"), i18n.G("Cancelable"), c.cancelableColumnData},
+		'C': {i18n.G("CREATED"), i18n.G("Creation date"), c.createdColumnData},
+		'L': {i18n.G("LOCATION"), i18n.G("Location (cluster member)"), c.locationColumnData},
+	}, locationToggle)
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  i - ID
-  t - Type
-  d - Description
-  s - State
-  c - Cancelable
-  C - Created
-  L - Location of the operation (e.g. its cluster member)`))
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("List operations from all projects")+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultOperationColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
-}
-
-const defaultOperationColumns = "itdscC"
-
-func (c *cmdOperationList) parseColumns(clustered bool) ([]operationColumn, error) {
-	columnsShorthandMap := map[rune]operationColumn{
-		'i': {i18n.G("ID"), c.operationIDcolumnData},
-		't': {i18n.G("TYPE"), c.typeColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-		's': {i18n.G("STATE"), c.stateColumnData},
-		'c': {i18n.G("CANCELABLE"), c.cancelableColumnData},
-		'C': {i18n.G("CREATED"), c.createdColumnData},
-		'L': {i18n.G("LOCATION"), c.locationColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []operationColumn{}
-	if c.flagColumns == defaultOperationColumns && clustered {
-		columnList = append(columnList, "L")
-	}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdOperationList) operationIDcolumnData(op api.Operation) string {
@@ -206,13 +150,7 @@ func (c *cmdOperationList) stateColumnData(op api.Operation) string {
 }
 
 func (c *cmdOperationList) cancelableColumnData(op api.Operation) string {
-	strCancelable := i18n.G("NO")
-
-	if op.MayCancel {
-		strCancelable = i18n.G("YES")
-	}
-
-	return strCancelable
+	return yesNo(op.MayCancel)
 }
 
 func (c *cmdOperationList) createdColumnData(op api.Operation) string {
@@ -223,67 +161,36 @@ func (c *cmdOperationList) locationColumnData(op api.Operation) string {
 	return op.Location
 }
 
-// Run runs the actual command logic.
-func (c *cmdOperationList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	remote := ""
-	if len(args) == 1 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdOperationList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdOperationListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name != "" {
-		return errors.New(i18n.G("Filtering isn't supported yet"))
+	d := parsed[0].RemoteServer
+
+	if c.global.flagProject != "" && c.flagAllProjects {
+		return errors.New(i18n.G("Can't specify --project with --all-projects"))
+	}
+
+	err = c.lister.toggle(locationToggle, d.IsClustered())
+	if err != nil {
+		return err
 	}
 
 	// Get operations
 	var operations []api.Operation
 	if c.flagAllProjects {
-		operations, err = resource.server.GetOperationsAllProjects()
+		operations, err = d.GetOperationsAllProjects()
 	} else {
-		operations, err = resource.server.GetOperations()
+		operations, err = d.GetOperations()
 	}
 
 	if err != nil {
 		return err
 	}
 
-	// Parse column flags.
-	columns, err := c.parseColumns(resource.server.IsClustered())
-	if err != nil {
-		return err
-	}
-
-	// Render the table
-	data := [][]string{}
-	for _, op := range operations {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(op))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, operations)
+	return c.lister.run(operations)
 }
 
 // Show.
@@ -292,46 +199,42 @@ type cmdOperationShow struct {
 	operation *cmdOperation
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdOperationShow) Command() *cobra.Command {
+var cmdOperationShowUsage = u.Usage{u.Operation.Remote()}
+
+func (c *cmdOperationShow) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<operation>"))
+	cmd.Use = cli.U("show", cmdOperationShowUsage...)
 	cmd.Short = i18n.G("Show details on a background operation")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show details on a background operation`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Show details on a background operation`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus operation show 344a79e4-d88a-45bf-9c39-c72c26f6ab8a
-    Show details on that operation UUID`))
+    Show details on that operation UUID`,
+	))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdOperationShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdOperationShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdOperationShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	operationName := parsed[0].RemoteObject.String
 
 	// Get the operation
-	op, _, err := resource.server.GetOperation(resource.name)
+	op, _, err := d.GetOperation(operationName)
 	if err != nil {
 		return err
 	}
 
 	// Render as YAML
-	data, err := yaml.Marshal(&op)
+	data, err := yaml.Dump(&op, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}

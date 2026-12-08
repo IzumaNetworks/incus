@@ -3,17 +3,17 @@ package main
 import (
 	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"slices"
 
 	log "github.com/sirupsen/logrus"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	incusLogger "github.com/lxc/incus/v7/shared/logger"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 func tlsConfig(uid uint32) (*tls.Config, error) {
@@ -81,15 +81,19 @@ func proxyConnection(conn *net.UnixConn, serverUnixPath string) {
 	logger.Debug("Connected")
 	defer logger.Debug("Disconnected")
 
-	// Check if the user was setup.
+	// Check if the user was setup, under a lock as concurrent connections would otherwise race on the setup.
+	setupMu.Lock()
 	if !util.PathExists(internalUtil.VarPath("users", fmt.Sprintf("%d", creds.Uid))) || !slices.Contains(projectNames, fmt.Sprintf("user-%d", creds.Uid)) {
 		log.Infof("Setting up for uid %d", creds.Uid)
 		err := serverSetupUser(creds.Uid)
 		if err != nil {
+			setupMu.Unlock()
 			log.Errorf("Failed to setup new user: %v", err)
 			return
 		}
 	}
+
+	setupMu.Unlock()
 
 	// Connect to the daemon.
 	unixAddr, err := net.ResolveUnixAddr("unix", serverUnixPath)
@@ -104,7 +108,7 @@ func proxyConnection(conn *net.UnixConn, serverUnixPath string) {
 		return
 	}
 
-	defer func() { _ = client.Close() }()
+	defer incusLogger.WarnOnError(client.Close, "Failed to close connection")
 
 	// Get the TLS configuration
 	tlsConfig, err := tlsConfig(creds.Uid)
@@ -131,6 +135,6 @@ func proxyConnection(conn *net.UnixConn, serverUnixPath string) {
 	}
 
 	// Start proxying.
-	go func() { _, _ = io.Copy(conn, tlsClient) }()
-	_, _ = io.Copy(tlsClient, conn)
+	go func() { _, _ = util.SafeCopy(conn, tlsClient) }()
+	_, _ = util.SafeCopy(tlsClient, conn)
 }

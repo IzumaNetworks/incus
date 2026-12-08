@@ -1,4 +1,7 @@
 test_migration() {
+    # shellcheck disable=2153
+    [ "${INCUS_BACKEND}" = "linstor" ] && echo "==> SKIP: Linstor can't currently handle copies with snapshots" && return
+
     # setup a second Incus
     # shellcheck disable=2039,3043
     local INCUS2_DIR INCUS2_ADDR incus_backend
@@ -54,11 +57,6 @@ test_migration() {
         for fs in "ext4" "btrfs" "xfs"; do
             if ! command -v "mkfs.${fs}" > /dev/null 2>&1; then
                 echo "==> SKIP: Skipping block mode test on ${fs} due to missing tools."
-                continue
-            fi
-
-            if [ "${fs}" = "xfs" ] && grep -q noble /etc/os-release; then
-                echo "==> SKIP: Skipping block mode test on ${fs} due to broken OS tools."
                 continue
             fi
 
@@ -255,9 +253,14 @@ migration() {
     [ "$(incus info udssr | grep -c snap)" -eq 2 ]
     incus delete udssr
 
-    if [ "$incus_backend" = "zfs" ] || [ "$incus_backend" = "truenas" ]; then
-        # Test container only copies when zfs|truenas.clone_copy is set to false.
-        incus storage set "incustest-$(basename "${INCUS_DIR}")" "${incus_backend}.clone_copy" false
+    if [ "$incus_backend" = "zfs" ] || [ "$incus_backend" = "truenas" ] || [ "$incus_backend" = "ceph" ]; then
+        # Test container only copies when clone_copy is set to false.
+        clone_copy_key="${incus_backend}.clone_copy"
+        if [ "$incus_backend" = "ceph" ]; then
+            clone_copy_key="ceph.rbd.clone_copy"
+        fi
+
+        incus storage set "incustest-$(basename "${INCUS_DIR}")" "${clone_copy_key}" false
         incus init testimage cccp
         incus snapshot create cccp
         incus snapshot create cccp
@@ -273,7 +276,7 @@ migration() {
         incus delete cccp
         incus delete udssr
 
-        incus storage unset "incustest-$(basename "${INCUS_DIR}")" "${incus_backend}.clone_copy"
+        incus storage unset "incustest-$(basename "${INCUS_DIR}")" "${clone_copy_key}"
     fi
 
     incus_remote init testimage l1:c1
@@ -375,7 +378,57 @@ migration() {
     incus_remote copy l1:c1 l2:c2 --refresh
     ! incus_remote config show l2:c2/snap1 || false
 
+    # Refreshing back to the source keeps its matching snapshot.
+    created_at="$(incus_remote query l1:/1.0/instances/c1/snapshots/snap0 | jq -r .created_at)"
+    incus_remote copy l2:c2 l1:c1 --refresh
+    [ "$(incus_remote query l1:/1.0/instances/c1/snapshots/snap0 | jq -r .created_at)" = "${created_at}" ]
+
     incus_remote rm -f l1:c1 l2:c2
+
+    # Perform near-live migration tests between two servers.
+    if [ "${incus_backend}" = "zfs" ] || [ "${incus_backend}" = "btrfs" ]; then
+        incus_remote launch testimage l1:c1
+        incus_remote config set l1:c1 boot.host_shutdown_timeout=1
+
+        # An incremental transfer is only meaningful for a stateless move.
+        ! incus_remote move l1:c1 l2:c1 --refresh || false
+
+        # c1 can be moved to the other server while running.
+        incus_remote move l1:c1 l2:c1 --stateless --refresh
+        incus_remote info l2:c1 | grep -q "Status: RUNNING"
+
+        # The source instance is gone.
+        ! incus_remote info l1:c1 || false
+
+        # The pre-copy snapshots were removed from the target.
+        [ "$(incus_remote query l2:/1.0/instances/c1/snapshots | jq 'length')" = "0" ]
+
+        # A snapshot keeps following the instance across repeated moves.
+        incus_remote snapshot create l2:c1 snap0
+        INC_LOCAL='' incus_remote exec l2:c1 -- sh -c "echo to-l1 > /root/marker"
+        incus_remote move l2:c1 l1:c1 --stateless --refresh
+        INC_LOCAL='' incus_remote exec l1:c1 -- cat /root/marker | grep -Fx "to-l1"
+        INC_LOCAL='' incus_remote exec l1:c1 -- sh -c "echo to-l2 > /root/marker"
+        incus_remote move l1:c1 l2:c1 --stateless --refresh
+        INC_LOCAL='' incus_remote exec l2:c1 -- cat /root/marker | grep -Fx "to-l2"
+        INC_LOCAL='' incus_remote exec l2:c1 -- sh -c "echo back-to-l1 > /root/marker"
+        incus_remote move l2:c1 l1:c1 --stateless --refresh
+        INC_LOCAL='' incus_remote exec l1:c1 -- cat /root/marker | grep -Fx "back-to-l1"
+        [ "$(incus_remote query l1:/1.0/instances/c1/snapshots | jq 'length')" = "1" ]
+
+        # The received snapshot stays read-only.
+        if [ "${incus_backend}" = "btrfs" ]; then
+            btrfs property get "${INCUS_DIR}/storage-pools/${pool}/containers-snapshots/c1/snap0" ro | grep -Fx "ro=true"
+        fi
+
+        # A stopped container falls back to a regular move.
+        incus_remote stop -f l1:c1
+        incus_remote move l1:c1 l2:c1 --stateless --refresh
+        incus_remote info l2:c1 | grep -q "Status: STOPPED"
+        [ "$(incus_remote query l2:/1.0/instances/c1/snapshots | jq 'length')" = "1" ]
+
+        incus_remote rm -f l2:c1
+    fi
 
     remote_pool1="incustest-$(basename "${INCUS_DIR}")"
     remote_pool2="incustest-$(basename "${incus2_dir}")"
@@ -487,6 +540,37 @@ migration() {
     incus_remote storage volume delete l2:"$remote_pool2" bar
     incus_remote storage unset l1:"$remote_pool1" rsync.compression
 
+    # Test block volume migration through the generic transport
+    incus_remote storage create l1:"${remote_pool1}-dir" dir
+    incus_remote storage create l2:"${remote_pool2}-dir" dir
+    incus_remote storage volume create l1:"${remote_pool1}-dir" blockvol --type=block size=16MiB
+
+    block_vol1="${INCUS_DIR}/storage-pools/${remote_pool1}-dir/custom/default_blockvol/root.img"
+    block_vol2="${incus2_dir}/storage-pools/${remote_pool2}-dir/custom/default_blockvol/root.img"
+    dd if=/dev/urandom of="${block_vol1}" bs=1M seek=2 count=1 conv=notrunc
+    dd if=/dev/urandom of="${block_vol1}" bs=1M seek=12 count=1 conv=notrunc
+    incus_remote storage volume snapshot create l1:"${remote_pool1}-dir" blockvol snap0
+    dd if=/dev/urandom of="${block_vol1}" bs=1M seek=7 count=1 conv=notrunc
+
+    incus_remote storage volume copy l1:"${remote_pool1}-dir/blockvol" l2:"${remote_pool2}-dir/blockvol"
+    cmp "${block_vol1}" "${block_vol2}"
+    cmp "${INCUS_DIR}/storage-pools/${remote_pool1}-dir/custom-snapshots/default_blockvol/snap0/root.img" "${incus2_dir}/storage-pools/${remote_pool2}-dir/custom-snapshots/default_blockvol/snap0/root.img"
+    incus_remote storage volume delete l2:"${remote_pool2}-dir" blockvol
+
+    incus_remote storage volume copy l1:"${remote_pool1}-dir/blockvol" l2:"${remote_pool2}-dir/blockvol" --mode=push --volume-only
+    cmp "${block_vol1}" "${block_vol2}"
+    incus_remote storage volume delete l2:"${remote_pool2}-dir" blockvol
+
+    # Same transfer without compression
+    incus_remote storage set l1:"${remote_pool1}-dir" rsync.compression false
+    incus_remote storage volume copy l1:"${remote_pool1}-dir/blockvol" l2:"${remote_pool2}-dir/blockvol" --volume-only
+    cmp "${block_vol1}" "${block_vol2}"
+    incus_remote storage volume delete l2:"${remote_pool2}-dir" blockvol
+
+    incus_remote storage volume delete l1:"${remote_pool1}-dir" blockvol
+    incus_remote storage delete l1:"${remote_pool1}-dir"
+    incus_remote storage delete l2:"${remote_pool2}-dir"
+
     # Test some migration between projects
     incus_remote project create l1:proj -c features.images=false -c features.profiles=false
     incus_remote project switch l1:proj
@@ -523,7 +607,7 @@ migration() {
     incus_remote init testimage l1:c1
     incus_remote storage create l1:dir dir
     incus_remote storage volume create l1:dir vol1
-    incus_remote storage volume attach l1:dir vol1 c1 /mnt
+    incus_remote storage volume attach l1:dir vol1 c1 vol1 /mnt
     mkdir "$INCUS_DIR/testvol2"
     incus_remote config device add l1:c1 vol2 disk source="$INCUS_DIR/testvol2" path=/vol2
     incus_remote snapshot create l1:c1 # Take snapshot with disk devices still attached.
@@ -536,6 +620,23 @@ migration() {
     incus_remote delete l2:c1 -f
     incus_remote storage volume delete l1:dir vol1
     incus_remote storage delete l1:dir
+
+    # Copying from a snapshot takes the dependent volume from the matching snapshot
+    incus_remote init testimage l1:c1
+    incus_remote storage volume create l1:"$remote_pool1" vol4
+    incus_remote config device add l1:c1 vol4 disk pool="$remote_pool1" source=vol4 path=/mnt/vol4 dependent=true
+    incus_remote start l1:c1
+    INC_LOCAL='' incus_remote exec l1:c1 -- sh -c 'echo before > /root/f; echo before > /mnt/vol4/f'
+    incus_remote stop l1:c1
+    incus_remote snapshot create l1:c1 snap0
+    incus_remote start l1:c1
+    INC_LOCAL='' incus_remote exec l1:c1 -- sh -c 'echo after > /root/f; echo after > /mnt/vol4/f'
+    incus_remote copy l1:c1/snap0 l2:c2 -s "$remote_pool2" -d vol4,pool="$remote_pool2" -d vol4,source=vol4-copy
+    incus_remote start l2:c2
+    [ "$(INC_LOCAL='' incus_remote exec l2:c2 -- cat /root/f)" = "before" ]
+    [ "$(INC_LOCAL='' incus_remote exec l2:c2 -- cat /mnt/vol4/f)" = "before" ]
+    incus_remote delete l1:c1 -f
+    incus_remote delete l2:c2 -f
 
     # Test optimized refresh
     incus_remote init testimage l1:c1
@@ -603,6 +704,25 @@ migration() {
     incus_remote rm -f l1:c1
     incus_remote rm -f l2:c1
 
+    # On btrfs, a snapshot subvolume unknown to the database used to break the copy and leave the target volume behind.
+    if [ "${incus_backend}" = "btrfs" ]; then
+        incus_remote init testimage l1:c1
+        incus_remote snapshot create l1:c1
+        btrfs subvolume snapshot -r "${INCUS_DIR}/storage-pools/${pool}/containers/c1" "${INCUS_DIR}/storage-pools/${pool}/containers-snapshots/c1/orphan"
+
+        incus_remote copy l1:c1 l2:c1
+        [ "$(incus_remote query l2:/1.0/instances/c1/snapshots | jq 'length')" = "1" ]
+
+        incus_remote snapshot create l1:c1
+        incus_remote copy l1:c1 l2:c1 --refresh
+        [ "$(incus_remote query l2:/1.0/instances/c1/snapshots | jq 'length')" = "2" ]
+        [ ! -e "${incus2_dir}/storage-pools/${remote_pool}/containers-snapshots/c1/orphan" ]
+
+        btrfs subvolume delete "${INCUS_DIR}/storage-pools/${pool}/containers-snapshots/c1/orphan"
+        incus_remote rm -f l1:c1
+        incus_remote rm -f l2:c1
+    fi
+
     # On zfs, this used to crash due to a websocket read issue.
     incus launch testimage c1
     incus snapshot create c1
@@ -632,7 +752,7 @@ migration() {
     fi
 
     echo "==> CRIU: starting testing live-migration"
-    incus_remote launch testimage l1:migratee -c raw.lxc=lxc.console.path=none
+    incus_remote launch testimage l1:migratee -c raw.lxc=lxc.console.path=none -c migration.stateful=true
 
     # Wait for the container to be done booting
     sleep 1

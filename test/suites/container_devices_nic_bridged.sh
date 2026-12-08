@@ -2,18 +2,6 @@ test_container_devices_nic_bridged() {
     ensure_import_testimage
     ensure_has_localhost_remote "${INCUS_ADDR}"
 
-    firewallDriver=$(incus info | awk -F ":" '/firewall:/{gsub(/ /, "", $0); print $2}')
-
-    if [ "$firewallDriver" != "xtables" ] && [ "$firewallDriver" != "nftables" ]; then
-        echo "Unrecognised firewall driver: ${firewallDriver}"
-        false
-    fi
-
-    if [ "$firewallDriver" = "nftables" ] && uname -r | grep -q ^5.15.0; then
-        echo "==> SKIP: nftables support on kernel $(uname -r) isn't good enough"
-        return
-    fi
-
     vethHostName="veth$$"
     ctName="nt$$"
     ctMAC="0a:92:a7:0d:b7:d9"
@@ -48,6 +36,8 @@ test_container_devices_nic_bridged() {
     incus profile device set "${ctName}" eth0 ipv6.routes "2001:db8::1${ipRand}/128"
     incus profile device set "${ctName}" eth0 limits.ingress 1Mbit
     incus profile device set "${ctName}" eth0 limits.egress 2Mbit
+    incus profile device set "${ctName}" eth0 limits.ingress.burst=10Mbit limits.ingress.bucket=5Mbit
+    incus profile device set "${ctName}" eth0 limits.egress.burst=20Mbit limits.egress.bucket=8Mbit
     incus profile device set "${ctName}" eth0 limits.priority 5
     incus profile device set "${ctName}" eth0 host_name "${vethHostName}"
     incus profile device set "${ctName}" eth0 mtu "1400"
@@ -60,15 +50,25 @@ test_container_devices_nic_bridged() {
     # Because this would effectively cause 2 NICs with the same instance name to be connected to the same network.
     ! incus config device add "${ctName}" eth1 nic network=${brName} || false
 
+    # Check that moving the profile NIC to another network while adding a NIC on the old one works in one update.
+    incus network create "${brName}b"
+    incus config show "${ctName}" | sed "s/^devices: {}$/devices:\\n  eth0:\\n    name: eth0\\n    network: ${brName}b\\n    type: nic\\n  eth1:\\n    name: eth1\\n    network: ${brName}\\n    type: nic/" | incus config edit "${ctName}"
+    [ "$(incus config device get "${ctName}" eth0 network)" = "${brName}b" ]
+    incus config device remove "${ctName}" eth1
+    incus config device remove "${ctName}" eth0
+    incus network delete "${brName}b"
+
+    # Check that renaming the profile NIC works in one update (mask the profile device and add it under a new name).
+    incus config show "${ctName}" | sed "s/^devices: {}$/devices:\\n  eth0:\\n    type: none\\n  eth1:\\n    name: eth0\\n    network: ${brName}\\n    type: nic/" | incus config edit "${ctName}"
+    [ "$(incus config device get "${ctName}" eth1 name)" = "eth0" ]
+    incus config device remove "${ctName}" eth1
+    incus config device remove "${ctName}" eth0
+
     # Test device name validation (use vlan=1 to avoid trigger instance DNS name conflict detection).
-    incus config device add "${ctName}" 127.0.0.1 nic network=${brName} vlan=1
-    incus config device remove "${ctName}" 127.0.0.1
-    incus config device add "${ctName}" ::1 nic network=${brName} vlan=1
-    incus config device remove "${ctName}" ::1
-    incus config device add "${ctName}" _valid-name nic network=${brName} vlan=1
-    incus config device remove "${ctName}" _valid-name
-    incus config device add "${ctName}" /foo nic network=${brName} vlan=1
-    incus config device remove "${ctName}" /foo
+    incus config device add "${ctName}" loop4 nic network=${brName} vlan=1
+    incus config device remove "${ctName}" loop4
+    incus config device add "${ctName}" loop6 nic network=${brName} vlan=1
+    incus config device remove "${ctName}" loop6
     ! incus config device add "${ctName}" .invalid nic network=${brName} vlan=1 || false
     ! incus config device add "${ctName}" ./invalid nic network=${brName} vlan=1 || false
     ! incus config device add "${ctName}" ../invalid nic network=${brName} vlan=1 || false
@@ -96,14 +96,29 @@ test_container_devices_nic_bridged() {
         false
     fi
 
-    # Check that limits.priority was correctly configured in the firewall.
-    if [ "$firewallDriver" = "xtables" ]; then
-        iptables -t mangle -S | grep -c "${ctName} (${vethHostName}) netprio" | grep 1
-        iptables -t mangle -S | grep "${ctName} (${vethHostName}) netprio" | grep "0000:0005"
-    else
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:5"
+    # Check profile burst limits are applied on boot.
+    if ! tc class show dev "${vethHostName}" | grep "ceil 10Mbit"; then
+        echo "limits.ingress.burst invalid"
+        false
     fi
+    if ! tc filter show dev "${vethHostName}" egress | grep "peakrate 20Mbit"; then
+        echo "limits.egress.burst invalid"
+        false
+    fi
+
+    # The burst bucket is stored as a number of ticks, so allow for the rounding on the way back.
+    if ! tc class show dev "${vethHostName}" | grep -E "burst (625000|624999)b"; then
+        echo "limits.ingress.bucket invalid"
+        false
+    fi
+    if ! tc filter show dev "${vethHostName}" egress | grep -E "burst (1000000|999999)b"; then
+        echo "limits.egress.bucket invalid"
+        false
+    fi
+
+    # Check that limits.priority was correctly configured in the firewall.
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:5"
 
     # Check profile custom MTU is applied in container on boot.
     if ! incus exec "${ctName}" -- grep "1400" /sys/class/net/eth0/mtu; then
@@ -188,13 +203,8 @@ test_container_devices_nic_bridged() {
     fi
 
     # Check that limits.priority was correctly configured in the firewall.
-    if [ "$firewallDriver" = "xtables" ]; then
-        iptables -t mangle -S | grep -c "${ctName} (${vethHostName}) netprio" | grep 1
-        iptables -t mangle -S | grep "${ctName} (${vethHostName}) netprio" | grep "0000:0006"
-    else
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:6"
-    fi
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:6"
 
     # Check custom MTU is applied on hot-plug.
     if ! incus exec "${ctName}" -- grep "1401" /sys/class/net/eth0/mtu; then
@@ -248,13 +258,8 @@ test_container_devices_nic_bridged() {
     fi
 
     # Check that limits.priority was correctly configured in the firewall.
-    if [ "$firewallDriver" = "xtables" ]; then
-        iptables -t mangle -S | grep -c "${ctName} (${vethHostName}) netprio" | grep 1
-        iptables -t mangle -S | grep "${ctName} (${vethHostName}) netprio" | grep "0000:0005"
-    else
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:5"
-    fi
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:5"
 
     # Check profile custom MTU is applied on hot-removal.
     if ! incus exec "${ctName}" -- grep "1400" /sys/class/net/eth0/mtu; then
@@ -275,7 +280,20 @@ test_container_devices_nic_bridged() {
         parent=${brName} \
         host_name="${vethHostName}" \
         ipv4.routes="192.0.2.1${ipRand}/32" \
-        ipv6.routes="2001:db8::1${ipRand}/128"
+        ipv6.routes="2001:db8::1${ipRand}/128" \
+        queue.discipline=fq_codel
+
+    # Check the queuing discipline becomes the root qdisc when no limit is set.
+    if ! tc qdisc show dev "${vethHostName}" | grep "qdisc fq_codel 1: root"; then
+        echo "queue.discipline invalid"
+        false
+    fi
+
+    # Check an unknown queuing discipline is rejected.
+    ! incus config device set "${ctName}" eth0 queue.discipline foo || false
+
+    # Check the queuing discipline attachment is rejected on containers.
+    ! incus config device set "${ctName}" eth0 queue.discipline.attach queue || false
 
     # Check removing a required option fails.
     if incus config device unset "${ctName}" eth0 parent; then
@@ -305,6 +323,8 @@ test_container_devices_nic_bridged() {
     incus config device set "${ctName}" eth0 ipv6.routes "2001:db8::2${ipRand}/128"
     incus config device set "${ctName}" eth0 limits.ingress 3Mbit
     incus config device set "${ctName}" eth0 limits.egress 4Mbit
+    incus config device set "${ctName}" eth0 limits.ingress.burst=30Mbit limits.ingress.bucket=10Mbit
+    incus config device set "${ctName}" eth0 limits.egress.burst=40Mbit limits.egress.bucket=16Mbit
     incus config device set "${ctName}" eth0 limits.priority 6
     incus config device set "${ctName}" eth0 mtu 1402
     incus config device set "${ctName}" eth0 hwaddr "${ctMAC}"
@@ -339,14 +359,40 @@ test_container_devices_nic_bridged() {
         false
     fi
 
-    # Check that limits.priority was correctly configured in the firewall.
-    if [ "$firewallDriver" = "xtables" ]; then
-        iptables -t mangle -S | grep -c "${ctName} (${vethHostName}) netprio" | grep 1
-        iptables -t mangle -S | grep "${ctName} (${vethHostName}) netprio" | grep "0000:0006"
-    else
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
-        nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:6"
+    # Check burst limits are applied on update.
+    if ! tc class show dev "${vethHostName}" | grep "ceil 30Mbit"; then
+        echo "limits.ingress.burst invalid"
+        false
     fi
+    if ! tc filter show dev "${vethHostName}" egress | grep "peakrate 40Mbit"; then
+        echo "limits.egress.burst invalid"
+        false
+    fi
+    if ! tc class show dev "${vethHostName}" | grep -E "burst (1250000|1249999)b"; then
+        echo "limits.ingress.bucket invalid"
+        false
+    fi
+    if ! tc filter show dev "${vethHostName}" egress | grep -E "burst (2000000|1999999)b"; then
+        echo "limits.egress.bucket invalid"
+        false
+    fi
+
+    # Check the queuing discipline moves to the rate limit's class once a limit is set.
+    if ! tc qdisc show dev "${vethHostName}" | grep "qdisc fq_codel 10: parent 1:10"; then
+        echo "queue.discipline invalid"
+        false
+    fi
+
+    # Check invalid burst limits are rejected.
+    ! incus config device set "${ctName}" eth0 limits.ingress.burst 1Mbit || false
+    ! incus config device set "${ctName}" eth0 limits.ingress.burst 1000iops || false
+    ! incus config device set "${ctName}" eth0 limits.ingress.bucket 500bit || false
+    ! incus config device set "${ctName}" eth0 limits.ingress.bucket foo || false
+    ! incus config device unset "${ctName}" eth0 limits.ingress.bucket || false
+
+    # Check that limits.priority was correctly configured in the firewall.
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep -c "meta priority set" | grep 1
+    nft -nn list chain netdev incus "egress.netprio.${ctName}.${vethHostName}" | grep "meta priority set 0:6"
 
     # Check custom MTU is applied update.
     if ! incus exec "${ctName}" -- grep "1402" /sys/class/net/eth0/mtu; then
@@ -708,6 +754,37 @@ test_container_devices_nic_bridged() {
     incus config get foo volatile.eth0.hwaddr | grep -Fx "$(incus config get foo2 volatile.eth0.hwaddr)"
     ! incus start foo2 || false
     incus delete -f foo foo2
+
+    # Test attached and connected keys.
+    incus launch testimage foo
+    incus config device add foo eth0 nic nictype=bridged name=eth0 parent=${brName}
+    incus exec foo ip link set eth0 up
+    [ "$(incus file pull foo/sys/class/net/eth0/operstate -)" = "up" ]
+    incus config device set foo eth0 connected=false
+    incus exec foo ip link set eth0 up
+    [ "$(incus file pull foo/sys/class/net/eth0/operstate -)" = "down" ]
+    incus config device set foo eth0 attached=false
+    ! incus file pull foo/sys/class/net/eth0/operstate - || false
+    incus config device set foo eth0 connected=true
+    ! incus file pull foo/sys/class/net/eth0/operstate - || false
+    incus config device set foo eth0 attached=true
+    incus exec foo ip link set eth0 up
+    [ "$(incus file pull foo/sys/class/net/eth0/operstate -)" = "up" ]
+    incus config device set foo eth0 connected=false
+    incus exec foo ip link set eth0 up
+    [ "$(incus file pull foo/sys/class/net/eth0/operstate -)" = "down" ]
+    # Check that it survives a reboot.
+    incus restart foo
+    incus exec foo ip link set eth0 up
+    [ "$(incus file pull foo/sys/class/net/eth0/operstate -)" = "down" ]
+    incus delete -f foo
+
+    # Check that renaming the profile NIC works in one update on a running instance.
+    incus launch testimage foo -p "${ctName}"
+    incus config show foo | sed "s/^devices: {}$/devices:\\n  eth0:\\n    type: none\\n  eth1:\\n    name: eth0\\n    network: ${brName}\\n    type: nic/" | incus config edit foo
+    [ "$(incus config device get foo eth1 name)" = "eth0" ]
+    incus exec foo -- ip link show eth0
+    incus delete -f foo
 
     # Check we haven't left any NICS lying around.
     endNicCount=$(find /sys/class/net | wc -l)

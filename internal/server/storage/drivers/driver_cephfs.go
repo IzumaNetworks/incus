@@ -9,17 +9,18 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var (
@@ -33,15 +34,6 @@ type cephfs struct {
 
 // load is used to run one-time action per-driver rather than per-pool.
 func (d *cephfs) load() error {
-	// Register the patches.
-	d.patches = map[string]func() error{
-		"storage_lvm_skipactivation":                         nil,
-		"storage_missing_snapshot_records":                   nil,
-		"storage_delete_old_snapshot_records":                nil,
-		"storage_zfs_drop_block_volume_filesystem_extension": nil,
-		"storage_prefix_bucket_names_with_project":           nil,
-	}
-
 	// Done if previously loaded.
 	if cephfsLoaded {
 		return nil
@@ -102,6 +94,7 @@ func (d *cephfs) Info() Info {
 		OptimizedImages:              false,
 		PreservesInodes:              false,
 		Remote:                       d.isRemote(),
+		NearLiveMigration:            false,
 		VolumeTypes:                  []VolumeType{VolumeTypeCustom},
 		VolumeMultiNode:              d.isRemote(),
 		BlockBacking:                 false,
@@ -190,7 +183,8 @@ func (d *cephfs) Create() error {
 
 			if !osdPoolExists {
 				// Create new osd pool.
-				_, err := subprocess.RunCommand("ceph",
+				_, err := subprocess.RunCommand(
+					"ceph",
 					"--name", fmt.Sprintf("client.%s", d.config["cephfs.user.name"]),
 					"--cluster", d.config["cephfs.cluster_name"],
 					"osd",
@@ -205,7 +199,8 @@ func (d *cephfs) Create() error {
 
 				reverter.Add(func() {
 					// Delete the OSD pool.
-					_, _ = subprocess.RunCommand("ceph",
+					_, _ = subprocess.RunCommand(
+						"ceph",
 						"--name", fmt.Sprintf("client.%s", d.config["cephfs.user.name"]),
 						"--cluster", d.config["cephfs.cluster_name"],
 						"osd",
@@ -220,7 +215,8 @@ func (d *cephfs) Create() error {
 		}
 
 		// Create the filesystem.
-		_, err := subprocess.RunCommand("ceph",
+		_, err := subprocess.RunCommand(
+			"ceph",
 			"--name", fmt.Sprintf("client.%s", d.config["cephfs.user.name"]),
 			"--cluster", d.config["cephfs.cluster_name"],
 			"fs",
@@ -235,7 +231,8 @@ func (d *cephfs) Create() error {
 
 		reverter.Add(func() {
 			// Set the FS to fail so that we can remove it.
-			_, _ = subprocess.RunCommand("ceph",
+			_, _ = subprocess.RunCommand(
+				"ceph",
 				"--name", fmt.Sprintf("client.%s", d.config["cephfs.user.name"]),
 				"--cluster", d.config["cephfs.cluster_name"],
 				"fs",
@@ -244,7 +241,8 @@ func (d *cephfs) Create() error {
 			)
 
 			// Delete the FS.
-			_, _ = subprocess.RunCommand("ceph",
+			_, _ = subprocess.RunCommand(
+				"ceph",
 				"--name", fmt.Sprintf("client.%s", d.config["cephfs.user.name"]),
 				"--cluster", d.config["cephfs.cluster_name"],
 				"fs",
@@ -261,7 +259,7 @@ func (d *cephfs) Create() error {
 		return fmt.Errorf("Failed to create temporary directory under: %w", err)
 	}
 
-	defer func() { _ = os.RemoveAll(mountPath) }()
+	defer logger.WarnOnError(func() error { return os.RemoveAll(mountPath) }, "Failed to remove temporary directory")
 
 	err = os.Chmod(mountPath, 0o700)
 	if err != nil {
@@ -339,7 +337,7 @@ func (d *cephfs) Delete(op *operations.Operation) error {
 		return fmt.Errorf("Failed to create temporary directory under: %w", err)
 	}
 
-	defer func() { _ = os.RemoveAll(mountPath) }()
+	defer logger.WarnOnError(func() error { return os.RemoveAll(mountPath) }, "Failed to remove temporary directory")
 
 	err = os.Chmod(mountPath, 0o700)
 	if err != nil {

@@ -5,21 +5,38 @@ package main
 import (
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	"github.com/lxc/incus/v7/internal/i18n"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdAdmin struct {
 	global *cmdGlobal
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdAdmin) Command() *cobra.Command {
+func (c *cmdAdmin) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("admin")
+	cmd.Use = cli.U("admin")
 	cmd.Short = i18n.G("Manage incus daemon")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Manage incus daemon`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Manage incus daemon`,
+	))
+
+	// os
+	adminOSCmd := cmdAdminOS{global: c.global}
+	cmd.AddCommand(adminOSCmd.command())
+
+	// recover sub-command
+	adminRecoverCmd := cmdAdminRecover{global: c.global}
+	cmd.AddCommand(adminRecoverCmd.command())
+
+	// sql sub-command
+	sqlCmd := cmdAdminSQL{global: c.global}
+	cmd.AddCommand(sqlCmd.command())
+
+	// update-certificate sub-command
+	updateCertCmd := cmdAdminUpdateCertificate{global: c.global}
+	cmd.AddCommand(updateCertCmd.command())
 
 	return cmd
 }

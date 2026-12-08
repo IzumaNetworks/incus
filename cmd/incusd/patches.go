@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,28 +13,33 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/backup"
-	"github.com/lxc/incus/v6/internal/server/certificate"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/network/acl"
-	"github.com/lxc/incus/v6/internal/server/network/ovn"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/project"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	linstorClient "github.com/LINBIT/golinstor/client"
+	"github.com/cowsql/go-cowsql/cluster/membership"
+
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/network/acl"
+	"github.com/lxc/incus/v7/internal/server/network/ovn"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/project"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type patchStage int
@@ -92,9 +99,27 @@ var patches = []patch{
 	{name: "auth_openfga_network_address_set", stage: patchPostNetworks, run: patchGenericAuthorization},
 	{name: "db_json_columns", stage: patchPreDaemonStorage, run: patchConvertJSONColumn},
 	{name: "network_ovn_directional_port_groups", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNPortGroups)},
+	{name: "pool_fix_default_permissions", stage: patchPostDaemonStorage, run: patchDefaultStoragePermissions},
+	{name: "auth_openfga_volume_files", stage: patchPostNetworks, run: patchGenericAuthorization},
+	{name: "btrfs_config_volume_subvolume_names", stage: patchPostNetworks, run: patchBtrfsSubvolumeNames},
+	{name: "linstor_tune_rs_discard_granularity", stage: patchPostDaemonStorage, run: patchLinstorDiscardGranularity},
+	{name: "storage_lvmcluster_qcow2_overhead", stage: patchPostDaemonStorage, run: patchGenericStorage},
+	{name: "authorization_openfga_config_keys", stage: patchPreDaemonStorage, run: patchAuthorizationOpenFGAConfigKeys},
+	{name: "authorization_client_routes_from_driver", stage: patchPreDaemonStorage, run: patchAuthorizationClientRoutesFromDriver},
+	{name: "network_ovn_l2proxy_arp_proxy", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNL2ProxyARPProxy)},
+	{name: "auth_openfga_instance_tcp", stage: patchPostNetworks, run: patchGenericAuthorization},
+	{name: "auth_openfga_shared_networks", stage: patchPostNetworks, run: patchGenericAuthorization},
+	{name: "storage_cephobject_endpoint_cert", stage: patchPreDaemonStorage, run: patchStorageCephObjectEndpointCert},
+	{name: "network_ovn_acl_address_sets", stage: patchPostDaemonStorage, run: patchGenericNetwork(patchNetworkOVNACLAddressSets)},
+	{name: "auth_openfga_security_tags", stage: patchPostNetworks, run: patchGenericAuthorization},
+	{name: "instance_idmap_base_non_isolated", stage: patchPostDaemonStorage, run: patchInstanceIdmapBaseNonIsolated},
+	{name: "storage_lvmcluster_exclusive_instance_locks", stage: patchPostDaemonStorage, run: patchStorageLvmclusterExclusiveInstanceLocks},
+	{name: "clustering_server_cert_name", stage: patchPostDaemonStorage, run: patchClusteringServerCertName},
 }
 
 type patchRun func(name string, d *Daemon) error
+
+var errRetryNextTime = errors.New("skipped")
 
 type patch struct {
 	name  string
@@ -107,6 +132,10 @@ func (p *patch) apply(d *Daemon) error {
 
 	err := p.run(p.name, d)
 	if err != nil {
+		if errors.Is(err, errRetryNextTime) {
+			return nil
+		}
+
 		return fmt.Errorf("Failed applying patch %q: %w", p.name, err)
 	}
 
@@ -219,8 +248,13 @@ func patchClusteringServerCertTrust(name string, d *Daemon) error {
 	}
 	// Update our own entry in the nodes table.
 	logger.Infof("Adding local server certificate to global trust store for %q patch", name)
+	serverCertx509, err := serverCert.PublicKeyX509()
+	if err != nil {
+		return err
+	}
+
 	err = d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return cluster.EnsureServerCertificateTrusted(serverName, serverCert, tx)
+		return cluster.EnsureServerCertificateTrusted(serverName, serverCertx509, tx)
 	})
 	if err != nil {
 		return err
@@ -363,7 +397,7 @@ func patchDBNodesAutoInc(name string, d *Daemon) error {
 	for {
 		// Only apply patch if schema needs it.
 		var schemaSQL string
-		row := s.DB.Cluster.DB().QueryRow("SELECT sql FROM sqlite_master WHERE name = 'nodes'")
+		row := s.DB.Cluster.QueryRow("SELECT sql FROM sqlite_master WHERE name = 'nodes'")
 		err := row.Scan(&schemaSQL)
 		if err != nil {
 			return err
@@ -386,7 +420,7 @@ func patchDBNodesAutoInc(name string, d *Daemon) error {
 
 		leaderAddress, err := s.Cluster.LeaderAddress()
 		if err != nil {
-			if errors.Is(err, cluster.ErrNodeIsNotClustered) {
+			if errors.Is(err, membership.ErrNodeIsNotClustered) {
 				break // Apply change on standalone node.
 			}
 
@@ -402,7 +436,7 @@ func patchDBNodesAutoInc(name string, d *Daemon) error {
 	}
 
 	// Apply patch.
-	_, err := s.DB.Cluster.DB().Exec(`
+	_, err := s.DB.Cluster.Exec(`
 PRAGMA foreign_keys=OFF; -- So that integrity doesn't get in the way for now.
 PRAGMA legacy_alter_table = ON; -- So that views referencing this table don't block change.
 
@@ -432,6 +466,91 @@ PRAGMA legacy_alter_table = OFF; -- So views check integrity again.
 `)
 
 	return err
+}
+
+// patchInstanceIdmapBaseNonIsolated turns off isolation on containers using a fixed ID map base.
+func patchInstanceIdmapBaseNonIsolated(_ string, d *Daemon) error {
+	s := d.State()
+
+	return s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Load everything upfront as a query per entry takes too long on members far from the leader.
+		profiles, err := dbCluster.GetProfiles(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		profileConfigs, err := dbCluster.GetConfig(ctx, tx.Tx(), "profiles", "profile")
+		if err != nil {
+			return err
+		}
+
+		snapshots, err := dbCluster.GetInstanceSnapshots(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		baseKey := "security.idmap.base"
+		isolatedKey := "security.idmap.isolated"
+		snapshotConfigs, err := dbCluster.GetConfig(ctx, tx.Tx(), "instances_snapshots", "instance_snapshot", dbCluster.ConfigFilter{Key: &baseKey}, dbCluster.ConfigFilter{Key: &isolatedKey})
+		if err != nil {
+			return err
+		}
+
+		instanceSnapshots := map[string][]dbCluster.InstanceSnapshot{}
+		for _, snap := range snapshots {
+			key := snap.Project + "/" + snap.Instance
+			instanceSnapshots[key] = append(instanceSnapshots[key], snap)
+		}
+
+		// Profiles setting both keys.
+		for _, profile := range profiles {
+			config := profileConfigs[profile.ID]
+			if config["security.idmap.base"] == "" || !util.IsTrue(config["security.idmap.isolated"]) {
+				continue
+			}
+
+			logger.Debugf("Disabling isolation for fixed ID map base on profile %q (Project %q)", profile.Name, profile.Project)
+			config["security.idmap.isolated"] = "false"
+			err = dbCluster.UpdateProfileConfig(ctx, tx.Tx(), int64(profile.ID), config)
+			if err != nil {
+				return fmt.Errorf("Failed disabling isolation on profile %q (Project %q): %w", profile.Name, profile.Project, err)
+			}
+		}
+
+		// Only patch the local instances, the other members patch their own.
+		filter := dbCluster.InstanceFilter{}
+		if s.ServerName != "" {
+			serverName := s.ServerName
+			filter.Node = &serverName
+		}
+
+		return tx.InstanceList(ctx, func(inst db.InstanceArgs, p api.Project) error {
+			if inst.Type != instancetype.Container {
+				return nil
+			}
+
+			expanded := db.ExpandInstanceConfig(inst.Config, inst.Profiles)
+			if expanded["security.idmap.base"] != "" && util.IsTrue(expanded["security.idmap.isolated"]) {
+				logger.Debugf("Disabling isolation for fixed ID map base on container %q (Project %q)", inst.Name, inst.Project)
+				err := tx.UpdateInstanceConfig(inst.ID, map[string]string{"security.idmap.isolated": "false"})
+				if err != nil {
+					return fmt.Errorf("Failed disabling isolation on container %q (Project %q): %w", inst.Name, inst.Project, err)
+				}
+			}
+
+			for _, snap := range instanceSnapshots[inst.Project+"/"+inst.Name] {
+				expanded = db.ExpandInstanceConfig(snapshotConfigs[snap.ID], inst.Profiles)
+				if expanded["security.idmap.base"] != "" && util.IsTrue(expanded["security.idmap.isolated"]) {
+					err = tx.UpdateInstanceSnapshotConfig(snap.ID, map[string]string{"security.idmap.isolated": "false"})
+					if err != nil {
+						return fmt.Errorf("Failed disabling isolation on snapshot %q of container %q (Project %q): %w", snap.Name, inst.Name, inst.Project, err)
+					}
+				}
+			}
+
+			return nil
+		}, filter)
+	})
 }
 
 // patchVMRenameUUIDKey renames the volatile.vm.uuid key to volatile.uuid in instance and snapshot configs.
@@ -712,6 +831,24 @@ func patchGenericNetwork(f func(name string, d *Daemon) error) func(name string,
 	}
 }
 
+// patchClusteringServerCertName repairs the member's own server certificate name, which an
+// earlier rename left stale, so that removing a renamed member deletes its certificate.
+func patchClusteringServerCertName(_ string, d *Daemon) error {
+	s := d.State()
+	if !s.ServerClustered {
+		return nil
+	}
+
+	fingerprint := s.ServerCert().Fingerprint()
+	serverName := s.ServerName
+
+	return s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		stmt := `UPDATE certificates SET name=? WHERE fingerprint=? AND type=?`
+		_, err := tx.Tx().ExecContext(ctx, stmt, serverName, fingerprint, certificate.TypeServer)
+		return err
+	})
+}
+
 func patchClusteringDropDatabaseRole(_ string, d *Daemon) error {
 	return d.State().DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		members, err := tx.GetNodes(ctx)
@@ -804,11 +941,11 @@ func patchStorageRenameCustomISOBlockVolumes(_ string, d *Daemon) error {
 	leaderAddress, err := s.Cluster.LeaderAddress()
 	if err != nil {
 		// If we're not clustered, we're the leader.
-		if errors.Is(err, cluster.ErrNodeIsNotClustered) {
-			isLeader = true
-		} else {
+		if !errors.Is(err, membership.ErrNodeIsNotClustered) {
 			return err
 		}
+
+		isLeader = true
 	} else if localConfig.ClusterAddress() == leaderAddress {
 		isLeader = true
 	}
@@ -1068,11 +1205,12 @@ func patchStorageZfsUnsetInvalidBlockSettings(_ string, d *Daemon) error {
 				continue
 			}
 
-			if vol.Type == db.StoragePoolVolumeTypeNameVM {
+			switch vol.Type {
+			case db.StoragePoolVolumeTypeNameVM:
 				volType = volTypeVM
-			} else if vol.Type == db.StoragePoolVolumeTypeNameCustom {
+			case db.StoragePoolVolumeTypeNameCustom:
 				volType = volTypeCustom
-			} else {
+			default:
 				// Should not happen.
 				continue
 			}
@@ -1188,11 +1326,12 @@ func patchStorageZfsUnsetInvalidBlockSettingsV2(_ string, d *Daemon) error {
 				continue
 			}
 
-			if vol.Type == db.StoragePoolVolumeTypeNameVM {
+			switch vol.Type {
+			case db.StoragePoolVolumeTypeNameVM:
 				volType = volTypeVM
-			} else if vol.Type == db.StoragePoolVolumeTypeNameCustom {
+			case db.StoragePoolVolumeTypeNameCustom:
 				volType = volTypeCustom
-			} else {
+			default:
 				// Should not happen.
 				continue
 			}
@@ -1333,7 +1472,7 @@ INSERT INTO storage_pools_config(storage_pool_id, node_id, key, value)
 func patchConvertJSONColumn(_ string, d *Daemon) error {
 	s := d.State()
 
-	_, err := s.DB.Cluster.DB().Exec(`
+	_, err := s.DB.Cluster.Exec(`
 UPDATE networks_acls SET egress="null" WHERE egress="";
 UPDATE networks_acls SET ingress="null" WHERE ingress="";
 UPDATE networks_forwards SET ports="null" WHERE ports="";
@@ -1369,7 +1508,7 @@ func patchNetworkOVNPortGroups(_ string, d *Daemon) error {
 	leaderAddress, err := s.Cluster.LeaderAddress()
 	if err != nil {
 		// If we're not clustered, we're the leader.
-		if !errors.Is(err, cluster.ErrNodeIsNotClustered) {
+		if !errors.Is(err, membership.ErrNodeIsNotClustered) {
 			return err
 		}
 
@@ -1605,6 +1744,677 @@ func patchNetworkOVNPortGroups(_ string, d *Daemon) error {
 	}
 
 	reverter.Success()
+	return nil
+}
+
+// patchDefaultStoragePermissions re-applies the default modes to all storage pools.
+func patchDefaultStoragePermissions(_ string, d *Daemon) error {
+	s := d.State()
+
+	var pools []string
+
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		// Get all storage pool names.
+		pools, err = tx.GetStoragePoolNames(ctx)
+
+		return err
+	})
+	if err != nil {
+		// Skip the rest of the patch if no storage pools were found.
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return nil
+		}
+
+		return fmt.Errorf("Failed getting storage pool names: %w", err)
+	}
+
+	for _, pool := range pools {
+		for _, volEntry := range storageDrivers.BaseDirectories {
+			for _, volDir := range volEntry.Paths {
+				path := filepath.Join(storagePools.GetStoragePoolMountPoint(pool), volDir)
+
+				err := os.Chmod(path, volEntry.Mode)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return fmt.Errorf("Failed to set directory mode %q: %w", path, err)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// patchBtrfsSubvolumeNames updates Btrfs subvolume names for instance config volumes,
+// replacing the pattern '<instance-name>-' with 'instance-'.
+func patchBtrfsSubvolumeNames(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Get the list of local instances.
+	instances, err := instance.LoadNodeAll(s, instancetype.Any)
+	if err != nil {
+		return fmt.Errorf("Failed loading local instances: %w", err)
+	}
+
+	for _, inst := range instances {
+		volType, err := storagePools.InstanceTypeToVolumeType(inst.Type())
+		if err != nil {
+			return err
+		}
+
+		// Get the volume name on storage.
+		volStorageName := project.Instance(inst.Project().Name, inst.Name())
+		contentType := storagePools.InstanceContentType(inst)
+
+		_, currentPool, _ := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+
+		// Load storage pool.
+		p, err := storagePools.LoadByName(s, currentPool["pool"])
+		if err != nil {
+			logger.Error("Failed loading pool", logger.Ctx{"pool": currentPool["pool"], "err": err})
+			continue
+		}
+
+		// Check if driver is 'lvmcluster'.
+		if p.Driver().Info().Name != "lvmcluster" {
+			continue
+		}
+
+		// Load storage volume from database.
+		dbVol, err := storagePools.VolumeDBGet(p, inst.Project().Name, inst.Name(), volType)
+		if err != nil {
+			logger.Error("Failed loading volume", logger.Ctx{"vol": inst.Name(), "err": err})
+			continue
+		}
+
+		// Process only qcow2 instances.
+		if dbVol.Config["block.type"] != "qcow2" {
+			continue
+		}
+
+		vol := p.GetVolume(volType, contentType, volStorageName, dbVol.Config)
+
+		newName := storageDrivers.Qcow2ConfigVolumeBase
+		fsVol := vol.NewVMBlockFilesystemVolume()
+
+		// Increment the ref count for running instances,
+		// since it is equal zero at this stage and may cause an unintended volume deactivation.
+		if inst.IsRunning() {
+			fsVol.MountRefCountIncrement()
+		}
+
+		err = storageDrivers.Qcow2MountConfigTask(fsVol, nil, func(mountPath string) error {
+			_, volName := project.StorageVolumeParts(fsVol.Name())
+			entries, err := os.ReadDir(mountPath)
+			if err != nil {
+				return err
+			}
+
+			// Iterate through all entries (directories) and rename them.
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+
+				oldName := entry.Name()
+
+				if oldName == volName || strings.HasPrefix(oldName, volName) {
+					newName := newName + strings.TrimPrefix(oldName, volName)
+
+					oldPath := filepath.Join(mountPath, oldName)
+					newPath := filepath.Join(mountPath, newName)
+
+					err := os.Rename(oldPath, newPath)
+					if err != nil {
+						return fmt.Errorf("Failed to rename %q to %q: %w", oldPath, newPath, err)
+					}
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			logger.Error("Failed to rename btrfs subvolumes", logger.Ctx{"err": err})
+			continue
+		}
+
+		if inst.IsRunning() {
+			fsVol.MountRefCountDecrement()
+		}
+	}
+
+	return nil
+}
+
+// patchLinstorDiscardGranularity sets `DrbdOptions/Disk/rs-discard-granularity` on pools that don’t
+// already set it.
+func patchLinstorDiscardGranularity(_ string, d *Daemon) error {
+	s := d.State()
+	var pools map[int64]api.StoragePool
+
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		// Get all storage pools.
+		pools, _, err = tx.GetStoragePools(ctx, nil)
+
+		return err
+	})
+	if err != nil {
+		// Skip the rest of the patch if no storage pools were found.
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return nil
+		}
+
+		return fmt.Errorf("Failed getting storage pools: %w", err)
+	}
+
+	var resourceGroups []string
+	for _, pool := range pools {
+		if pool.Driver == "linstor" {
+			resourceGroups = append(resourceGroups, pool.Config[storageDrivers.LinstorResourceGroupNameConfigKey])
+		}
+	}
+
+	if len(resourceGroups) == 0 {
+		return nil
+	}
+
+	// Retrieve the Linstor client.
+	linstor, err := s.Linstor()
+	if err != nil {
+		// Let’s not fail the daemon here.
+		logger.Errorf("Failed to load LINSTOR client: %v", err)
+		return errRetryNextTime
+	}
+
+	retryNextTime := false
+	for _, resourceGroup := range resourceGroups {
+		rg, err := linstor.Client.ResourceGroups.Get(context.TODO(), resourceGroup)
+		if err != nil {
+			logger.Errorf("Could not get LINSTOR resource group %s: %v", resourceGroup, err)
+			retryNextTime = true
+			continue
+		}
+
+		if rg.Props["DrbdOptions/Disk/rs-discard-granularity"] == "" {
+			err = linstor.Client.ResourceGroups.Modify(context.TODO(), resourceGroup, linstorClient.ResourceGroupModify{
+				OverrideProps: map[string]string{"DrbdOptions/Disk/rs-discard-granularity": "1048576"},
+			})
+			if err != nil {
+				logger.Errorf("Could not set LINSTOR resource group %s property: %v", resourceGroup, err)
+				retryNextTime = true
+			}
+		}
+	}
+
+	if retryNextTime {
+		return errRetryNextTime
+	}
+
+	return nil
+}
+
+// patchAuthorizationOpenFGAConfigKeys migrates the OpenFGA server configuration
+// keys from the legacy `openfga.*` names to the general `authorization.openfga.*`
+// namespace. Existing values are copied over and the old keys are removed so
+// that OpenFGA authorization keeps working seamlessly across the upgrade.
+func patchAuthorizationOpenFGAConfigKeys(_ string, d *Daemon) error {
+	// Mapping of the legacy key to its replacement under authorization.*.
+	renamedKeys := map[string]string{
+		"openfga.api.url":   "authorization.openfga.api.url",
+		"openfga.api.token": "authorization.openfga.api.token",
+		"openfga.store.id":  "authorization.openfga.store.id",
+	}
+
+	return d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Read the raw cluster config, bypassing schema validation so that the
+		// now-removed legacy keys are still visible.
+		config, err := tx.Config(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed getting cluster config: %w", err)
+		}
+
+		changes := map[string]string{}
+		for oldKey, newKey := range renamedKeys {
+			value, ok := config[oldKey]
+			if !ok {
+				continue
+			}
+
+			// Only carry over the value if the new key hasn't already been set.
+			if value != "" && config[newKey] == "" {
+				changes[newKey] = value
+			}
+
+			// Clear the legacy key (an empty value deletes it).
+			changes[oldKey] = ""
+		}
+
+		if len(changes) == 0 {
+			return nil
+		}
+
+		err = tx.UpdateClusterConfig(changes)
+		if err != nil {
+			return fmt.Errorf("Failed updating cluster config: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// patchStorageCephObjectEndpointCert converts cephobject.radosgw.endpoint_cert_file into cephobject.radosgw.endpoint_cert.
+func patchStorageCephObjectEndpointCert(_ string, d *Daemon) error {
+	return d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		pools, _, err := tx.GetStoragePools(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("Failed getting storage pools: %w", err)
+		}
+
+		for _, pool := range pools {
+			if pool.Driver != "cephobject" {
+				continue
+			}
+
+			certFilePath := pool.Config["cephobject.radosgw.endpoint_cert_file"]
+			if certFilePath == "" {
+				continue
+			}
+
+			// Only carry over the value if the new key hasn't already been set.
+			if pool.Config["cephobject.radosgw.endpoint_cert"] == "" {
+				cert, err := os.ReadFile(certFilePath)
+				if err != nil {
+					return fmt.Errorf("Failed reading %q for storage pool %q: %w", certFilePath, pool.Name, err)
+				}
+
+				pool.Config["cephobject.radosgw.endpoint_cert"] = string(cert)
+			}
+
+			delete(pool.Config, "cephobject.radosgw.endpoint_cert_file")
+
+			err = tx.UpdateStoragePool(ctx, pool.Name, pool.Description, pool.Config)
+			if err != nil {
+				return fmt.Errorf("Failed updating storage pool %q: %w", pool.Name, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// patchAuthorizationClientRoutesFromDriver seeds authorization.client.* config
+// from the current authorizer class, so an upgrade keeps enforcing the same driver.
+func patchAuthorizationClientRoutesFromDriver(_ string, d *Daemon) error {
+	return d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		config, err := tx.Config(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed getting cluster config: %w", err)
+		}
+
+		// If any explicit route is already set, the routing table has been
+		// configured directly; leave it untouched.
+		for _, class := range []string{"default", "unix", "tls", "tls-restricted", "oidc"} {
+			if config["authorization.client."+class] != "" {
+				return nil
+			}
+		}
+
+		// Determine the implicitly selected driver, matching the legacy startup
+		// precedence: scriptlet over OpenFGA over the default (TLS) driver.
+		var changes map[string]string
+		switch {
+		case config["authorization.scriptlet"] != "":
+			changes = map[string]string{
+				"authorization.client.tls":            auth.DriverScriptlet,
+				"authorization.client.tls-restricted": auth.DriverScriptlet,
+				"authorization.client.oidc":           auth.DriverScriptlet,
+			}
+
+		case config["authorization.openfga.api.url"] != "" && config["authorization.openfga.api.token"] != "" && config["authorization.openfga.store.id"] != "":
+			changes = map[string]string{
+				"authorization.client.oidc": auth.DriverOpenFGA,
+			}
+		}
+
+		err = tx.UpdateClusterConfig(changes)
+		if err != nil {
+			return fmt.Errorf("Failed updating cluster config: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// patchNetworkOVNL2ProxyARPProxy converts the DNAT_AND_SNAT rules used to publish addresses on OVN
+// uplink networks with l2proxy ingress mode into arp_proxy entries on the external switch router port.
+func patchNetworkOVNL2ProxyARPProxy(_ string, d *Daemon) error {
+	s := d.State()
+
+	// Only apply patch on leader.
+	var err error
+	var localConfig *node.Config
+	isLeader := false
+
+	err = d.db.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
+		localConfig, err = node.ConfigLoad(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	leaderAddress, err := s.Cluster.LeaderAddress()
+	if err != nil {
+		// If we're not clustered, we're the leader.
+		if !errors.Is(err, membership.ErrNodeIsNotClustered) {
+			return err
+		}
+
+		isLeader = true
+	} else if localConfig.ClusterAddress() == leaderAddress {
+		isLeader = true
+	}
+
+	if !isLeader {
+		return nil
+	}
+
+	// Get all networks.
+	var networks map[string]map[int64]api.Network
+
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		networks, err = tx.GetCreatedNetworks(ctx)
+
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	for projectName, projectNetworks := range networks {
+		for networkID, netInfo := range projectNetworks {
+			if netInfo.Type != "ovn" {
+				continue
+			}
+
+			// Check that OVN is available.
+			ovnnb, _, err := s.OVN()
+			if err != nil {
+				logger.Errorf("Failed to connect to OVN: %v", err)
+				return errRetryNextTime
+			}
+
+			networkPrefix := acl.OVNNetworkPrefix(networkID)
+			routerName := ovn.OVNRouter(fmt.Sprintf("%s-lr", networkPrefix))
+			extSwitchRouterPortName := ovn.OVNSwitchPort(fmt.Sprintf("%s-ls-ext-lsp-router", networkPrefix))
+
+			// Get the identity DNAT_AND_SNAT rules used to publish addresses on the uplink.
+			natRules, err := ovnnb.GetLogicalRouterNATs(context.TODO(), routerName)
+			if err != nil {
+				if errors.Is(err, ovn.ErrNotFound) {
+					continue // Skip networks that don't exist on the OVN side.
+				}
+
+				return fmt.Errorf("Failed getting NAT rules for network %q in project %q: %w", netInfo.Name, projectName, err)
+			}
+
+			var identityIPs []net.IP
+			for _, natRule := range natRules {
+				if natRule.Type != "dnat_and_snat" || natRule.ExternalIP != natRule.LogicalIP {
+					continue
+				}
+
+				ip := net.ParseIP(natRule.ExternalIP)
+				if ip == nil {
+					continue
+				}
+
+				identityIPs = append(identityIPs, ip)
+			}
+
+			if len(identityIPs) == 0 {
+				continue
+			}
+
+			// Get the list of active instance ports.
+			activePorts, err := ovnnb.GetLogicalSwitchActivePorts(context.TODO(), acl.OVNIntSwitchName(networkID))
+			if err != nil {
+				return fmt.Errorf("Failed getting active ports for network %q in project %q: %w", netInfo.Name, projectName, err)
+			}
+
+			// Get the external routes of active NICs so their per-IP rules can be converted to subnets.
+			var routeIPNets []*net.IPNet
+			err = network.UsedByInstanceDevices(s, projectName, netInfo.Name, netInfo.Type, func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+				instancePortName := ovn.OVNSwitchPort(fmt.Sprintf("%s-instance-%s-%s", networkPrefix, inst.Config["volatile.uuid"], nicName))
+				_, found := activePorts[instancePortName]
+				if !found {
+					return nil // Skip NICs that aren't started.
+				}
+
+				for _, key := range []string{"ipv4.routes.external", "ipv6.routes.external"} {
+					for _, routeStr := range util.SplitNTrimSpace(nicConfig[key], ",", -1, true) {
+						_, routeIPNet, err := net.ParseCIDR(routeStr)
+						if err != nil {
+							continue
+						}
+
+						routeIPNets = append(routeIPNets, routeIPNet)
+					}
+				}
+
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+
+			// Build the proxy ARP/NDP entries.
+			var addIPNets []net.IPNet
+			for _, routeIPNet := range routeIPNets {
+				addIPNets = append(addIPNets, *routeIPNet)
+			}
+
+			for _, ip := range identityIPs {
+				covered := false
+				for _, routeIPNet := range routeIPNets {
+					if routeIPNet.Contains(ip) {
+						covered = true
+						break
+					}
+				}
+
+				if !covered {
+					addIPNets = append(addIPNets, network.IPToNet(ip))
+				}
+			}
+
+			// Add the proxy ARP/NDP entries before removing the NAT rules to avoid an advertisement gap.
+			err = ovnnb.UpdateLogicalSwitchPortARPProxy(context.TODO(), extSwitchRouterPortName, addIPNets, nil)
+			if err != nil {
+				return fmt.Errorf("Failed adding proxy ARP/NDP entries for network %q in project %q: %w", netInfo.Name, projectName, err)
+			}
+
+			err = ovnnb.DeleteLogicalRouterNAT(context.TODO(), routerName, "dnat_and_snat", false, identityIPs...)
+			if err != nil {
+				return fmt.Errorf("Failed deleting NAT rules for network %q in project %q: %w", netInfo.Name, projectName, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// patchNetworkOVNACLAddressSets regenerates the OVN ACL rules.
+func patchNetworkOVNACLAddressSets(_ string, d *Daemon) error {
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	s := d.State()
+
+	// Only apply patch on leader.
+	var err error
+	var localConfig *node.Config
+	isLeader := false
+
+	err = d.db.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
+		localConfig, err = node.ConfigLoad(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	leaderAddress, err := s.Cluster.LeaderAddress()
+	if err != nil {
+		// If we're not clustered, we're the leader.
+		if !errors.Is(err, membership.ErrNodeIsNotClustered) {
+			return err
+		}
+
+		isLeader = true
+	} else if localConfig.ClusterAddress() == leaderAddress {
+		isLeader = true
+	}
+
+	if !isLeader {
+		return nil
+	}
+
+	// Get all networks.
+	var networks map[string]map[int64]api.Network
+
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		networks, err = tx.GetCreatedNetworks(ctx)
+
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// Skip if there are no OVN networks.
+	hasOVN := false
+	for _, projectNetworks := range networks {
+		for _, netInfo := range projectNetworks {
+			if netInfo.Type == "ovn" {
+				hasOVN = true
+				break
+			}
+		}
+	}
+
+	if !hasOVN {
+		return nil
+	}
+
+	// Check that OVN is available.
+	ovnnb, _, err := s.OVN()
+	if err != nil {
+		logger.Errorf("Failed to connect to OVN: %v", err)
+		return errRetryNextTime
+	}
+
+	// Re-apply the ACL rules on all ACL port groups.
+	projectACLs := make(map[string][]dbCluster.NetworkACL)
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		projects, err := dbCluster.GetProjects(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading projects: %w", err)
+		}
+
+		for _, project := range projects {
+			networkACLs, err := dbCluster.GetNetworkACLs(ctx, tx.Tx(), dbCluster.NetworkACLFilter{Project: &project.Name})
+			if err != nil {
+				return err
+			}
+
+			projectACLs[project.Name] = networkACLs
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for projectName, networkACLs := range projectACLs {
+		aclNameIDs := make(map[string]int64, len(networkACLs))
+		for _, networkACL := range networkACLs {
+			aclNameIDs[networkACL.Name] = int64(networkACL.ID)
+		}
+
+		for _, networkACL := range networkACLs {
+			// Get networks using this ACL directly or via a NIC.
+			aclNets := map[string]acl.NetworkACLUsage{}
+			err = acl.NetworkUsage(s, projectName, []string{networkACL.Name}, aclNets)
+			if err != nil {
+				return fmt.Errorf("Failed getting ACL network usage: %w", err)
+			}
+
+			aclOVNNets := map[string]acl.NetworkACLUsage{}
+			for k, v := range aclNets {
+				if v.Type != "ovn" {
+					continue
+				}
+
+				aclOVNNets[k] = v
+			}
+
+			if len(aclOVNNets) < 1 {
+				continue
+			}
+
+			cleanup, err := acl.OVNEnsureACLs(s, logger.AddContext(logger.Ctx{}), ovnnb, projectName, aclNameIDs, aclOVNNets, []string{networkACL.Name}, true)
+			if err != nil {
+				return fmt.Errorf("Failed ensuring ACL %q is configured in OVN: %w", networkACL.Name, err)
+			}
+
+			reverter.Add(cleanup)
+		}
+	}
+
+	reverter.Success()
+	return nil
+}
+
+// patchStorageLvmclusterExclusiveInstanceLocks switches the lvmcluster storage locks of running VMs to exclusive.
+func patchStorageLvmclusterExclusiveInstanceLocks(_ string, d *Daemon) error {
+	s := d.State()
+
+	instances, err := instance.LoadNodeAll(s, instancetype.VM)
+	if err != nil {
+		return fmt.Errorf("Failed loading local instances: %w", err)
+	}
+
+	failed := false
+	for _, inst := range instances {
+		if !inst.IsRunning() {
+			continue
+		}
+
+		pool, err := storagePools.LoadByInstance(s, inst)
+		if err != nil {
+			logger.Warn("Failed loading instance storage pool", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+			failed = true
+			continue
+		}
+
+		// Dependent disks may be on lvmcluster even when the root disk isn't.
+		err = pool.SetInstanceAccessMode(inst, storageDrivers.VolumeAccessModeExclusive, nil)
+		if err != nil {
+			logger.Warn("Failed switching storage locks to exclusive", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+			failed = true
+		}
+	}
+
+	// Retry on the next start for the instances that failed.
+	if failed {
+		return errRetryNextTime
+	}
+
 	return nil
 }
 

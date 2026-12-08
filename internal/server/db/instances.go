@@ -7,18 +7,20 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/api"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // InstanceArgs is a value object holding all db-related details about an instance.
@@ -111,9 +113,21 @@ SELECT nodes.id, nodes.address
 		return "", err
 	}
 
-	defer func() { _ = rows.Close() }()
+	defer logger.WarnOnError(rows.Close, "Failed to close rows")
 
 	if !rows.Next() {
+		_ = rows.Close()
+
+		// Report a missing project rather than a missing instance.
+		_, err := cluster.GetProject(ctx, c.tx, project)
+		if err != nil {
+			if api.StatusErrorCheck(err) {
+				return "", err
+			}
+
+			return "", fmt.Errorf("Failed loading project %q: %w", project, err)
+		}
+
 		return "", api.StatusErrorf(http.StatusNotFound, "Instance not found")
 	}
 
@@ -150,8 +164,15 @@ type Instance struct {
 // GetInstancesByMemberAddress returns the instances associated to each cluster member address.
 // The member address of instances running on the local member is set to the empty string, to distinguish it from
 // remote nodes. Instances whose member is down are added to the special address "0.0.0.0".
-func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThreshold time.Duration, projects []string) (map[string][]Instance, error) {
-	args := make([]any, 0, 2) // Expect up to 2 filters.
+// If localOnly is set, only instances on the local member are returned.
+// If nameLike is set, only instances whose name matches that SQL LIKE pattern (backslash escaped) are returned.
+func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThreshold time.Duration, projects []string, localOnly bool, nameLike string) (map[string][]Instance, error) {
+	refTime, err := c.heartbeatRefTime(ctx, offlineThreshold)
+	if err != nil {
+		return nil, err
+	}
+
+	args := make([]any, 0, len(projects)+2)
 	var q strings.Builder
 
 	q.WriteString(`SELECT
@@ -164,9 +185,19 @@ func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThre
 	`)
 
 	// Project filter.
-	q.WriteString(fmt.Sprintf("WHERE projects.name IN %s", query.Params(len(projects))))
+	fmt.Fprintf(&q, "WHERE projects.name IN %s", query.Params(len(projects)))
 	for _, project := range projects {
 		args = append(args, project)
+	}
+
+	if localOnly {
+		q.WriteString(" AND instances.node_id = ?")
+		args = append(args, c.nodeID)
+	}
+
+	if nameLike != "" {
+		q.WriteString(" AND instances.name LIKE ? ESCAPE '\\'")
+		args = append(args, nameLike)
 	}
 
 	q.WriteString(" ORDER BY instances.id")
@@ -176,7 +207,7 @@ func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThre
 		return nil, err
 	}
 
-	defer func() { _ = rows.Close() }()
+	defer logger.WarnOnError(rows.Close, "Failed to close rows")
 
 	memberAddressInstances := make(map[string][]Instance)
 
@@ -192,7 +223,7 @@ func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThre
 
 		if memberID == c.nodeID {
 			memberAddress = ""
-		} else if nodeIsOffline(offlineThreshold, memberHeartbeat) {
+		} else if nodeIsOffline(offlineThreshold, memberHeartbeat, refTime) {
 			memberAddress = "0.0.0.0"
 		}
 
@@ -205,6 +236,64 @@ func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThre
 	}
 
 	return memberAddressInstances, nil
+}
+
+// GetNICConflictCandidateIDs returns the IDs of instances on the given member that may conflict with a NIC
+// using the supplied instance name, MAC address or static addresses, either directly or through a profile.
+// The supplied values must be lower case.
+func (c *ClusterTx) GetNICConflictCandidateIDs(ctx context.Context, member string, name string, hwaddr string, addresses []string) ([]int, error) {
+	conditions := []string{}
+	args := []any{member}
+
+	if name != "" {
+		conditions = append(conditions, "lower(instances.name) = lower(?)")
+		args = append(args, name)
+	}
+
+	if hwaddr != "" {
+		conditions = append(conditions, "EXISTS (SELECT 1 FROM instances_config WHERE instances_config.instance_id = instances.id AND instances_config.key LIKE 'volatile.%.hwaddr' AND lower(instances_config.value) = ?)")
+		args = append(args, hwaddr)
+	}
+
+	deviceCondition := func(table string) (string, []any) {
+		parts := []string{}
+		partArgs := []any{}
+
+		if hwaddr != "" {
+			parts = append(parts, fmt.Sprintf("(%s.key = 'hwaddr' AND lower(%s.value) = ?)", table, table))
+			partArgs = append(partArgs, hwaddr)
+		}
+
+		if len(addresses) > 0 {
+			params := query.Params(len(addresses))
+			parts = append(parts, fmt.Sprintf("(%s.key IN ('ipv4.address', 'ipv6.address') AND (lower(%s.value) IN %s OR lower(substr(%s.value, 1, instr(%s.value, '/') - 1)) IN %s))", table, table, params, table, table, params))
+			for range 2 {
+				for _, address := range addresses {
+					partArgs = append(partArgs, address)
+				}
+			}
+		}
+
+		return strings.Join(parts, " OR "), partArgs
+	}
+
+	if hwaddr != "" || len(addresses) > 0 {
+		condition, conditionArgs := deviceCondition("instances_devices_config")
+		conditions = append(conditions, "EXISTS (SELECT 1 FROM instances_devices JOIN instances_devices_config ON instances_devices_config.instance_device_id = instances_devices.id WHERE instances_devices.instance_id = instances.id AND ("+condition+"))")
+		args = append(args, conditionArgs...)
+
+		condition, conditionArgs = deviceCondition("profiles_devices_config")
+		conditions = append(conditions, "EXISTS (SELECT 1 FROM instances_profiles JOIN profiles_devices ON profiles_devices.profile_id = instances_profiles.profile_id JOIN profiles_devices_config ON profiles_devices_config.profile_device_id = profiles_devices.id WHERE instances_profiles.instance_id = instances.id AND ("+condition+"))")
+		args = append(args, conditionArgs...)
+	}
+
+	if len(conditions) == 0 {
+		return nil, nil
+	}
+
+	stmt := "SELECT instances.id FROM instances JOIN nodes ON nodes.id = instances.node_id WHERE nodes.name = ? AND (" + strings.Join(conditions, " OR ") + ")"
+
+	return query.SelectIntegers(ctx, c.tx, stmt, args...)
 }
 
 // ErrInstanceListStop used as return value from InstanceList's instanceFunc when prematurely stopping the search.
@@ -292,71 +381,36 @@ func (c *ClusterTx) InstanceList(ctx context.Context, instanceFunc func(inst Ins
 func (c *ClusterTx) instanceConfigFill(ctx context.Context, snapshotsMode bool, instanceArgs *map[int]InstanceArgs) error {
 	instances := *instanceArgs
 
-	// Don't use query parameters for the IN statement to workaround an issue in Dqlite (apparently)
-	// that means that >255 query parameters causes partial result sets. See #10705
-	// This is safe as the inputs are ints.
-	var q strings.Builder
-
+	parentTablePrefix := "instances"
+	parentColumnPrefix := "instance"
 	if snapshotsMode {
-		q.WriteString(`SELECT
-			instance_snapshot_id,
-			key,
-			value
-		FROM instances_snapshots_config
-		WHERE instance_snapshot_id IN (`)
-	} else {
-		q.WriteString(`SELECT
-			instance_id,
-			key,
-			value
-		FROM instances_config
-		WHERE instance_id IN (`)
+		parentTablePrefix = "instances_snapshots"
+		parentColumnPrefix = "instance_snapshot"
 	}
 
-	q.Grow(len(instances) * 2) // We know the minimum length of the separators and integers.
-
-	first := true
+	instanceIDs := make([]int, 0, len(instances))
 	for instanceID := range instances {
-		if !first {
-			q.WriteString(",")
-		}
-
-		first = false
-
-		q.WriteString(fmt.Sprintf("%d", instanceID))
+		instanceIDs = append(instanceIDs, instanceID)
 	}
 
-	q.WriteString(`)`)
+	sort.Ints(instanceIDs)
 
-	return query.Scan(ctx, c.Tx(), q.String(), func(scan func(dest ...any) error) error {
-		var instanceID int
-		var key, value string
+	configs, err := cluster.GetConfig(ctx, c.Tx(), parentTablePrefix, parentColumnPrefix, cluster.ConfigFilter{ReferenceID: instanceIDs})
+	if err != nil {
+		return err
+	}
 
-		err := scan(&instanceID, &key, &value)
-		if err != nil {
-			return err
+	// Walk the instances rather than the rows so one without config gets an empty map.
+	for instanceID, inst := range instances {
+		inst.Config = configs[instanceID]
+		if inst.Config == nil {
+			inst.Config = map[string]string{}
 		}
 
-		_, found := instances[instanceID]
-		if !found {
-			return fmt.Errorf("Failed loading instance config, referenced instance %d not loaded", instanceID)
-		}
+		instances[instanceID] = inst
+	}
 
-		if instances[instanceID].Config == nil {
-			inst := instances[instanceID]
-			inst.Config = make(map[string]string)
-			instances[instanceID] = inst
-		}
-
-		_, found = instances[instanceID].Config[key]
-		if found {
-			return fmt.Errorf("Duplicate config row found for key %q for instance ID %d", key, instanceID)
-		}
-
-		instances[instanceID].Config[key] = value
-
-		return nil
-	})
+	return nil
 }
 
 // instanceDevicesFill loads the device config for all instances specified in a single query and then updates
@@ -364,89 +418,38 @@ func (c *ClusterTx) instanceConfigFill(ctx context.Context, snapshotsMode bool, 
 func (c *ClusterTx) instanceDevicesFill(ctx context.Context, snapshotsMode bool, instanceArgs *map[int]InstanceArgs) error {
 	instances := *instanceArgs
 
-	// Don't use query parameters for the IN statement to workaround an issue in Dqlite (apparently)
-	// that means that >255 query parameters causes partial result sets. See #10705
-	// This is safe as the inputs are ints.
-	var q strings.Builder
-
+	parentTablePrefix := "instances"
+	parentColumnPrefix := "instance"
 	if snapshotsMode {
-		q.WriteString(`
-		SELECT
-			instances_snapshots_devices.instance_snapshot_id AS instance_snapshot_id,
-			instances_snapshots_devices.name AS device_name,
-			instances_snapshots_devices.type AS device_type,
-			instances_snapshots_devices_config.key,
-			instances_snapshots_devices_config.value
-		FROM instances_snapshots_devices_config
-		JOIN instances_snapshots_devices ON instances_snapshots_devices.id = instances_snapshots_devices_config.instance_snapshot_device_id
-		WHERE instances_snapshots_devices.instance_snapshot_id IN (`)
-	} else {
-		q.WriteString(`
-		SELECT
-			instances_devices.instance_id AS instance_id,
-			instances_devices.name AS device_name,
-			instances_devices.type AS device_type,
-			instances_devices_config.key,
-			instances_devices_config.value
-		FROM instances_devices_config
-		JOIN instances_devices ON instances_devices.id = instances_devices_config.instance_device_id
-		WHERE instances_devices.instance_id IN (`)
+		parentTablePrefix = "instances_snapshots"
+		parentColumnPrefix = "instance_snapshot"
 	}
 
-	q.Grow(len(instances) * 2) // We know the minimum length of the separators and integers.
-
-	first := true
+	instanceIDs := make([]int, 0, len(instances))
 	for instanceID := range instances {
-		if !first {
-			q.WriteString(",")
-		}
-
-		first = false
-
-		q.WriteString(fmt.Sprintf("%d", instanceID))
+		instanceIDs = append(instanceIDs, instanceID)
 	}
 
-	q.WriteString(`)`)
+	sort.Ints(instanceIDs)
 
-	return query.Scan(ctx, c.Tx(), q.String(), func(scan func(dest ...any) error) error {
-		var instanceID int
-		var deviceType cluster.DeviceType
-		var deviceName, key, value string
+	devices, err := cluster.GetDevices(ctx, c.Tx(), parentTablePrefix, parentColumnPrefix, cluster.DeviceFilter{ReferenceID: instanceIDs})
+	if err != nil {
+		return err
+	}
 
-		err := scan(&instanceID, &deviceName, &deviceType, &key, &value)
-		if err != nil {
-			return err
+	for instanceID, instanceDevices := range devices {
+		inst := instances[instanceID]
+		inst.Devices = make(deviceConfig.Devices, len(instanceDevices))
+		for _, device := range instanceDevices {
+			newDevice := deviceConfig.Device{"type": device.Type.String()}
+			maps.Copy(newDevice, device.Config)
+			inst.Devices[device.Name] = newDevice
 		}
 
-		_, found := instances[instanceID]
-		if !found {
-			return fmt.Errorf("Failed loading instance device, referenced instance %d not loaded", instanceID)
-		}
+		instances[instanceID] = inst
+	}
 
-		if instances[instanceID].Devices == nil {
-			inst := instances[instanceID]
-			inst.Devices = make(deviceConfig.Devices)
-			instances[instanceID] = inst
-		}
-
-		_, found = instances[instanceID].Devices[deviceName]
-		if !found {
-			instances[instanceID].Devices[deviceName] = deviceConfig.Device{
-				"type": deviceType.String(), // Map instances_devices type to config field.
-			}
-		}
-
-		_, found = instances[instanceID].Devices[deviceName][key]
-		if found && key != "type" {
-			// For legacy reasons the type value is in both the instances_devices and
-			// instances_devices_config tables. We use the one from the instances_devices.
-			return fmt.Errorf("Duplicate device row found for device %q key %q for instance ID %d", deviceName, key, instanceID)
-		}
-
-		instances[instanceID].Devices[deviceName][key] = value
-
-		return nil
-	})
+	return nil
 }
 
 // instanceProfiles loads the profile IDs to apply to an instance (in the application order) for all
@@ -455,7 +458,7 @@ func (c *ClusterTx) instanceProfilesFill(ctx context.Context, snapshotsMode bool
 	instances := *instanceArgs
 
 	// Get profiles referenced by instances.
-	// Don't use query parameters for the IN statement to workaround an issue in Dqlite (apparently)
+	// Don't use query parameters for the IN statement to workaround an issue in Cowsql (apparently)
 	// that means that >255 query parameters causes partial result sets. See #10705
 	// This is safe as the inputs are ints.
 	var q strings.Builder
@@ -487,7 +490,7 @@ func (c *ClusterTx) instanceProfilesFill(ctx context.Context, snapshotsMode bool
 
 		first = false
 
-		q.WriteString(fmt.Sprintf("%d", instanceID))
+		fmt.Fprintf(&q, "%d", instanceID)
 	}
 
 	q.WriteString(`)
@@ -519,36 +522,41 @@ func (c *ClusterTx) instanceProfilesFill(ctx context.Context, snapshotsMode bool
 		return err
 	}
 
-	// Get all profiles.
-	profiles, err := cluster.GetProfiles(context.TODO(), c.Tx())
-	if err != nil {
-		return fmt.Errorf("Failed loading profiles: %w", err)
-	}
-
-	// Get all the profile configs.
-	profileConfigs, err := cluster.GetAllProfileConfigs(context.TODO(), c.Tx())
-	if err != nil {
-		return fmt.Errorf("Failed loading profile configs: %w", err)
-	}
-
-	// Get all the profile devices.
-	profileDevices, err := cluster.GetAllProfileDevices(context.TODO(), c.Tx())
-	if err != nil {
-		return fmt.Errorf("Failed loading profile devices: %w", err)
-	}
-
-	// Populate profilesByID map entry for referenced profiles.
-	// This way we only call ToAPI() on the profiles actually referenced by the instances in
-	// the list, which can reduce the number of queries run.
-	for _, profile := range profiles {
-		_, ok := profilesByID[profile.ID]
-		if !ok {
-			continue
+	if len(profilesByID) > 0 {
+		// Get all profiles.
+		profiles, err := cluster.GetProfiles(ctx, c.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed loading profiles: %w", err)
 		}
 
-		profilesByID[profile.ID], err = profile.ToAPI(context.TODO(), c.tx, profileConfigs, profileDevices)
+		// Only keep the profiles that are actually referenced by the instances in the list.
+		referencedProfiles := make([]cluster.Profile, 0, len(profilesByID))
+		for _, profile := range profiles {
+			_, ok := profilesByID[profile.ID]
+			if !ok {
+				continue
+			}
+
+			referencedProfiles = append(referencedProfiles, profile)
+		}
+
+		// Get the configs of the referenced profiles.
+		profileConfigs, err := cluster.GetReferencedProfileConfigs(ctx, c.Tx(), referencedProfiles)
 		if err != nil {
-			return err
+			return fmt.Errorf("Failed loading profile configs: %w", err)
+		}
+
+		// Get the devices of the referenced profiles.
+		profileDevices, err := cluster.GetReferencedProfileDevices(ctx, c.Tx(), referencedProfiles)
+		if err != nil {
+			return fmt.Errorf("Failed loading profile devices: %w", err)
+		}
+
+		for _, profile := range referencedProfiles {
+			profilesByID[profile.ID], err = profile.ToAPI(ctx, c.tx, profileConfigs, profileDevices)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -663,6 +671,12 @@ func (c *ClusterTx) UpdateInstanceNode(ctx context.Context, project string, oldN
 		return fmt.Errorf("Unexpected number of updated rows in instances table: %d", n)
 	}
 
+	// Move the instance's warnings along, replacing any stale ones the target still has for it.
+	_, err = c.tx.Exec("UPDATE OR REPLACE warnings SET node_id=? WHERE entity_type_code=? AND entity_id=?", member.ID, cluster.TypeInstance, instanceID)
+	if err != nil {
+		return fmt.Errorf("Failed to update instance warnings member ID: %w", err)
+	}
+
 	// No need to update storage_volumes if the name is identical
 	if newName == oldName {
 		return nil
@@ -729,7 +743,7 @@ func (c *ClusterTx) configUpdate(id int, values map[string]string, insertSQL, de
 
 	// Insert/update keys
 	if len(changes) > 0 {
-		query := insertSQL
+		q := insertSQL
 		exprs := []string{}
 		params := []any{}
 		for key, value := range changes {
@@ -737,8 +751,8 @@ func (c *ClusterTx) configUpdate(id int, values map[string]string, insertSQL, de
 			params = append(params, []any{id, key, value}...)
 		}
 
-		query += strings.Join(exprs, ",")
-		_, err := c.tx.Exec(query, params...)
+		q += strings.Join(exprs, ",")
+		_, err := c.tx.Exec(q, params...)
 		if err != nil {
 			return err
 		}
@@ -746,14 +760,14 @@ func (c *ClusterTx) configUpdate(id int, values map[string]string, insertSQL, de
 
 	// Delete keys
 	if len(deletes) > 0 {
-		query := fmt.Sprintf(deleteSQL, query.Params(len(deletes)))
+		q := fmt.Sprintf(deleteSQL, query.Params(len(deletes)))
 		params := []any{}
 		for _, key := range deletes {
 			params = append(params, key)
 		}
 
 		params = append(params, id)
-		_, err := c.tx.Exec(query, params...)
+		_, err := c.tx.Exec(q, params...)
 		if err != nil {
 			return err
 		}
@@ -858,7 +872,7 @@ func (c *ClusterTx) GetInstancePool(ctx context.Context, projectName string, ins
 	// unique, and their storage volumes carry the same name, their storage
 	// volumes are unique too.
 	poolName := ""
-	query := fmt.Sprintf(`
+	q := fmt.Sprintf(`
 SELECT storage_pools.name FROM storage_pools
   JOIN storage_volumes_all ON storage_pools.id=storage_volumes_all.storage_pool_id
   JOIN instances ON instances.name=storage_volumes_all.name
@@ -875,7 +889,7 @@ SELECT storage_pools.name FROM storage_pools
 		inargs = append(inargs, driver)
 	}
 
-	err := c.tx.QueryRowContext(ctx, query, inargs...).Scan(outargs...)
+	err := c.tx.QueryRowContext(ctx, q, inargs...).Scan(outargs...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", api.StatusErrorf(http.StatusNotFound, "Instance storage pool not found")
@@ -1014,10 +1028,14 @@ ORDER BY instances_snapshots.creation_date, instances_snapshots.id
 		return 0
 	}
 
-	max := 0
+	maxIndex := 0
 
 	for _, r := range results {
-		snapOnlyName := r[0].(string)
+		snapOnlyName, ok := r[0].(string)
+		if !ok {
+			continue
+		}
+
 		fields := strings.SplitN(pattern, "%d", 2)
 
 		var num int
@@ -1026,12 +1044,12 @@ ORDER BY instances_snapshots.creation_date, instances_snapshots.id
 			continue
 		}
 
-		if num >= max {
-			max = num + 1
+		if num >= maxIndex {
+			maxIndex = num + 1
 		}
 	}
 
-	return max
+	return maxIndex
 }
 
 // DeleteReadyStateFromLocalInstances deletes the volatile.last_state.ready config key
@@ -1056,13 +1074,13 @@ WHERE instances_config.id IN (
 
 // CreateInstanceConfig inserts a new config for the instance with the given ID.
 func CreateInstanceConfig(ctx context.Context, tx *sql.Tx, id int, config map[string]string) error {
-	sql := "INSERT INTO instances_config (instance_id, key, value) values (?, ?, ?)"
+	stmt := "INSERT INTO instances_config (instance_id, key, value) values (?, ?, ?)"
 	for k, v := range config {
 		if v == "" {
 			continue
 		}
 
-		_, err := tx.ExecContext(ctx, sql, id, k, v)
+		_, err := tx.ExecContext(ctx, stmt, id, k, v)
 		if err != nil {
 			return fmt.Errorf("Error adding configuration item %q = %q to instance %d: %w", k, v, id, err)
 		}

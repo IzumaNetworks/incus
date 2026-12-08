@@ -8,8 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 
-	internalIO "github.com/lxc/incus/v6/internal/io"
-	"github.com/lxc/incus/v6/shared/util"
+	internalIO "github.com/lxc/incus/v7/internal/io"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // FileMove tries to move a file by using os.Rename,
@@ -69,7 +70,7 @@ func FileCopy(source string, dest string) error {
 		return err
 	}
 
-	defer func() { _ = s.Close() }()
+	defer logger.WarnOnError(s.Close, "Failed to close source file")
 
 	d, err := os.Create(dest)
 	if err != nil {
@@ -83,7 +84,7 @@ func FileCopy(source string, dest string) error {
 		}
 	}
 
-	_, err = io.Copy(d, s)
+	_, err = util.SafeCopy(d, s)
 	if err != nil {
 		return err
 	}
@@ -169,7 +170,7 @@ func PathIsEmpty(path string) (bool, error) {
 		return false, err
 	}
 
-	defer func() { _ = f.Close() }()
+	defer logger.WarnOnError(f.Close, "Failed to close file")
 
 	// read in ONLY one file
 	_, err = f.ReadDir(1)
@@ -182,6 +183,8 @@ func PathIsEmpty(path string) (bool, error) {
 	return false, err
 }
 
+// MkdirAllOwner ensures that directories path exists.
+// If directories in the path are missing - they will be created with specified permissions and owner.
 func MkdirAllOwner(path string, perm os.FileMode, uid int, gid int) error {
 	// This function is a slightly modified version of MkdirAll from the Go standard library.
 	// https://golang.org/src/os/path.go?s=488:535#L9
@@ -218,9 +221,9 @@ func MkdirAllOwner(path string, perm os.FileMode, uid int, gid int) error {
 	// Parent now exists; invoke Mkdir and use its result.
 	err = os.Mkdir(path, perm)
 
-	err_chown := os.Chown(path, uid, gid)
-	if err_chown != nil {
-		return err_chown
+	errChown := os.Chown(path, uid, gid)
+	if errChown != nil {
+		return errChown
 	}
 
 	if err != nil {

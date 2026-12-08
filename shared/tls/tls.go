@@ -12,15 +12,45 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // connectErrorPrefix used as prefix to error returned from RFC3493Dialer.
 const connectErrorPrefix = "Unable to connect to"
 
+// happyEyeballsDelay is the delay between starting connection attempts per RFC 8305.
+const happyEyeballsDelay = 250 * time.Millisecond
+
+// happyEyeballsTimeout is the overall timeout for the Happy Eyeballs algorithm.
+const happyEyeballsTimeout = 30 * time.Second
+
+// sortAddressesByFamily sorts addresses with IPv6 first (per RFC 8305 Happy Eyeballs).
+// Within each family, the original order is preserved.
+func sortAddressesByFamily(addrs []string) []string {
+	var ipv6Addrs, ipv4Addrs []string
+	for _, addr := range addrs {
+		ip := net.ParseIP(addr)
+		if ip == nil {
+			// If parsing fails, treat as IPv4
+			ipv4Addrs = append(ipv4Addrs, addr)
+			continue
+		}
+
+		if ip.To4() == nil {
+			ipv6Addrs = append(ipv6Addrs, addr)
+		} else {
+			ipv4Addrs = append(ipv4Addrs, addr)
+		}
+	}
+
+	// Return IPv6 addresses first, then IPv4
+	return append(ipv6Addrs, ipv4Addrs...)
+}
+
 // RFC3493Dialer connects to the specified server and returns the connection.
 // If the connection cannot be established then an error with the connectErrorPrefix is returned.
-func RFC3493Dialer(_ context.Context, network string, address string) (net.Conn, error) {
+// This implementation uses Happy Eyeballs (RFC 8305) to handle dual-stack environments efficiently.
+func RFC3493Dialer(ctx context.Context, network string, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -31,24 +61,111 @@ func RFC3493Dialer(_ context.Context, network string, address string) (net.Conn,
 		return nil, err
 	}
 
+	// Sort addresses with IPv6 first per RFC 8305
+	addrs = sortAddressesByFamily(addrs)
+
+	// Wrap the context so that returning cancels any dials still in flight.
+	_, hasDeadline := ctx.Deadline()
+
+	var cancel context.CancelFunc
+	if hasDeadline {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, happyEyeballsTimeout)
+	}
+
+	defer cancel()
+
+	type dialResult struct {
+		conn net.Conn
+		err  error
+		addr string
+	}
+
+	results := make(chan dialResult, len(addrs))
+	var pendingDials int
+
+	// closeRemaining discards the results of any dials still pending.
+	closeRemaining := func(pending int) {
+		go func() {
+			for range pending {
+				result := <-results
+				if result.conn != nil {
+					_ = result.conn.Close()
+				}
+			}
+		}()
+	}
+
+	// Use a dialer with the context for proper cancellation
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+	}
+
 	var errs []error
-	for _, a := range addrs {
-		c, err := net.DialTimeout(network, net.JoinHostPort(a, port), 10*time.Second)
-		if err != nil {
-			errs = append(errs, err)
-			continue
+
+	// Start connection attempts with staggered delays per RFC 8305
+	for i, addr := range addrs {
+		// Wait for the staggered delay before starting this attempt,
+		// but check if we already have a successful connection
+		if i > 0 {
+			select {
+			case result := <-results:
+				pendingDials--
+				if result.err == nil {
+					closeRemaining(pendingDials)
+					return configureConnection(result.conn)
+				}
+
+				// On failure, start the next attempt immediately
+				errs = append(errs, result.err)
+			case <-time.After(happyEyeballsDelay):
+				// Timeout elapsed, start next connection attempt
+			case <-ctx.Done():
+				closeRemaining(pendingDials)
+				return nil, fmt.Errorf("%s: %s (context cancelled)", connectErrorPrefix, address)
+			}
 		}
 
-		tc, ok := c.(*net.TCPConn)
-		if ok {
-			_ = tc.SetKeepAlive(true)
-			_ = tc.SetKeepAlivePeriod(3 * time.Second)
-		}
+		pendingDials++
+		go func(addr string) {
+			target := net.JoinHostPort(addr, port)
+			conn, err := dialer.DialContext(ctx, network, target)
+			results <- dialResult{conn: conn, err: err, addr: addr}
+		}(addr)
+	}
 
-		return c, nil
+	// Wait for the first successful connection, abandoning the others
+	for pendingDials > 0 {
+		select {
+		case result := <-results:
+			pendingDials--
+			if result.err != nil {
+				errs = append(errs, result.err)
+				continue
+			}
+
+			closeRemaining(pendingDials)
+			return configureConnection(result.conn)
+
+		case <-ctx.Done():
+			closeRemaining(pendingDials)
+			return nil, fmt.Errorf("%s: %s (context cancelled)", connectErrorPrefix, address)
+		}
 	}
 
 	return nil, fmt.Errorf("%s: %s (%v)", connectErrorPrefix, address, errs)
+}
+
+// configureConnection sets up TCP keep-alive on the connection.
+func configureConnection(c net.Conn) (net.Conn, error) {
+	tc, ok := c.(*net.TCPConn)
+	if ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(3 * time.Second)
+	}
+
+	return c, nil
 }
 
 // IsConnectionError returns true if the given error is due to the dialer not being able to connect to the target.

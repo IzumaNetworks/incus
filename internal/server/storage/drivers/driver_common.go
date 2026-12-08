@@ -11,18 +11,18 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type common struct {
@@ -35,13 +35,13 @@ type common struct {
 	patches     map[string]func() error
 }
 
-func (d *common) init(state *state.State, name string, config map[string]string, logger logger.Logger, volIDFunc func(volType VolumeType, volName string) (int64, error), commonRules *Validators) {
+func (d *common) init(s *state.State, name string, config map[string]string, log logger.Logger, volIDFunc func(volType VolumeType, volName string) (int64, error), commonRules *Validators) {
 	d.name = name
 	d.config = config
 	d.getVolID = volIDFunc
 	d.commonRules = commonRules
-	d.state = state
-	d.logger = logger
+	d.state = s
+	d.logger = log
 }
 
 // isRemote returns false indicating this driver does not use remote storage.
@@ -50,7 +50,7 @@ func (d *common) isRemote() bool {
 }
 
 // validatePool validates a pool config against common rules and optional driver specific rules.
-func (d *common) validatePool(config map[string]string, driverRules map[string]func(value string) error, volumeRules map[string]func(value string) error) error {
+func (d *common) validatePool(config map[string]string, driverRules map[string]func(value string) error, volumeRules map[string]func(value string) error, skip ...string) error {
 	checkedFields := map[string]struct{}{}
 
 	// Get rules common for all drivers.
@@ -75,6 +75,7 @@ func (d *common) validatePool(config map[string]string, driverRules map[string]f
 	}
 
 	// Look for any unchecked fields, as these are unknown fields and validation should fail.
+key:
 	for k := range config {
 		_, checked := checkedFields[k]
 		if checked {
@@ -84,6 +85,13 @@ func (d *common) validatePool(config map[string]string, driverRules map[string]f
 		// User keys are not validated.
 		if strings.HasPrefix(k, "user.") {
 			continue
+		}
+
+		// Skipped keys are not validated.
+		for _, skipped := range skip {
+			if strings.HasPrefix(k, skipped+".") {
+				continue key
+			}
 		}
 
 		return fmt.Errorf("Invalid option %q", k)
@@ -142,7 +150,7 @@ func (d *common) FillVolumeConfig(vol Volume) error {
 // This functions has a removeUnknownKeys option that if set to true will remove any unknown fields
 // (excluding those starting with "user.") which can be used when translating a volume config to a
 // different storage driver that has different options.
-func (d *common) validateVolume(vol Volume, driverRules map[string]func(value string) error, removeUnknownKeys bool) error {
+func (d *common) validateVolume(vol Volume, driverRules map[string]func(value string) error, removeUnknownKeys bool, skip ...string) error {
 	checkedFields := map[string]struct{}{}
 
 	// Get rules common for all drivers.
@@ -161,6 +169,7 @@ func (d *common) validateVolume(vol Volume, driverRules map[string]func(value st
 	}
 
 	// Look for any unchecked fields, as these are unknown fields and validation should fail.
+key:
 	for k := range vol.config {
 		_, checked := checkedFields[k]
 		if checked {
@@ -172,11 +181,18 @@ func (d *common) validateVolume(vol Volume, driverRules map[string]func(value st
 			continue
 		}
 
-		if removeUnknownKeys {
-			delete(vol.config, k)
-		} else {
+		// Skipped keys are not validated.
+		for _, skipped := range skip {
+			if strings.HasPrefix(k, skipped+".") {
+				continue key
+			}
+		}
+
+		if !removeUnknownKeys {
 			return fmt.Errorf("Invalid option for volume %q option %q", vol.name, k)
 		}
+
+		delete(vol.config, k)
 	}
 
 	// If volume type is not custom or bucket, don't allow "size" property.
@@ -189,22 +205,30 @@ func (d *common) validateVolume(vol Volume, driverRules map[string]func(value st
 		return errors.New("security.unmapped and security.shifted are mutually exclusive")
 	}
 
+	if util.IsTrue(vol.config["dependent"]) {
+		err := ValidateDependentConfigKey(vol.config)
+		if err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
-// MigrationType returns the type of transfer methods to be used when doing migrations between pools
+// updateVolume applies the common changes for all drivers of a volume configuration change.
+func (d *common) updateVolume(vol Volume, changedConfig map[string]string) error {
+	_, changed := changedConfig["dependent"]
+	if changed {
+		return errors.New("dependent cannot be changed")
+	}
+
+	return nil
+}
+
+// MigrationTypes returns the type of transfer methods to be used when doing migrations between pools
 // in preference order.
 func (d *common) MigrationTypes(contentType ContentType, refresh bool, copySnapshots bool, clusterMove bool, storageMove bool) []localMigration.Type {
 	var transportType migration.MigrationFSType
-	var rsyncFeatures []string
-
-	// Do not pass compression argument to rsync if the associated
-	// config key, that is rsync.compression, is set to false.
-	if util.IsFalse(d.Config()["rsync.compression"]) {
-		rsyncFeatures = []string{"xattrs", "delete", "bidirectional"}
-	} else {
-		rsyncFeatures = []string{"xattrs", "delete", "compress", "bidirectional"}
-	}
 
 	if IsContentBlock(contentType) {
 		transportType = migration.MigrationFSType_BLOCK_AND_RSYNC
@@ -215,7 +239,7 @@ func (d *common) MigrationTypes(contentType ContentType, refresh bool, copySnaps
 	return []localMigration.Type{
 		{
 			FSType:   transportType,
-			Features: rsyncFeatures,
+			Features: genericVFSMigrationFeatures(d.Config(), transportType),
 		},
 	}
 }
@@ -238,17 +262,14 @@ func (d *common) Config() map[string]string {
 // ApplyPatch looks for a suitable patch and runs it.
 func (d *common) ApplyPatch(name string) error {
 	if d.patches == nil {
-		return fmt.Errorf("The patch mechanism isn't implemented on pool %q", d.name)
+		// No pool specific patches.
+		return nil
 	}
 
 	// Locate the patch.
 	patch, ok := d.patches[name]
 	if !ok {
-		return fmt.Errorf("Patch %q isn't implemented on pool %q", name, d.name)
-	}
-
-	// Handle cases where a patch isn't needed.
-	if patch == nil {
+		// Patch doesn't have a pool-specific hook.
 		return nil
 	}
 
@@ -263,9 +284,14 @@ func (d *common) ApplyPatch(name string) error {
 // header where possible so that the backup header is where it is expected in case of any corruption with the
 // primary header.
 func (d *common) moveGPTAltHeader(devPath string) error {
+	return MoveGPTAltHeader(d.logger, devPath)
+}
+
+// MoveGPTAltHeader moves the GPT alternative header to the end of the disk device supplied.
+func MoveGPTAltHeader(l logger.Logger, devPath string) error {
 	path, err := exec.LookPath("sgdisk")
 	if err != nil {
-		d.logger.Warn("Skipped moving GPT alternative header to end of disk as sgdisk command not found", logger.Ctx{"dev": devPath})
+		l.Warn("Skipped moving GPT alternative header to end of disk as sgdisk command not found", logger.Ctx{"dev": devPath})
 		return nil
 	}
 
@@ -285,23 +311,26 @@ func (d *common) moveGPTAltHeader(devPath string) error {
 				return err
 			}
 
-			defer func() { _ = loopDeviceAutoDetach(devPath) }()
+			defer logger.WarnOnError(func() error { return loopDeviceAutoDetach(devPath) }, "Failed to detach loop device")
 		}
 	}
 
 	_, err = subprocess.RunCommand(path, "--move-second-header", devPath)
 	if err == nil {
-		d.logger.Debug("Moved GPT alternative header to end of disk", logger.Ctx{"dev": devPath})
+		l.Debug("Moved GPT alternative header to end of disk", logger.Ctx{"dev": devPath})
 		return nil
 	}
 
-	var runErr subprocess.RunError
-	if errors.As(err, &runErr) {
-		var exitError *exec.ExitError
-		if errors.As(runErr.Unwrap(), &exitError) {
+	runErr, ok := errors.AsType[subprocess.RunError](err)
+	if ok {
+		exitError, ok := errors.AsType[*exec.ExitError](runErr.Unwrap())
+		if ok {
 			// sgdisk manpage says exit status 3 means:
 			// "Non-GPT disk detected and no -g option, but operation requires a write action".
-			if exitError.ExitCode() == 3 {
+
+			// Exit status 2 means an error reading the partition table.
+			// This can happen on raw or MBR-only disk image.
+			if exitError.ExitCode() == 2 || exitError.ExitCode() == 3 {
 				return nil // Non-error as non-GPT disk specified.
 			}
 		}
@@ -316,7 +345,7 @@ func (d *common) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.O
 }
 
 // CreateVolumeFromBackup re-creates a volume from its exported state.
-func (d *common) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+func (d *common) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
 	return nil, nil, ErrNotSupported
 }
 
@@ -370,6 +399,11 @@ func (d *common) GetVolumeDiskPath(vol Volume) (string, error) {
 	return "", ErrNotSupported
 }
 
+// GetVolumeDiskSize returns the size in bytes of a block volume or snapshot without mounting it.
+func (d *common) GetVolumeDiskSize(vol Volume) (int64, error) {
+	return -1, ErrNotSupported
+}
+
 // ListVolumes returns a list of volumes in storage pool.
 func (d *common) ListVolumes() ([]Volume, error) {
 	return nil, ErrNotSupported
@@ -396,6 +430,16 @@ func (d *common) DelegateVolume(vol Volume, pid int) error {
 	return nil
 }
 
+// SetVolumeAccessMode switches the lock of an active volume to the given access mode.
+func (d *common) SetVolumeAccessMode(vol Volume, mode VolumeAccessMode) error {
+	return nil
+}
+
+// IsVolumeLocked checks whether a volume is locked by another cluster member.
+func (d *common) IsVolumeLocked(vol Volume) (bool, error) {
+	return false, nil
+}
+
 // RenameVolume renames the volume and all related filesystem entries.
 func (d *common) RenameVolume(vol Volume, newVolName string, op *operations.Operation) error {
 	return ErrNotSupported
@@ -407,7 +451,7 @@ func (d *common) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *
 }
 
 // BackupVolume creates an exported version of a volume.
-func (d *common) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
+func (d *common) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
 	return ErrNotSupported
 }
 
@@ -434,6 +478,11 @@ func (d *common) UnmountVolumeSnapshot(snapVol Volume, op *operations.Operation)
 // VolumeSnapshots returns a list of snapshots for the volume (in no particular order).
 func (d *common) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string, error) {
 	return nil, ErrNotSupported
+}
+
+// CanRestoreVolume checks whether a volume snapshot can be restored.
+func (d *common) CanRestoreVolume(vol Volume, snapshotName string) error {
+	return nil
 }
 
 // RestoreVolume resets a volume to its snapshotted state.
@@ -485,10 +534,26 @@ func (d *common) UpdateBucket(bucket Volume, changedConfig map[string]string) er
 	return ErrNotSupported
 }
 
+// bucketKeyValueRegex matches bucket key names and credentials, which may not start with a dash.
+var bucketKeyValueRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+/=._-]*$`)
+
 // ValidateBucketKey validates the supplied bucket key config.
 func (d *common) ValidateBucketKey(keyName string, creds S3Credentials, roleName string) error {
 	if keyName == "" {
 		return errors.New("Key name is required")
+	}
+
+	// The values end up on command lines, keep them to plain words.
+	if !bucketKeyValueRegex.MatchString(keyName) {
+		return errors.New("Invalid key name")
+	}
+
+	if creds.AccessKey != "" && !bucketKeyValueRegex.MatchString(creds.AccessKey) {
+		return errors.New("Invalid access key")
+	}
+
+	if creds.SecretKey != "" && !bucketKeyValueRegex.MatchString(creds.SecretKey) {
+		return errors.New("Invalid secret key")
 	}
 
 	validRoles := []string{"admin", "read-only"}
@@ -509,6 +574,7 @@ func (d *common) UpdateBucketKey(bucket Volume, keyName string, creds S3Credenti
 	return nil, ErrNotSupported
 }
 
+// DeleteBucketKey deletes an existing bucket key.
 func (d *common) DeleteBucketKey(bucket Volume, keyName string, op *operations.Operation) error {
 	return nil
 }
@@ -518,7 +584,7 @@ func (d *common) DeleteBucketKey(bucket Volume, keyName string, op *operations.O
 func (d *common) roundVolumeBlockSizeBytes(vol Volume, sizeBytes int64) (int64, error) {
 	// QEMU requires image files to be in traditional storage block boundaries.
 	// We use 8k here to ensure our images are compatible with all of our backend drivers.
-	return roundAbove(MinBlockBoundary, sizeBytes), nil
+	return RoundAbove(MinBlockBoundary, sizeBytes), nil
 }
 
 func (d *common) isBlockBacked(vol Volume) bool {
@@ -553,7 +619,22 @@ func (d *common) filesystemFreeze(path string) (func() error, error) {
 	return unfreezeFS, nil
 }
 
-// CacheVolumeSnapshots causes snapshot data to be cached for later use (for bulk queries).
-func (d *common) CacheVolumeSnapshots(vol Volume) error {
-	return nil
+// GetQcow2BackingFilePath generates the backing file path for the specified volume.
+func (d *common) GetQcow2BackingFilePath(vol Volume) (string, error) {
+	return "", ErrNotSupported
+}
+
+// Qcow2DeletionCleanup performs post block-commit cleanup of qcow2 snapshot artifacts.
+func (d *common) Qcow2DeletionCleanup(vol Volume, childName string) error {
+	return ErrNotSupported
+}
+
+// ActivateTask allows running a low-level task with the volume active.
+func (d *common) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+	return ErrNotSupported
+}
+
+// IsImageCloneSourceReady checks if the image clone source is ready.
+func (d *common) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	return false, ErrNotSupported
 }

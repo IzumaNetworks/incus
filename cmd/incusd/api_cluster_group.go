@@ -6,25 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
-	"github.com/gorilla/mux"
-
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	instanceDrivers "github.com/lxc/incus/v6/internal/server/instance/drivers"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var targetGroupPrefix = "@"
@@ -65,12 +64,16 @@ var clusterGroupCmd = APIEndpoint{
 //	    schema:
 //	      $ref: "#/definitions/ClusterGroupsPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterGroupsPost(d *Daemon, r *http.Request) response.Response {
@@ -175,13 +178,17 @@ func clusterGroupsPost(d *Daemon, r *http.Request) response.Response {
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/cluster/groups/server01",
-//                "/1.0/cluster/groups/server02"
-//              ]
+//            example:
+//              - /1.0/cluster/groups/server01
+//              - /1.0/cluster/groups/server02
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -218,8 +225,14 @@ func clusterGroupsPost(d *Daemon, r *http.Request) response.Response {
 //	          description: List of cluster groups
 //	          items:
 //	            $ref: "#/definitions/ClusterGroup"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterGroupsGet(d *Daemon, r *http.Request) response.Response {
@@ -287,6 +300,12 @@ func clusterGroupsGet(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster group name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Cluster group
@@ -308,14 +327,20 @@ func clusterGroupsGet(d *Daemon, r *http.Request) response.Response {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/ClusterGroup"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterGroupGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -347,6 +372,13 @@ func clusterGroupGet(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
+		apiGroup.UsedBy, err = clusterGroupUsedBy(ctx, tx, group)
+		if err != nil {
+			return err
+		}
+
+		apiGroup.UsedBy = project.FilterUsedBy(s.Authorizer, r, apiGroup.UsedBy)
+
 		return nil
 	})
 	if err != nil {
@@ -368,6 +400,11 @@ func clusterGroupGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster group name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: name
 //	    description: Cluster group rename request
@@ -375,18 +412,22 @@ func clusterGroupGet(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/ClusterGroupPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterGroupPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -416,6 +457,20 @@ func clusterGroupPost(d *Daemon, r *http.Request) response.Response {
 		_, err = dbCluster.GetClusterGroup(ctx, tx.Tx(), req.Name)
 		if err == nil {
 			return fmt.Errorf("Name %q already in use", req.Name)
+		}
+
+		currentGroup, err := dbCluster.GetClusterGroup(ctx, tx.Tx(), name)
+		if err != nil {
+			return err
+		}
+
+		usedBy, err := clusterGroupUsedBy(ctx, tx, currentGroup)
+		if err != nil {
+			return err
+		}
+
+		if len(usedBy) > 0 {
+			return errors.New("Cluster group is currently in use")
 		}
 
 		// Rename the cluster group.
@@ -449,6 +504,11 @@ func clusterGroupPost(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster group name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: cluster group
 //	    description: cluster group configuration
@@ -462,6 +522,10 @@ func clusterGroupPost(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -469,7 +533,7 @@ func clusterGroupPost(d *Daemon, r *http.Request) response.Response {
 func clusterGroupPut(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -563,6 +627,15 @@ func clusterGroupPut(d *Daemon, r *http.Request) response.Response {
 				// Note that members who only belong to this group will not be removed from it.
 				// That is because each member needs to belong to at least one group.
 				if len(groups) > 1 {
+					memberInstances, err := tx.GetClusterGroupMemberInstances(ctx, group, oldMember)
+					if err != nil {
+						return err
+					}
+
+					if len(memberInstances) > 0 {
+						return errors.New("Cluster group member is currently in use")
+					}
+
 					// Remove member from this group as it belongs to at least one other group.
 					err = tx.RemoveNodeFromClusterGroup(ctx, name, oldMember)
 					if err != nil {
@@ -611,6 +684,11 @@ func clusterGroupPut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster group name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: cluster group
 //	    description: cluster group configuration
@@ -624,6 +702,10 @@ func clusterGroupPut(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -631,7 +713,7 @@ func clusterGroupPut(d *Daemon, r *http.Request) response.Response {
 func clusterGroupPatch(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -733,7 +815,7 @@ func clusterGroupPatch(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		err = dbCluster.DeleteNodeClusterGroup(ctx, tx.Tx(), int(groupID))
+		err = dbCluster.DeleteNodeClusterGroups(ctx, tx.Tx(), int(groupID))
 		if err != nil {
 			return err
 		}
@@ -764,6 +846,15 @@ func clusterGroupPatch(d *Daemon, r *http.Request) response.Response {
 				// Cluster member cannot be removed from the group as it doesn't belong to any other.
 				if len(groups) == 1 {
 					return fmt.Errorf("Cannot remove %s from group as member needs to belong to at least one group", oldMember)
+				}
+
+				memberInstances, err := tx.GetClusterGroupMemberInstances(ctx, dbClusterGroup, oldMember)
+				if err != nil {
+					return err
+				}
+
+				if len(memberInstances) > 0 {
+					return errors.New("Cluster group member is currently in use")
 				}
 
 				// Remove member from this group as it belongs to at least one other group.
@@ -810,6 +901,12 @@ func clusterGroupPatch(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster group name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -817,12 +914,16 @@ func clusterGroupPatch(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterGroupDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -840,6 +941,21 @@ func clusterGroupDelete(d *Daemon, r *http.Request) response.Response {
 
 		if len(members) > 0 {
 			return errors.New("Only empty cluster groups can be removed")
+		}
+
+		// Get the cluster group.
+		group, err := dbCluster.GetClusterGroup(ctx, tx.Tx(), name)
+		if err != nil {
+			return err
+		}
+
+		usedBy, err := clusterGroupUsedBy(ctx, tx, group)
+		if err != nil {
+			return err
+		}
+
+		if len(usedBy) > 0 {
+			return errors.New("Cluster group is currently in use")
 		}
 
 		return dbCluster.DeleteClusterGroup(ctx, tx.Tx(), name)
@@ -940,4 +1056,50 @@ func clusterGroupFill(ctx context.Context, s *state.State, servers []string, req
 	}
 
 	return nil
+}
+
+// clusterGroupUsedBy returns URLs of all instances and projects using the specified cluster group.
+func clusterGroupUsedBy(ctx context.Context, tx *db.ClusterTx, clusterGroup *dbCluster.ClusterGroup) ([]string, error) {
+	usedBy := []string{}
+
+	instances, err := dbCluster.GetInstances(ctx, tx.Tx())
+	if err != nil {
+		return nil, err
+	}
+
+	// Check which instances are assigned to the specified cluster group.
+	for _, instance := range instances {
+		config, err := dbCluster.GetInstanceConfig(ctx, tx.Tx(), instance.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		group := config["volatile.cluster.group"]
+		if group != clusterGroup.Name {
+			continue
+		}
+
+		apiInstance := api.Instance{Name: instance.Name}
+		usedBy = append(usedBy, apiInstance.URL(version.APIVersion, instance.Project).String())
+	}
+
+	// Check which projects are using the specified cluster group.
+	projects, err := dbCluster.GetProjects(ctx, tx.Tx())
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading projects: %w", err)
+	}
+
+	for _, dbProject := range projects {
+		apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+		if err != nil {
+			return nil, err
+		}
+
+		projectClusterGroups := project.GetRestrictedClusterGroups(apiProject)
+		if slices.Contains(projectClusterGroups, clusterGroup.Name) {
+			usedBy = append(usedBy, apiProject.URL(version.APIVersion).String())
+		}
+	}
+
+	return usedBy, nil
 }

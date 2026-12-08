@@ -1,24 +1,30 @@
 package drivers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const (
@@ -37,6 +43,67 @@ const (
 	// zfsMaxVolBlocksize is a maximum value for volblocksize property.
 	zfsMaxVolBlocksize = 128 * 1024
 )
+
+// zfsDatasetFromDevice returns the dataset behind a zvol device.
+func zfsDatasetFromDevice(devPath string) (string, error) {
+	// Open the device.
+	r, err := os.OpenFile(devPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+
+	defer logger.WarnOnError(r.Close, "Failed to close file")
+
+	// Perform the BLKZNAME ioctl.
+	buf := [256]byte{}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(r.Fd()), linux.IoctlBlkZname, uintptr(unsafe.Pointer(&buf)))
+	if errno != 0 {
+		return "", errno
+	}
+
+	return string(bytes.Trim(buf[:], "\x00")), nil
+}
+
+// detachLoopDevices detaches the loop devices backed by zvols under the dataset or by removed zvols.
+func (d *zfs) detachLoopDevices(dataset string) error {
+	backingFiles, err := filepath.Glob("/sys/block/loop*/loop/backing_file")
+	if err != nil {
+		return err
+	}
+
+	for _, backingFile := range backingFiles {
+		// The loop device may have been detached in the meantime.
+		content, err := os.ReadFile(backingFile)
+		if err != nil {
+			continue
+		}
+
+		devPath := strings.TrimSpace(string(content))
+		if !strings.HasPrefix(devPath, "/dev/zd") {
+			continue
+		}
+
+		zvolDataset, err := zfsDatasetFromDevice(devPath)
+		if err != nil {
+			// A loop device on a removed zvol can never be used again.
+			if !errors.Is(err, unix.ENXIO) && !errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+		} else if zvolDataset != dataset && !strings.HasPrefix(zvolDataset, dataset+"/") {
+			continue
+		}
+
+		loopDevPath := "/dev/" + filepath.Base(filepath.Dir(filepath.Dir(backingFile)))
+		err = loopDeviceAutoDetach(loopDevPath)
+		if err != nil {
+			return err
+		}
+
+		d.logger.Warn("Detached stale loop device", logger.Ctx{"dev": loopDevPath, "backing": devPath, "dataset": zvolDataset})
+	}
+
+	return nil
+}
 
 func (d *zfs) dataset(vol Volume, deleted bool) string {
 	name, snapName, _ := api.GetParentAndSnapshotName(vol.name)
@@ -163,7 +230,7 @@ func (d *zfs) getClones(dataset string) ([]string, error) {
 	}
 
 	clones := []string{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == dataset || line == "" || line == "-" {
 			continue
@@ -183,7 +250,7 @@ func (d *zfs) getDatasets(dataset string, types string) ([]string, error) {
 	}
 
 	children := []string{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == dataset || line == "" {
 			continue
@@ -194,6 +261,31 @@ func (d *zfs) getDatasets(dataset string, types string) ([]string, error) {
 	}
 
 	return children, nil
+}
+
+// getSnapshotGUIDs returns a map of snapshot dataset name to guid for all snapshots of the dataset in a single call.
+func (d *zfs) getSnapshotGUIDs(dataset string) (map[string]string, error) {
+	out, err := subprocess.RunCommand("zfs", "get", "-H", "-p", "-r", "-o", "name,value", "-t", "snapshot", "guid", dataset)
+	if err != nil {
+		return nil, err
+	}
+
+	guids := map[string]string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+
+		guids[fields[0]] = fields[1]
+	}
+
+	return guids, nil
 }
 
 func (d *zfs) setDatasetProperties(dataset string, options ...string) error {
@@ -238,9 +330,14 @@ func (d *zfs) setBlocksize(vol Volume, size int64) error {
 }
 
 func (d *zfs) getDatasetProperty(dataset string, key string) (string, error) {
-	output, err := subprocess.RunCommand("zfs", "get", "-H", "-p", "-o", "value", key, dataset)
-	if err != nil {
-		return "", err
+	output, ok := d.getCachedProperty(dataset, key)
+	if !ok {
+		var err error
+
+		output, err = subprocess.RunCommand("zfs", "get", "-H", "-p", "-o", "value", key, dataset)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	return strings.TrimSpace(output), nil
@@ -254,7 +351,7 @@ func (d *zfs) getDatasetProperties(dataset string, keys ...string) (map[string]s
 
 	props := make(map[string]string, len(keys))
 
-	for _, row := range strings.Split(output, "\n") {
+	for row := range strings.SplitSeq(output, "\n") {
 		prop := strings.Split(row, "\t")
 
 		if len(prop) < 2 {
@@ -301,8 +398,8 @@ func (d *zfs) initialDatasets() []string {
 
 	// Iterate over the listed supported volume types.
 	for _, volType := range d.Info().VolumeTypes {
-		entries = append(entries, BaseDirectories[volType][0])
-		entries = append(entries, filepath.Join("deleted", BaseDirectories[volType][0]))
+		entries = append(entries, BaseDirectories[volType].Paths[0])
+		entries = append(entries, filepath.Join("deleted", BaseDirectories[volType].Paths[0]))
 	}
 
 	return entries
@@ -325,19 +422,15 @@ func (d *zfs) needsRecursion(dataset string) bool {
 }
 
 func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.VolumeSourceArgs, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTracker) error {
-	defer func() { _ = conn.Close() }()
+	defer logger.WarnOnError(conn.Close, "Failed to close connection")
 
 	// Assemble zfs send command.
 	args := []string{"send"}
 
 	// Check if nesting is required.
-	// We only want to use recursion (and possible raw) mode if required as it can interfere with ZFS encryption.
+	// We only want to use recursion (and possibly raw) mode if required as it can interfere with ZFS encryption.
 	if d.needsRecursion(dataset) {
-		args = append(args, "-R")
-
-		if zfsRaw {
-			args = append(args, "-w")
-		}
+		args = append(args, "-R", "-w")
 	}
 
 	if slices.Contains(volSrcArgs.MigrationType.Features, "compress") {
@@ -386,6 +479,33 @@ func (d *zfs) sendDataset(dataset string, parent string, volSrcArgs *migration.V
 	return nil
 }
 
+// checkReceivedDataset returns an error if the dataset's type doesn't match the content type the
+// volume was declared with. The type of a received dataset comes from the stream, which the
+// sender controls, as do any properties it carries. Removing the dataset is left to the
+// caller's revert, so that an existing volume is never destroyed here.
+func (d *zfs) checkReceivedDataset(vol Volume) error {
+	// A snapshot receive lands in the holding dataset, which is what carries the type.
+	dataset, _, _ := strings.Cut(d.dataset(vol, false), "@")
+
+	expected := "filesystem"
+	if IsContentBlock(vol.ContentType()) || d.isBlockBacked(vol) {
+		expected = "volume"
+	}
+
+	// Read the property directly, as the cache predates the receive.
+	output, err := subprocess.RunCommand("zfs", "get", "-H", "-p", "-o", "value", "type", dataset)
+	if err != nil {
+		return err
+	}
+
+	current := strings.TrimSpace(output)
+	if current != expected {
+		return fmt.Errorf("Received dataset %q is a %s, not a %s", dataset, current, expected)
+	}
+
+	return nil
+}
+
 func (d *zfs) receiveDataset(vol Volume, r io.Reader, tracker *ioprogress.ProgressTracker) error {
 	// Assemble zfs receive command.
 	args := []string{"receive", "-x", "mountpoint", "-F", "-u", d.dataset(vol, false)}
@@ -407,7 +527,7 @@ func (d *zfs) receiveDataset(vol Volume, r io.Reader, tracker *ioprogress.Progre
 		return err
 	}
 
-	return nil
+	return d.checkReceivedDataset(vol)
 }
 
 // ValidateZfsBlocksize validates blocksize property value on the pool.
@@ -437,6 +557,11 @@ type ZFSMetaDataHeader struct {
 }
 
 func (d *zfs) datasetHeader(vol Volume, snapshots []string) (*ZFSMetaDataHeader, error) {
+	guids, err := d.getSnapshotGUIDs(d.dataset(vol, false))
+	if err != nil {
+		return nil, err
+	}
+
 	migrationHeader := ZFSMetaDataHeader{
 		SnapshotDatasets: make([]ZFSDataset, len(snapshots)),
 	}
@@ -444,13 +569,8 @@ func (d *zfs) datasetHeader(vol Volume, snapshots []string) (*ZFSMetaDataHeader,
 	for i, snapName := range snapshots {
 		snapVol, _ := vol.NewSnapshot(snapName)
 
-		guid, err := d.getDatasetProperty(d.dataset(snapVol, false), "guid")
-		if err != nil {
-			return nil, err
-		}
-
 		migrationHeader.SnapshotDatasets[i].Name = snapName
-		migrationHeader.SnapshotDatasets[i].GUID = guid
+		migrationHeader.SnapshotDatasets[i].GUID = guids[d.dataset(snapVol, false)]
 	}
 
 	return &migrationHeader, nil
@@ -472,6 +592,40 @@ func (d *zfs) delegateDataset(vol Volume, pid int) error {
 	}
 
 	return nil
+}
+
+// resetDelegatedDataset restores the host-facing properties of a delegated dataset.
+func (d *zfs) resetDelegatedDataset(dataset string) error {
+	// Find the datasets overriding the systemd ignore flag, skipping snapshots as the recursive inherit is very slow on them.
+	out, err := subprocess.RunCommand("zfs", "get", "-H", "-r", "-t", "filesystem,volume", "-s", "local", "-o", "name", "org.openzfs.systemd:ignore", dataset)
+	if err != nil {
+		return err
+	}
+
+	for name := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		if name == "" {
+			continue
+		}
+
+		_, err = subprocess.RunCommand("zfs", "inherit", "org.openzfs.systemd:ignore", name)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Hide the dataset from the host's mount tooling before clearing zoned.
+	err = d.setDatasetProperties(dataset, "canmount=noauto", "org.openzfs.systemd:ignore=on")
+	if err != nil {
+		return err
+	}
+
+	// The zoned flag must be cleared before the mountpoint can be changed.
+	err = d.setDatasetProperties(dataset, "zoned=off")
+	if err != nil {
+		return err
+	}
+
+	return d.setDatasetProperties(dataset, "mountpoint=legacy")
 }
 
 // ZFSSupportsDelegation returns true if the ZFS version on the system supports user namespace delegation.

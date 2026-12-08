@@ -5,17 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/net/idna"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/config"
-	"github.com/lxc/incus/v6/internal/server/db"
-	scriptletLoad "github.com/lxc/incus/v6/internal/server/scriptlet/load"
-	"github.com/lxc/incus/v6/shared/validate"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	scriptletLoad "github.com/lxc/incus/v7/internal/server/scriptlet/load"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Config holds cluster-wide configuration values.
@@ -102,6 +105,21 @@ func (c *Config) HTTPSTrustedProxy() string {
 	return c.m.GetString("core.https_trusted_proxy")
 }
 
+// HTTPSAllowedWebsocketOrigin returns the origins allowed for websocket upgrades.
+func (c *Config) HTTPSAllowedWebsocketOrigin() []string {
+	value := c.m.GetString("core.https_allowed_websocket_origin")
+	if value == "" {
+		return nil
+	}
+
+	origins := strings.Split(value, ",")
+	for i := range origins {
+		origins[i] = strings.TrimSpace(origins[i])
+	}
+
+	return origins
+}
+
 // OfflineThreshold returns the configured heartbeat threshold, i.e. the
 // number of seconds before after which an unresponsive node is considered
 // offline..
@@ -173,6 +191,11 @@ func (c *Config) LinstorSSL() (string, string, string) {
 	return c.m.GetString("storage.linstor.ca_cert"), c.m.GetString("storage.linstor.client_cert"), c.m.GetString("storage.linstor.client_key")
 }
 
+// ShutdownAction returns the action to perform when the server is being shut down.
+func (c *Config) ShutdownAction() string {
+	return c.m.GetString("core.shutdown_action")
+}
+
 // ShutdownTimeout returns the number of minutes to wait for running operation to complete
 // before the server shuts down.
 func (c *Config) ShutdownTimeout() time.Duration {
@@ -220,30 +243,42 @@ func (c *Config) AuthorizationScriptlet() string {
 	return c.m.GetString("authorization.scriptlet")
 }
 
+// AuthorizationClientRoutes returns the explicit per-client-class authorization routing configuration.
+func (c *Config) AuthorizationClientRoutes() map[string]string {
+	return map[string]string{
+		"default":        c.m.GetString("authorization.client.default"),
+		"unix":           c.m.GetString("authorization.client.unix"),
+		"tls":            c.m.GetString("authorization.client.tls"),
+		"tls-restricted": c.m.GetString("authorization.client.tls-restricted"),
+		"oidc":           c.m.GetString("authorization.client.oidc"),
+	}
+}
+
 // InstancesLXCFSPerInstance returns whether LXCFS should be run on a per-instance basis.
 func (c *Config) InstancesLXCFSPerInstance() bool {
 	return c.m.GetBool("instances.lxcfs.per_instance")
 }
 
-// LokiServer returns all the Loki settings needed to connect to a server.
-func (c *Config) LokiServer() (string, string, string, string, string, string, []string, []string) {
-	var types []string
-	var labels []string
+// InstancesMigrationBwlimit returns the bandwidth limit to apply to live migrations.
+func (c *Config) InstancesMigrationBwlimit() string {
+	return c.m.GetString("instances.migration.bwlimit")
+}
 
-	if c.m.GetString("loki.types") != "" {
-		types = strings.Split(c.m.GetString("loki.types"), ",")
-	}
-
-	if c.m.GetString("loki.labels") != "" {
-		labels = strings.Split(c.m.GetString("loki.labels"), ",")
-	}
-
-	return c.m.GetString("loki.api.url"), c.m.GetString("loki.auth.username"), c.m.GetString("loki.auth.password"), c.m.GetString("loki.api.ca_cert"), c.m.GetString("loki.instance"), c.m.GetString("loki.loglevel"), labels, types
+// InstancesTPMPlatformCert returns the platform CA certificate and matching
+// private key (both PEM-encoded) used to provision the EK and platform
+// certificate of newly created TPM devices.
+func (c *Config) InstancesTPMPlatformCert() (string, string) {
+	return c.m.GetString("instances.tpm.platform_cert"), c.m.GetString("instances.tpm.platform_key")
 }
 
 // ACME returns all ACME settings needed for certificate renewal.
 func (c *Config) ACME() (string, string, string, bool, string) {
 	return c.m.GetString("acme.domain"), c.m.GetString("acme.email"), c.m.GetString("acme.ca_url"), c.m.GetBool("acme.agree_tos"), c.m.GetString("acme.challenge")
+}
+
+// ACMEEAB returns the External Account Binding settings for ACME.
+func (c *Config) ACMEEAB() (string, string) {
+	return c.m.GetString("acme.eab.kid"), c.m.GetString("acme.eab.hmac")
 }
 
 // ACMEDNS returns all ACME DNS settings needed for DNS-01 challenge.
@@ -252,9 +287,9 @@ func (c *Config) ACMEDNS() (string, []string, []string) {
 	var resolvers []string
 
 	if c.m.GetString("acme.provider.environment") != "" {
-		lines := strings.Split(strings.TrimSpace(c.m.GetString("acme.provider.environment")), "\n")
+		lines := strings.SplitSeq(strings.TrimSpace(c.m.GetString("acme.provider.environment")), "\n")
 
-		for _, line := range lines {
+		for line := range lines {
 			if len(strings.TrimSpace(line)) == 0 {
 				continue
 			}
@@ -299,6 +334,11 @@ func (c *Config) OIDCServer() (string, string, string, string, string) {
 	return c.m.GetString("oidc.issuer"), c.m.GetString("oidc.client.id"), c.m.GetString("oidc.scopes"), c.m.GetString("oidc.audience"), c.m.GetString("oidc.claim")
 }
 
+// ClusterHealingDelay returns how long to wait between detecting an offline member and evacuating it.
+func (c *Config) ClusterHealingDelay() time.Duration {
+	return time.Duration(c.m.GetInt64("cluster.healing_delay")) * time.Second
+}
+
 // ClusterHealingThreshold returns the configured healing threshold, i.e. the
 // number of seconds after which an offline node will be evacuated automatically. If the config key
 // is set but its value is lower than cluster.offline_threshold it returns
@@ -320,8 +360,13 @@ func (c *Config) ClusterHealingThreshold() time.Duration {
 }
 
 // OpenFGA returns all OpenFGA settings need to interact with an OpenFGA server.
-func (c *Config) OpenFGA() (apiURL string, apiToken string, storeID string) {
-	return c.m.GetString("openfga.api.url"), c.m.GetString("openfga.api.token"), c.m.GetString("openfga.store.id")
+func (c *Config) OpenFGA() (apiURL string, apiToken string, storeID string, tlsIdentifier string) {
+	return c.m.GetString("authorization.openfga.api.url"), c.m.GetString("authorization.openfga.api.token"), c.m.GetString("authorization.openfga.store.id"), c.m.GetString("authorization.openfga.tls.identifier")
+}
+
+// NetworkHWAddrPattern returns the MAC address pattern used in the cluster.
+func (c *Config) NetworkHWAddrPattern() string {
+	return c.m.GetString("network.hwaddr_pattern")
 }
 
 // Loggers returns a map where the key is the logger name and the value is its type.
@@ -463,12 +508,12 @@ var ConfigSchema = config.Schema{
 	"acme.ca_url": {Default: "https://acme-v02.api.letsencrypt.org/directory"},
 
 	// gendoc:generate(entity=server, group=acme, key=acme.domain)
-	//
+	// Comma separated list of domains, wildcard domains (`*.example.com`) require the `DNS-01` challenge.
 	// ---
 	//  type: string
 	//  scope: global
 	//  shortdesc: Domain for which the certificate is issued
-	"acme.domain": {},
+	"acme.domain": {Validator: validate.Optional(validateACMEDomains)},
 
 	// gendoc:generate(entity=server, group=acme, key=acme.email)
 	//
@@ -477,6 +522,22 @@ var ConfigSchema = config.Schema{
 	//  scope: global
 	//  shortdesc: Email address used for the account registration
 	"acme.email": {},
+
+	// gendoc:generate(entity=server, group=acme, key=acme.eab.kid)
+	//
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Key identifier for External Account Binding
+	"acme.eab.kid": {},
+
+	// gendoc:generate(entity=server, group=acme, key=acme.eab.hmac)
+	//
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: HMAC key for External Account Binding
+	"acme.eab.hmac": {Hidden: true},
 
 	// gendoc:generate(entity=server, group=acme, key=acme.agree_tos)
 	//
@@ -512,7 +573,7 @@ var ConfigSchema = config.Schema{
 	//  scope: global
 	//  defaultdesc: ``
 	//  shortdesc: Environment variables to set during the challenge (used by DNS-01)
-	"acme.provider.environment": {Type: config.String, Default: ""},
+	"acme.provider.environment": {Hidden: true, Type: config.String, Default: ""},
 
 	// gendoc:generate(entity=server, group=acme, key=acme.provider.resolvers)
 	// DNS resolvers to use for performing (recursive) `CNAME` resolving and apex domain determination during DNS-01 challenge.
@@ -532,7 +593,86 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Port and interface for HTTP server (used by HTTP-01)
 	"acme.http.port": {Default: ":80", Validator: validate.Optional(validate.IsListenAddress(true, true, false))},
 
-	// gendoc:generate(entity=server, group=miscellaneous, key=authorization.scriptlet)
+	// gendoc:generate(entity=server, group=authorization, key=authorization.client.default)
+	// Routes clients that do not match a more specific class to an authorization driver.
+	// Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: Authorization driver for clients without a more specific class route
+	"authorization.client.default": {Validator: validate.Optional(validate.IsOneOf("allow", "deny", "openfga", "scriptlet"))},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.client.oidc)
+	// Routes OIDC-authenticated clients to an authorization driver.
+	// Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: Authorization driver for OIDC-authenticated clients
+	"authorization.client.oidc": {Validator: validate.Optional(validate.IsOneOf("allow", "deny", "openfga", "scriptlet"))},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.client.tls)
+	// Routes clients using an unrestricted client certificate to an authorization driver.
+	// Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: Authorization driver for unrestricted TLS clients
+	"authorization.client.tls": {Validator: validate.Optional(validate.IsOneOf("allow", "deny", "openfga", "scriptlet"))},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.client.tls-restricted)
+	// Routes clients using a restricted (project-scoped) client certificate to an authorization driver.
+	// Possible values are `allow`, `deny`, `tls`, `openfga` and `scriptlet`.
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: Authorization driver for restricted TLS clients
+	"authorization.client.tls-restricted": {Validator: validate.Optional(validate.IsOneOf("allow", "deny", "tls", "openfga", "scriptlet"))},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.client.unix)
+	// Routes local clients connecting over the `unix` socket to an authorization driver.
+	// Possible values are `allow`, `deny`, `openfga` and `scriptlet`.
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: Authorization driver for local (`unix` socket) clients
+	"authorization.client.unix": {Validator: validate.Optional(validate.IsOneOf("allow", "deny", "openfga", "scriptlet"))},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.openfga.api.token)
+	//
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: API token of the OpenFGA server
+	"authorization.openfga.api.token": {Hidden: true},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.openfga.api.url)
+	//
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: URL of the OpenFGA server
+	"authorization.openfga.api.url": {},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.openfga.store.id)
+	//
+	// ---
+	// type: string
+	// scope: global
+	// shortdesc: ID of the OpenFGA permission store
+	"authorization.openfga.store.id": {},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.openfga.tls.identifier)
+	// When a TLS client is authorized by OpenFGA, this selects the certificate
+	// attribute used as the OpenFGA user: `fingerprint` or `name`.
+	// ---
+	//  type: string
+	//  scope: global
+	//  defaultdesc: `name`
+	//  shortdesc: Certificate attribute used as the OpenFGA user for TLS clients
+	"authorization.openfga.tls.identifier": {Default: "name", Validator: validate.Optional(validate.IsOneOf("fingerprint", "name"))},
+
+	// gendoc:generate(entity=server, group=authorization, key=authorization.scriptlet)
 	// When using scriptlet-based authorization, this option stores the scriptlet.
 	// ---
 	//  type: string
@@ -578,6 +718,16 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Threshold when to evacuate an offline cluster member
 	"cluster.healing_threshold": {Type: config.Int64, Default: "0"},
 
+	// gendoc:generate(entity=server, group=cluster, key=cluster.healing_delay)
+	// Specify the number of seconds to wait between an offline cluster member being detected and its evacuation.
+	// The `cluster-member-offline` event is sent at the start of that delay, giving external tooling time to power off the member.
+	// ---
+	//  type: integer
+	//  scope: global
+	//  defaultdesc: `0`
+	//  shortdesc: Delay between detecting an offline cluster member and evacuating it
+	"cluster.healing_delay": {Type: config.Int64, Default: "0"},
+
 	// gendoc:generate(entity=server, group=cluster, key=cluster.join_token_expiry)
 	//
 	// ---
@@ -608,7 +758,8 @@ var ConfigSchema = config.Schema{
 	"cluster.max_standby": {Type: config.Int64, Default: "2", Validator: maxStandByValidator},
 
 	// gendoc:generate(entity=server, group=cluster, key=cluster.rebalance.batch)
-	//
+	// Only virtual machines that can be live-migrated are moved.
+	// A re-balancing run stops once this number of instances has been moved.
 	// ---
 	//  type: integer
 	//  scope: global
@@ -617,7 +768,8 @@ var ConfigSchema = config.Schema{
 	"cluster.rebalance.batch": {Type: config.Int64, Default: "1"},
 
 	// gendoc:generate(entity=server, group=cluster, key=cluster.rebalance.cooldown)
-	//
+	// An instance moved by a re-balancing run is not considered again until this amount of time has passed.
+	// The value is a sequence of space-separated `<integer><unit>` fields, with the unit being one of `S`, `M`, `H`, `d`, `w`, `m` or `y`.
 	// ---
 	//  type: string
 	//  scope: global
@@ -626,7 +778,8 @@ var ConfigSchema = config.Schema{
 	"cluster.rebalance.cooldown": {Type: config.String, Default: "6H", Validator: validate.Optional(expiryValidator)},
 
 	// gendoc:generate(entity=server, group=cluster, key=cluster.rebalance.interval)
-	//
+	// On every run, the cluster leader scores each online cluster member by averaging its memory usage and its 1-minute load average relative to its CPU count, both as percentages.
+	// Members are compared per CPU architecture, and virtual machines are live-migrated from the most loaded member to less loaded ones.
 	// ---
 	//  type: integer
 	//  scope: global
@@ -635,7 +788,8 @@ var ConfigSchema = config.Schema{
 	"cluster.rebalance.interval": {Type: config.Int64, Default: "0"},
 
 	// gendoc:generate(entity=server, group=cluster, key=cluster.rebalance.threshold)
-	//
+	// The difference is the gap between the scores of the most and least loaded servers, as a percentage of the score of the most loaded one.
+	// This must be a number between `10` and `100`.
 	// ---
 	//  type: integer
 	//  scope: global
@@ -701,13 +855,21 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Trusted servers to provide the client's address
 	"core.https_trusted_proxy": {},
 
+	// gendoc:generate(entity=server, group=core, key=core.https_allowed_websocket_origin)
+	//
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Allowed `Origin` values for WebSocket connections
+	"core.https_allowed_websocket_origin": {},
+
 	// gendoc:generate(entity=server, group=core, key=core.proxy_http)
 	// If this option is not specified, the daemon falls back to the `HTTP_PROXY` environment variable (if set).
 	// ---
 	//  type: string
 	//  scope: global
 	//  shortdesc: HTTP proxy to use
-	"core.proxy_http": {},
+	"core.proxy_http": {Hidden: true},
 
 	// gendoc:generate(entity=server, group=core, key=core.proxy_https)
 	// If this option is not specified, the daemon falls back to the `HTTPS_PROXY` environment variable (if set).
@@ -715,7 +877,7 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  shortdesc: HTTPS proxy to use
-	"core.proxy_https": {},
+	"core.proxy_https": {Hidden: true},
 
 	// gendoc:generate(entity=server, group=core, key=core.proxy_ignore_hosts)
 	// Specify this option in a similar format to `NO_PROXY` (for example, `1.2.3.4,1.2.3.5`)
@@ -736,6 +898,16 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Time after which a remote add token expires
 	"core.remote_token_expiry": {Type: config.String, Validator: validate.Optional(expiryValidator)},
 
+	// gendoc:generate(entity=server, group=core, key=core.shutdown_action)
+	// Specify the action to take when the daemon is being shut down.
+	// Supported values are `shutdown` (stop all instances) and `evacuate` (attempt to evacuate the clustered server).
+	// ---
+	//  type: string
+	//  scope: global
+	//  defaultdesc: `shutdown`
+	//  shortdesc: Action to perform on server shutdown
+	"core.shutdown_action": {Type: config.String, Default: "shutdown", Validator: validate.IsOneOf("shutdown", "evacuate")},
+
 	// gendoc:generate(entity=server, group=core, key=core.shutdown_timeout)
 	// Specify the number of minutes to wait for running operations to complete before the daemon shuts down.
 	// ---
@@ -746,7 +918,10 @@ var ConfigSchema = config.Schema{
 	"core.shutdown_timeout": {Type: config.Int64, Default: "5"},
 
 	// gendoc:generate(entity=server, group=core, key=core.trust_ca_certificates)
-	//
+	// This only applies when a `server.ca` file is present.
+	// When enabled, any valid client certificate issued by the CA and not listed in `ca.crl` is trusted without being added to the trust store.
+	// Such certificates get full access to the server unless they are added to the trust store as restricted certificates.
+	// When disabled, certificates issued by the CA still need to be added to the trust store.
 	// ---
 	//  type: bool
 	//  scope: global
@@ -815,6 +990,17 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Whether to run LXCFS on a per-instance basis
 	"instances.lxcfs.per_instance": {Type: config.Bool, Validator: validate.Optional(validate.IsBool)},
 
+	// gendoc:generate(entity=server, group=miscellaneous, key=instances.migration.bwlimit)
+	// The upper limit to be placed on the bandwidth used by the memory and state
+	// transfer of each virtual machine live migration.
+	// When unset, the QEMU default of 128MiB/s (about 1Gbit/s) applies.
+	// ---
+	//  type: string
+	//  scope: global
+	//  defaultdesc: `128MiB` (QEMU default)
+	//  shortdesc: Bandwidth limit for virtual machine live migrations
+	"instances.migration.bwlimit": {Validator: validate.Optional(validate.IsSize)},
+
 	// gendoc:generate(entity=server, group=miscellaneous, key=instances.nic.host_name)
 	// Possible values are `random` and `mac`.
 	//
@@ -836,6 +1022,26 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Instance placement scriptlet for automatic instance placement
 	"instances.placement.scriptlet": {Validator: validate.Optional(scriptletLoad.InstancePlacementValidate)},
 
+	// gendoc:generate(entity=server, group=miscellaneous, key=instances.tpm.platform_cert)
+	// PEM encoded platform CA certificate used to sign the Endorsement
+	// Key and platform certificate of newly created TPM devices.
+	// Must be set together with `instances.tpm.platform_key`.
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Platform CA certificate used to provision TPM Endorsement Keys (PEM bundle)
+	"instances.tpm.platform_cert": {Validator: validate.Optional(validate.IsPEM(true))},
+
+	// gendoc:generate(entity=server, group=miscellaneous, key=instances.tpm.platform_key)
+	// PEM encoded private key matching `instances.tpm.platform_cert`.
+	// Used to sign the Endorsement Key and platform certificate of newly
+	// created TPM devices.
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Private key for the TPM platform CA certificate (PEM private key)
+	"instances.tpm.platform_key": {Hidden: true, Validator: validate.Optional(validate.IsPEM(false, "PRIVATE KEY", ".* PRIVATE KEY"))},
+
 	// gendoc:generate(entity=server, group=loki, key=loki.auth.username)
 	//
 	// ---
@@ -850,15 +1056,15 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  shortdesc: Password used for Loki authentication
-	"loki.auth.password": {Deprecated: "Use 'logging.*.target.password' instead"},
+	"loki.auth.password": {Hidden: true, Deprecated: "Use 'logging.*.target.password' instead"},
 
 	// gendoc:generate(entity=server, group=loki, key=loki.api.ca_cert)
 	//
 	// ---
 	//  type: string
 	//  scope: global
-	//  shortdesc: CA certificate for the Loki server
-	"loki.api.ca_cert": {Deprecated: "Use 'logging.*.target.ca_cert' instead"},
+	//  shortdesc: CA certificates for the Loki server (PEM bundle)
+	"loki.api.ca_cert": {Validator: validate.Optional(validate.IsPEM(true)), Deprecated: "Use 'logging.*.target.ca_cert' instead"},
 
 	// gendoc:generate(entity=server, group=loki, key=loki.api.url)
 	// Specify the protocol, name or IP and port. For example `https://loki.example.com:3100`. Incus will automatically add the `/loki/api/v1/push` suffix so there's no need to add it here.
@@ -904,29 +1110,16 @@ var ConfigSchema = config.Schema{
 	//  shortdesc: Events to send to the Loki server
 	"loki.types": {Validator: validate.Optional(validate.IsListOf(validate.IsOneOf("lifecycle", "logging", "network-acl"))), Default: "lifecycle,logging", Deprecated: "Use 'logging.*.types' instead"},
 
-	// gendoc:generate(entity=server, group=openfga, key=openfga.api.token)
-	//
+	// gendoc:generate(entity=server, group=network, key=network.hwaddr_pattern)
+	// Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+	// Every `x` in the template will be replaced by a random character in `0`–`f`.
+	// Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
 	// ---
 	// type: string
 	// scope: global
-	// shortdesc: API token of the OpenFGA server
-	"openfga.api.token": {},
-
-	// gendoc:generate(entity=server, group=openfga, key=openfga.api.url)
-	//
-	// ---
-	// type: string
-	// scope: global
-	// shortdesc: URL of the OpenFGA server
-	"openfga.api.url": {},
-
-	// gendoc:generate(entity=server, group=openfga, key=openfga.store.id)
-	//
-	// ---
-	// type: string
-	// scope: global
-	// shortdesc: ID of the OpenFGA permission store
-	"openfga.store.id": {},
+	// defaultdesc: `10:66:6a:xx:xx:xx`
+	// shortdesc: MAC address template
+	"network.hwaddr_pattern": {Default: "10:66:6a:xx:xx:xx", Validator: validate.Optional(validate.IsMACPattern)},
 
 	// gendoc:generate(entity=server, group=oidc, key=oidc.client.id)
 	//
@@ -954,6 +1147,7 @@ var ConfigSchema = config.Schema{
 
 	// gendoc:generate(entity=server, group=oidc, key=oidc.audience)
 	// This value is required by some providers.
+	// Opaque access tokens are rejected when set as the audience can't be verified on those.
 	// ---
 	//  type: string
 	//  scope: global
@@ -961,7 +1155,7 @@ var ConfigSchema = config.Schema{
 	"oidc.audience": {},
 
 	// gendoc:generate(entity=server, group=oidc, key=oidc.claim)
-	//
+	// Note that the claim must be contained in the access token or, for opaque access tokens, in the ID token.
 	// ---
 	//  type: string
 	//  scope: global
@@ -994,8 +1188,8 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  defaultdesc: Content of `/etc/ovn/ovn-central.crt` if present
-	//  shortdesc: OVN SSL certificate authority
-	"network.ovn.ca_cert": {Default: ""},
+	//  shortdesc: OVN SSL certificate authorities (PEM bundle)
+	"network.ovn.ca_cert": {Validator: validate.Optional(validate.IsPEM(true))},
 
 	// gendoc:generate(entity=server, group=miscellaneous, key=network.ovn.client_cert)
 	//
@@ -1003,8 +1197,8 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  defaultdesc: Content of `/etc/ovn/cert_host` if present
-	//  shortdesc: OVN SSL client certificate
-	"network.ovn.client_cert": {Default: ""},
+	//  shortdesc: OVN SSL client certificate (PEM bundle)
+	"network.ovn.client_cert": {Validator: validate.Optional(validate.IsPEM(true))},
 
 	// gendoc:generate(entity=server, group=miscellaneous, key=network.ovn.client_key)
 	//
@@ -1012,8 +1206,8 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  defaultdesc: Content of `/etc/ovn/key_host` if present
-	//  shortdesc: OVN SSL client key
-	"network.ovn.client_key": {Default: ""},
+	//  shortdesc: OVN SSL client key (PEM private key)
+	"network.ovn.client_key": {Hidden: true, Validator: validate.Optional(validate.IsPEM(false, "PRIVATE KEY", ".* PRIVATE KEY"))},
 
 	// gendoc:generate(entity=server, group=miscellaneous, key=storage.linstor.controller_connection)
 	//
@@ -1028,24 +1222,24 @@ var ConfigSchema = config.Schema{
 	// ---
 	//  type: string
 	//  scope: global
-	//  shortdesc: LINSTOR SSL certificate authority
-	"storage.linstor.ca_cert": {Default: ""},
+	//  shortdesc: LINSTOR SSL certificate authorities (PEM bundle)
+	"storage.linstor.ca_cert": {Validator: validate.Optional(validate.IsPEM(true))},
 
 	// gendoc:generate(entity=server, group=miscellaneous, key=storage.linstor.client_cert)
 	//
 	// ---
 	//  type: string
 	//  scope: global
-	//  shortdesc: LINSTOR SSL client certificate
-	"storage.linstor.client_cert": {Default: ""},
+	//  shortdesc: LINSTOR SSL client certificate (PEM bundle)
+	"storage.linstor.client_cert": {Validator: validate.Optional(validate.IsPEM(true))},
 
 	// gendoc:generate(entity=server, group=miscellaneous, key=storage.linstor.client_key)
 	//
 	// ---
 	//  type: string
 	//  scope: global
-	//  shortdesc: LINSTOR SSL client key
-	"storage.linstor.client_key": {Default: ""},
+	//  shortdesc: LINSTOR SSL client key (PEM private key)
+	"storage.linstor.client_key": {Hidden: true, Validator: validate.Optional(validate.IsPEM(false, "PRIVATE KEY", ".* PRIVATE KEY"))},
 }
 
 func expiryValidator(value string) error {
@@ -1125,6 +1319,28 @@ func rebalanceThresholdValidator(value string) error {
 
 	if n < 10 || n > 100 {
 		return errors.New("Value must be between 10 and 100")
+	}
+
+	return nil
+}
+
+// validateACMEDomains checks that each domain is a valid hostname, optionally starting with a wildcard label.
+func validateACMEDomains(value string) error {
+	labelRegex := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+	for _, domain := range util.SplitNTrimSpace(value, ",", -1, false) {
+		name, _ := strings.CutPrefix(domain, "*.")
+
+		ascii, err := idna.Lookup.ToASCII(name)
+		if err != nil {
+			return fmt.Errorf("Invalid domain %q: %w", domain, err)
+		}
+
+		for _, label := range strings.Split(ascii, ".") {
+			if !labelRegex.MatchString(label) {
+				return fmt.Errorf("Invalid domain %q", domain)
+			}
+		}
 	}
 
 	return nil

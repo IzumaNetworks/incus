@@ -11,25 +11,24 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var (
-	btrfsVersion       string
-	btrfsLoaded        bool
-	btrfsPropertyForce bool
+	btrfsVersion string
+	btrfsLoaded  bool
 )
 
 type btrfs struct {
@@ -38,15 +37,6 @@ type btrfs struct {
 
 // load is used to run one-time action per-driver rather than per-pool.
 func (d *btrfs) load() error {
-	// Register the patches.
-	d.patches = map[string]func() error{
-		"storage_lvm_skipactivation":                         nil,
-		"storage_missing_snapshot_records":                   nil,
-		"storage_delete_old_snapshot_records":                nil,
-		"storage_zfs_drop_block_volume_filesystem_extension": nil,
-		"storage_prefix_bucket_names_with_project":           nil,
-	}
-
 	// Done if previously loaded.
 	if btrfsLoaded {
 		return nil
@@ -73,22 +63,6 @@ func (d *btrfs) load() error {
 		}
 	}
 
-	// Check if we need --force to set properties.
-	ver5142, err := version.Parse("5.14.2")
-	if err != nil {
-		return err
-	}
-
-	ourVer, err := version.Parse(btrfsVersion)
-	if err != nil {
-		return err
-	}
-
-	// If running 5.14.2 or older, we need --force.
-	if ourVer.Compare(ver5142) > 0 {
-		btrfsPropertyForce = true
-	}
-
 	btrfsLoaded = true
 	return nil
 }
@@ -104,6 +78,7 @@ func (d *btrfs) Info() Info {
 		OptimizedBackupHeader:        true,
 		PreservesInodes:              !d.state.OS.RunningInUserNS,
 		Remote:                       d.isRemote(),
+		NearLiveMigration:            true,
 		VolumeTypes:                  []VolumeType{VolumeTypeBucket, VolumeTypeCustom, VolumeTypeImage, VolumeTypeContainer, VolumeTypeVM},
 		VolumeMultiNode:              d.isRemote(),
 		BlockBacking:                 false,
@@ -152,6 +127,11 @@ func (d *btrfs) Create() error {
 
 	loopPath := loopFilePath(d.name)
 	if d.config["source"] == "" || d.config["source"] == loopPath {
+		// Check for IncusOS.
+		if d.state.OS.IncusOS != nil {
+			return errors.New("Loop backed pools aren't supported on IncusOS")
+		}
+
 		// Create a loop based pool.
 		d.config["source"] = loopPath
 
@@ -169,7 +149,7 @@ func (d *btrfs) Create() error {
 		reverter.Add(func() { _ = os.Remove(d.config["source"]) })
 
 		// Format the file.
-		_, err = makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name})
+		_, err = makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name, ExtraArgs: d.config["btrfs.create_options"]})
 		if err != nil {
 			return fmt.Errorf("Failed to format sparse file: %w", err)
 		}
@@ -185,7 +165,7 @@ func (d *btrfs) Create() error {
 		}
 
 		// Format the block device.
-		_, err := makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name})
+		_, err := makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name, ExtraArgs: d.config["btrfs.create_options"]})
 		if err != nil {
 			return fmt.Errorf("Failed to format block device: %w", err)
 		}
@@ -205,6 +185,18 @@ func (d *btrfs) Create() error {
 		}
 	} else if d.config["source"] != "" {
 		hostPath := d.config["source"]
+		cleanSource := filepath.Clean(hostPath)
+		daemonDir := internalUtil.VarPath()
+
+		// Restrict source paths under the daemon directory to the pool's own mount path.
+		// Anything else gets bind-mounted over the daemon directory layout on pool mount,
+		// aliasing paths like the image cache into the pool.
+		if cleanSource == daemonDir || strings.HasPrefix(cleanSource, daemonDir+"/") {
+			if cleanSource != GetPoolMountPath(d.name) {
+				return fmt.Errorf("Only allowed source path under %q is %q", internalUtil.VarPath(), GetPoolMountPath(d.name))
+			}
+		}
+
 		if d.isSubvolume(hostPath) {
 			// Existing btrfs subvolume.
 			hasSubvolumes, err := d.hasSubvolumes(hostPath)
@@ -218,9 +210,6 @@ func (d *btrfs) Create() error {
 			}
 		} else {
 			// New btrfs subvolume on existing btrfs filesystem.
-			cleanSource := filepath.Clean(hostPath)
-			daemonDir := internalUtil.VarPath()
-
 			if util.PathExists(hostPath) {
 				hostPathFS, _ := linux.DetectFilesystem(hostPath)
 				if hostPathFS != "btrfs" {
@@ -228,11 +217,7 @@ func (d *btrfs) Create() error {
 				}
 			}
 
-			if strings.HasPrefix(cleanSource, daemonDir) {
-				if cleanSource != GetPoolMountPath(d.name) {
-					return fmt.Errorf("Only allowed source path under %q is %q", internalUtil.VarPath(), GetPoolMountPath(d.name))
-				}
-
+			if cleanSource == GetPoolMountPath(d.name) {
 				storagePoolDirFS, _ := linux.DetectFilesystem(internalUtil.VarPath("storage-pools"))
 				if storagePoolDirFS != "btrfs" {
 					return fmt.Errorf("Provided path does not reside on a btrfs filesystem (detected %s)", storagePoolDirFS)
@@ -268,7 +253,7 @@ func (d *btrfs) Delete(op *operations.Operation) error {
 
 	// Delete potential intermediate btrfs subvolumes.
 	for _, volType := range d.Info().VolumeTypes {
-		for _, dir := range BaseDirectories[volType] {
+		for _, dir := range BaseDirectories[volType].Paths {
 			path := filepath.Join(GetPoolMountPath(d.name), dir)
 			if !util.PathExists(path) {
 				continue
@@ -358,9 +343,18 @@ func (d *btrfs) Validate(config map[string]string) error {
 		//  default: `user_subvol_rm_allowed`
 		//  shortdesc: Mount options for block devices
 		"btrfs.mount_options": validate.IsAny,
+
+		// gendoc:generate(entity=storage_btrfs, group=common, key=btrfs.create_options)
+		//
+		// ---
+		//  type: string
+		//  scope: global
+		//  default: -
+		//  shortdesc: Additional options to pass to `mkfs.btrfs` when creating the pool
+		"btrfs.create_options": validate.IsAny,
 	}
 
-	return d.validatePool(config, rules, nil)
+	return d.validatePool(config, rules, d.commonVolumeRules())
 }
 
 // Update applies any driver changes required from a configuration change.
@@ -399,7 +393,7 @@ func (d *btrfs) Update(changedConfig map[string]string) error {
 			return err
 		}
 
-		defer func() { _ = f.Close() }()
+		defer logger.WarnOnError(f.Close, "Failed to close file")
 
 		sizeBytes, _ := units.ParseByteSizeString(size)
 
@@ -413,7 +407,7 @@ func (d *btrfs) Update(changedConfig map[string]string) error {
 			return err
 		}
 
-		defer func() { _ = loopDeviceAutoDetach(loopDevPath) }()
+		defer logger.WarnOnError(func() error { return loopDeviceAutoDetach(loopDevPath) }, "Failed to detach loop device")
 
 		err = loopDeviceSetCapacity(loopDevPath)
 		if err != nil {
@@ -449,7 +443,7 @@ func (d *btrfs) Mount() (bool, error) {
 			return false, err
 		}
 
-		defer func() { _ = loopDeviceAutoDetach(mntSrc) }()
+		defer logger.WarnOnError(func() error { return loopDeviceAutoDetach(mntSrc) }, "Failed to detach loop device")
 	} else if filepath.IsAbs(d.config["source"]) {
 		// Bring up an existing device or path.
 		mntSrc = d.config["source"]
@@ -518,18 +512,9 @@ func (d *btrfs) GetResources() (*api.ResourcesStoragePool, error) {
 	return genericVFSGetResources(d)
 }
 
-// MigrationType returns the type of transfer methods to be used when doing migrations between pools in preference order.
+// MigrationTypes returns the type of transfer methods to be used when doing migrations between pools in preference order.
 func (d *btrfs) MigrationTypes(contentType ContentType, refresh bool, copySnapshots bool, clusterMove bool, storageMove bool) []localMigration.Type {
-	var rsyncFeatures []string
 	btrfsFeatures := []string{migration.BTRFSFeatureMigrationHeader, migration.BTRFSFeatureSubvolumes, migration.BTRFSFeatureSubvolumeUUIDs}
-
-	// Do not pass compression argument to rsync if the associated
-	// config key, that is rsync.compression, is set to false.
-	if util.IsFalse(d.Config()["rsync.compression"]) {
-		rsyncFeatures = []string{"xattrs", "delete", "bidirectional"}
-	} else {
-		rsyncFeatures = []string{"xattrs", "delete", "compress", "bidirectional"}
-	}
 
 	// Only offer rsync if running in an unprivileged container.
 	if d.state.OS.RunningInUserNS {
@@ -544,7 +529,7 @@ func (d *btrfs) MigrationTypes(contentType ContentType, refresh bool, copySnapsh
 		return []localMigration.Type{
 			{
 				FSType:   transportType,
-				Features: rsyncFeatures,
+				Features: genericVFSMigrationFeatures(d.Config(), transportType),
 			},
 		}
 	}
@@ -557,7 +542,7 @@ func (d *btrfs) MigrationTypes(contentType ContentType, refresh bool, copySnapsh
 			},
 			{
 				FSType:   migration.MigrationFSType_BLOCK_AND_RSYNC,
-				Features: rsyncFeatures,
+				Features: genericVFSMigrationFeatures(d.Config(), migration.MigrationFSType_BLOCK_AND_RSYNC),
 			},
 		}
 	}
@@ -566,7 +551,7 @@ func (d *btrfs) MigrationTypes(contentType ContentType, refresh bool, copySnapsh
 		return []localMigration.Type{
 			{
 				FSType:   migration.MigrationFSType_RSYNC,
-				Features: rsyncFeatures,
+				Features: genericVFSMigrationFeatures(d.Config(), migration.MigrationFSType_RSYNC),
 			},
 		}
 	}
@@ -578,7 +563,7 @@ func (d *btrfs) MigrationTypes(contentType ContentType, refresh bool, copySnapsh
 		},
 		{
 			FSType:   migration.MigrationFSType_RSYNC,
-			Features: rsyncFeatures,
+			Features: genericVFSMigrationFeatures(d.Config(), migration.MigrationFSType_RSYNC),
 		},
 	}
 }

@@ -4,50 +4,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdInfo struct {
 	global *cmdGlobal
 
-	flagShowAccess bool
-	flagShowLog    bool
-	flagResources  bool
-	flagTarget     string
+	flagShowAccess    bool
+	flagShowLog       string
+	flagResources     bool
+	flagShowSensitive bool
+	flagTarget        string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdInfo) Command() *cobra.Command {
+var cmdInfoUsage = u.Usage{u.Instance.Optional().Remote()}
+
+func (c *cmdInfo) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("info", i18n.G("[<remote>:][<instance>]"))
+	cmd.Use = cli.U("info", cmdInfoUsage...)
 	cmd.Short = i18n.G("Show instance or server information")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show instance or server information`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Show instance or server information`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus info [<remote>:]<instance> [--show-log]
     For instance information.
 
 incus info [<remote>:] [--resources]
-    For server information.`))
+    For server information.`,
+	))
 
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVar(&c.flagShowAccess, "show-access", false, i18n.G("Show the instance's access list"))
-	cmd.Flags().BoolVar(&c.flagShowLog, "show-log", false, i18n.G("Show the instance's recent log entries"))
-	cmd.Flags().BoolVar(&c.flagResources, "resources", false, i18n.G("Show the resources available to the server"))
-	cmd.Flags().StringVar(&c.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagShowAccess, "show-access", i18n.G("Show the instance's access list"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagShowLog, "show-log", "", "default", i18n.G("Show the instance's recent log entries"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagResources, "resources", i18n.G("Show the resources available to the server"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagShowSensitive, "show-sensitive", i18n.G("Show the server's sensitive information (full certificates, private keys and the API extension list)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -60,46 +69,27 @@ incus info [<remote>:] [--resources]
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdInfo) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
-		return err
-	}
-
-	var remote string
-	var cName string
-	if len(args) == 1 {
-		remote, cName, err = conf.ParseRemote(args[0])
-		if err != nil {
-			return err
-		}
-	} else {
-		remote, cName, err = conf.ParseRemote("")
-		if err != nil {
-			return err
-		}
-	}
-
-	d, err := conf.GetInstanceServer(remote)
+func (c *cmdInfo) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdInfoUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	if cName == "" {
+	d := parsed[0].RemoteServer
+	hasInstance := !parsed[0].RemoteObject.Skipped
+	instanceName := parsed[0].RemoteObject.String
+
+	if !hasInstance {
 		return c.remoteInfo(d)
 	}
 
 	if c.flagShowAccess {
-		access, err := d.GetInstanceAccess(cName)
+		access, err := d.GetInstanceAccess(instanceName)
 		if err != nil {
 			return err
 		}
 
-		data, err := yaml.Marshal(access)
+		data, err := yaml.Dump(access, yaml.WithV2Defaults())
 		if err != nil {
 			return err
 		}
@@ -109,7 +99,7 @@ func (c *cmdInfo) Run(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	return c.instanceInfo(d, cName, c.flagShowLog)
+	return c.instanceInfo(d, instanceName, c.flagShowLog)
 }
 
 func (c *cmdInfo) renderGPU(gpu api.ResourcesGPUCard, prefix string, initial bool) {
@@ -190,7 +180,7 @@ func (c *cmdInfo) renderGPU(gpu api.ResourcesGPUCard, prefix string, initial boo
 
 			fmt.Println(prefix + "  - " + fmt.Sprintf(i18n.G("%s (%s) (%d available)"), k, v.Name, v.Available))
 			if v.Description != "" {
-				for _, line := range strings.Split(v.Description, "\n") {
+				for line := range strings.SplitSeq(v.Description, "\n") {
 					fmt.Printf(prefix+"      %s\n", line)
 				}
 			}
@@ -340,13 +330,29 @@ func (c *cmdInfo) renderCPU(cpu api.ResourcesCPUSocket, prefix string) {
 		}
 	}
 
-	fmt.Print(prefix + i18n.G("Cores:") + "\n")
+	// Only mention clusters when there is more than one.
+	clusters := map[uint64]bool{}
 	for _, core := range cpu.Cores {
-		fmt.Printf(prefix+"  - "+i18n.G("Core %d")+"\n", core.Core)
-		fmt.Printf(prefix+"    "+i18n.G("Frequency: %vMhz")+"\n", core.Frequency)
-		fmt.Print(prefix + "    " + i18n.G("Threads:") + "\n")
+		clusters[core.Cluster] = true
+	}
+
+	// Group the cores per cluster when relevant.
+	coreIndent := ""
+	if len(clusters) > 1 {
+		coreIndent = "  "
+	}
+
+	fmt.Print(prefix + i18n.G("Cores:") + "\n")
+	for i, core := range cpu.Cores {
+		if len(clusters) > 1 && (i == 0 || core.Cluster != cpu.Cores[i-1].Cluster) {
+			fmt.Printf(prefix+"  - "+i18n.G("Cluster %d")+"\n", core.Cluster)
+		}
+
+		fmt.Printf(prefix+coreIndent+"  - "+i18n.G("Core %d")+"\n", core.Core)
+		fmt.Printf(prefix+coreIndent+"    "+i18n.G("Frequency: %vMhz")+"\n", core.Frequency)
+		fmt.Print(prefix + coreIndent + "    " + i18n.G("Threads:") + "\n")
 		for _, thread := range core.Threads {
-			fmt.Printf(prefix+"      - "+i18n.G("%d (id: %d, online: %v, NUMA node: %v)")+"\n", thread.Thread, thread.ID, thread.Online, thread.NUMANode)
+			fmt.Printf(prefix+coreIndent+"      - "+i18n.G("%d (id: %d, online: %v, NUMA node: %v)")+"\n", thread.Thread, thread.ID, thread.Online, thread.NUMANode)
 		}
 	}
 
@@ -380,6 +386,18 @@ func (c *cmdInfo) renderPCI(pci api.ResourcesPCIDevice, prefix string) {
 	fmt.Printf(prefix+i18n.G("NUMA node: %v")+"\n", pci.NUMANode)
 	fmt.Printf(prefix+i18n.G("IOMMU group: %v")+"\n", pci.IOMMUGroup)
 	fmt.Printf(prefix+i18n.G("Driver: %v")+"\n", pci.Driver)
+}
+
+func (c *cmdInfo) renderSerial(serial api.ResourcesSerialDevice, prefix string) {
+	fmt.Printf(prefix+i18n.G("Id: %v")+"\n", serial.ID)
+	fmt.Printf(prefix+i18n.G("Device: %v")+"\n", serial.Device)
+	fmt.Printf(prefix+i18n.G("DeviceID: %v")+"\n", serial.DeviceID)
+	fmt.Printf(prefix+i18n.G("DevicePath: %v")+"\n", serial.DevicePath)
+	fmt.Printf(prefix+i18n.G("Vendor: %v")+"\n", serial.Vendor)
+	fmt.Printf(prefix+i18n.G("Vendor ID: %v")+"\n", serial.VendorID)
+	fmt.Printf(prefix+i18n.G("Product: %v")+"\n", serial.Product)
+	fmt.Printf(prefix+i18n.G("Product ID: %v")+"\n", serial.ProductID)
+	fmt.Printf(prefix+i18n.G("Driver: %v")+"\n", serial.Driver)
 }
 
 func (c *cmdInfo) remoteInfo(d incus.InstanceServer) error {
@@ -429,7 +447,7 @@ func (c *cmdInfo) remoteInfo(d incus.InstanceServer) error {
 		}
 
 		if resources.System.Serial != "" {
-			fmt.Printf("  "+i18n.G("Serial: %v")+"\n", resources.System.Serial)
+			fmt.Printf("  "+i18n.G("Serial number: %v")+"\n", resources.System.Serial)
 		}
 
 		if resources.System.Type != "" {
@@ -603,6 +621,18 @@ func (c *cmdInfo) remoteInfo(d incus.InstanceServer) error {
 			}
 		}
 
+		// Serial
+		if len(resources.Serial.Devices) == 1 {
+			fmt.Print("\n" + i18n.G("Serial device:") + "\n")
+			c.renderSerial(resources.Serial.Devices[0], "  ")
+		} else if len(resources.Serial.Devices) > 1 {
+			fmt.Print("\n" + i18n.G("Serial devices:") + "\n")
+			for id, serial := range resources.Serial.Devices {
+				fmt.Printf("  "+i18n.G("Device %d:")+"\n", id)
+				c.renderSerial(serial, "    ")
+			}
+		}
+
 		return nil
 	}
 
@@ -611,7 +641,13 @@ func (c *cmdInfo) remoteInfo(d incus.InstanceServer) error {
 		return err
 	}
 
-	data, err := yaml.Marshal(&serverStatus)
+	// Show the filtered output unless --show-sensitive is passed by the user.
+	var out any = &serverStatus
+	if !c.flagShowSensitive {
+		out = serverStatus.Filtered()
+	}
+
+	data, err := yaml.Dump(out, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -621,7 +657,7 @@ func (c *cmdInfo) remoteInfo(d incus.InstanceServer) error {
 	return nil
 }
 
-func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog bool) error {
+func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog string) error {
 	// Quick checks.
 	if c.flagTarget != "" {
 		return errors.New(i18n.G("--target cannot be used with instances"))
@@ -691,18 +727,18 @@ func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog bool
 		fmt.Printf("  "+i18n.G("Processes: %d")+"\n", inst.State.Processes)
 
 		// Disk usage
-		diskInfo := ""
+		var diskInfo strings.Builder
 		if inst.State.Disk != nil {
 			for entry, disk := range inst.State.Disk {
-				if disk.Usage != 0 {
-					diskInfo += fmt.Sprintf("    %s: %s\n", entry, units.GetByteSizeStringIEC(disk.Usage, 2))
+				if disk.Usage > 0 {
+					fmt.Fprintf(&diskInfo, "    %s: %s\n", entry, units.GetByteSizeStringIEC(disk.Usage, 2))
 				}
 			}
 		}
 
-		if diskInfo != "" {
+		if diskInfo.String() != "" {
 			fmt.Printf("  %s\n", i18n.G("Disk usage:"))
-			fmt.Print(diskInfo)
+			fmt.Print(diskInfo.String())
 		}
 
 		// CPU usage
@@ -740,7 +776,7 @@ func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog bool
 		}
 
 		// Network usage and IP info
-		networkInfo := ""
+		var networkInfo strings.Builder
 		if inst.State.Network != nil {
 			network := inst.State.Network
 
@@ -752,41 +788,54 @@ func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog bool
 			sort.Strings(netNames)
 
 			for _, netName := range netNames {
-				networkInfo += fmt.Sprintf("    %s:\n", netName)
-				networkInfo += fmt.Sprintf("      %s: %s\n", i18n.G("Type"), network[netName].Type)
-				networkInfo += fmt.Sprintf("      %s: %s\n", i18n.G("State"), strings.ToUpper(network[netName].State))
+				fmt.Fprintf(&networkInfo, "    %s:\n", netName)
+				fmt.Fprintf(&networkInfo, "      %s: %s\n", i18n.G("Type"), network[netName].Type)
+				fmt.Fprintf(&networkInfo, "      %s: %s\n", i18n.G("State"), strings.ToUpper(network[netName].State))
 				if network[netName].HostName != "" {
-					networkInfo += fmt.Sprintf("      %s: %s\n", i18n.G("Host interface"), network[netName].HostName)
+					fmt.Fprintf(&networkInfo, "      %s: %s\n", i18n.G("Host interface"), network[netName].HostName)
 				}
 
 				if network[netName].Hwaddr != "" {
-					networkInfo += fmt.Sprintf("      %s: %s\n", i18n.G("MAC address"), network[netName].Hwaddr)
+					fmt.Fprintf(&networkInfo, "      %s: %s\n", i18n.G("MAC address"), network[netName].Hwaddr)
 				}
 
 				if network[netName].Mtu != 0 {
-					networkInfo += fmt.Sprintf("      %s: %d\n", i18n.G("MTU"), network[netName].Mtu)
+					fmt.Fprintf(&networkInfo, "      %s: %d\n", i18n.G("MTU"), network[netName].Mtu)
 				}
 
-				networkInfo += fmt.Sprintf("      %s: %s\n", i18n.G("Bytes received"), units.GetByteSizeString(network[netName].Counters.BytesReceived, 2))
-				networkInfo += fmt.Sprintf("      %s: %s\n", i18n.G("Bytes sent"), units.GetByteSizeString(network[netName].Counters.BytesSent, 2))
-				networkInfo += fmt.Sprintf("      %s: %d\n", i18n.G("Packets received"), network[netName].Counters.PacketsReceived)
-				networkInfo += fmt.Sprintf("      %s: %d\n", i18n.G("Packets sent"), network[netName].Counters.PacketsSent)
+				fmt.Fprintf(&networkInfo, "      %s: %s\n", i18n.G("Bytes received"), units.GetByteSizeString(network[netName].Counters.BytesReceived, 2))
+				fmt.Fprintf(&networkInfo, "      %s: %s\n", i18n.G("Bytes sent"), units.GetByteSizeString(network[netName].Counters.BytesSent, 2))
+				fmt.Fprintf(&networkInfo, "      %s: %d\n", i18n.G("Packets received"), network[netName].Counters.PacketsReceived)
+				fmt.Fprintf(&networkInfo, "      %s: %d\n", i18n.G("Packets sent"), network[netName].Counters.PacketsSent)
 
-				networkInfo += fmt.Sprintf("      %s:\n", i18n.G("IP addresses"))
+				fmt.Fprintf(&networkInfo, "      %s:\n", i18n.G("IP addresses"))
 
 				for _, addr := range network[netName].Addresses {
 					if addr.Family == "inet" {
-						networkInfo += fmt.Sprintf("        %s:  %s/%s (%s)\n", addr.Family, addr.Address, addr.Netmask, addr.Scope)
+						fmt.Fprintf(&networkInfo, "        %s:  %s/%s (%s)\n", addr.Family, addr.Address, addr.Netmask, addr.Scope)
 					} else {
-						networkInfo += fmt.Sprintf("        %s: %s/%s (%s)\n", addr.Family, addr.Address, addr.Netmask, addr.Scope)
+						fmt.Fprintf(&networkInfo, "        %s: %s/%s (%s)\n", addr.Family, addr.Address, addr.Netmask, addr.Scope)
 					}
 				}
 			}
 		}
 
-		if networkInfo != "" {
+		if networkInfo.String() != "" {
 			fmt.Printf("  %s\n", i18n.G("Network usage:"))
-			fmt.Print(networkInfo)
+			fmt.Print(networkInfo.String())
+		}
+	}
+
+	// TPM devices
+	if len(inst.State.TPM) > 0 {
+		fmt.Println("\n" + i18n.G("TPM devices:"))
+
+		for _, name := range slices.Sorted(maps.Keys(inst.State.TPM)) {
+			fmt.Printf("  %s:\n", name)
+
+			for _, key := range inst.State.TPM[name].EndorsementKeys {
+				fmt.Printf("    "+i18n.G("Endorsement key (%s %d): %s")+"\n", key.Type, key.Size, key.Fingerprint)
+			}
 		}
 	}
 
@@ -889,23 +938,25 @@ func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog bool
 		_ = cli.RenderTable(os.Stdout, cli.TableFormatTable, backupHeader, backupData, inst.Backups)
 	}
 
-	if showLog {
+	if showLog != "" {
 		var log io.Reader
-		switch inst.Type {
-		case "container":
-			log, err = d.GetInstanceLogfile(name, "lxc.log")
-			if err != nil {
-				return err
-			}
 
-		case "virtual-machine":
-			log, err = d.GetInstanceLogfile(name, "qemu.log")
-			if err != nil {
-				return err
-			}
+		if showLog == "default" {
+			switch inst.Type {
+			case "container":
+				showLog = "lxc.log"
 
-		default:
-			return fmt.Errorf(i18n.G("Unsupported instance type: %s"), inst.Type)
+			case "virtual-machine":
+				showLog = "qemu.log"
+
+			default:
+				return fmt.Errorf(i18n.G("Unsupported instance type: %s"), inst.Type)
+			}
+		}
+
+		log, err = d.GetInstanceLogfile(name, showLog)
+		if err != nil {
+			return err
 		}
 
 		stuff, err := io.ReadAll(log)
@@ -913,7 +964,7 @@ func (c *cmdInfo) instanceInfo(d incus.InstanceServer, name string, showLog bool
 			return err
 		}
 
-		fmt.Printf("\n"+i18n.G("Log:")+"\n\n%s\n", string(stuff))
+		fmt.Printf("\n"+i18n.G("Log (%s):")+"\n\n%s\n", showLog, strings.TrimSpace(string(stuff)))
 	}
 
 	return nil

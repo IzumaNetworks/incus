@@ -7,33 +7,34 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
 
-	"github.com/gorilla/mux"
-
-	incus "github.com/lxc/incus/v6/client"
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/scriptlet"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	apiScriptlet "github.com/lxc/incus/v6/shared/api/scriptlet"
-	"github.com/lxc/incus/v6/shared/logger"
+	incus "github.com/lxc/incus/v7/client"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/scriptlet"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	apiScriptlet "github.com/lxc/incus/v7/shared/api/scriptlet"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // swagger:operation POST /1.0/instances/{name} instances instance_post
@@ -54,11 +55,16 @@ import (
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Instance name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: migration
 //	    description: Migration request
@@ -71,6 +77,10 @@ import (
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instancePost(d *Daemon, r *http.Request) response.Response {
@@ -83,7 +93,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	projectName := request.ProjectParam(r)
 	target := request.QueryParam(r, "target")
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -191,6 +201,10 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 
 			return nil
 		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		if id > 0 {
 			return response.Conflict(fmt.Errorf("Name %q already in use", req.Name))
 		}
@@ -200,6 +214,11 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	inst, err := instance.LoadByProjectAndName(s, projectName, name)
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// Pool and project changes are always migrations.
+	if req.Pool != "" || req.Project != "" {
+		req.Migration = true
 	}
 
 	// Handle simple instance renaming.
@@ -225,12 +244,23 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(errors.New("Instance snapshots cannot be moved on their own"))
 	}
 
+	if req.Refresh && req.Live {
+		return response.BadRequest(errors.New("Refresh migration can't be used with a stateful migration"))
+	}
+
 	// Checks for running instances.
 	if inst.IsRunning() {
 		if req.Pool != "" || req.Project != "" || target != "" {
-			// Stateless migrations need the instance stopped.
-			if !req.Live {
-				return response.BadRequest(errors.New("Instance must be stopped to be moved statelessly"))
+			if !req.Live && req.Refresh {
+				err := nearLiveMigrationSupported(s, inst, req, target)
+				if err != nil {
+					return response.BadRequest(err)
+				}
+			}
+
+			// A stateless move to another member would leave the instance running on the source.
+			if target != "" && target != inst.Location() && !req.Live && !req.Refresh {
+				return response.BadRequest(errors.New("Instance must be stopped for a stateless move to another cluster member"))
 			}
 
 			// Live migrations need a driver that saves runtime state.
@@ -254,9 +284,23 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 				}
 			}
 
-			// Project changes require a stopped instance.
 			if req.Project != "" {
-				return response.BadRequest(errors.New("Instance must be stopped to be moved across projects"))
+				if !req.Live {
+					return response.BadRequest(errors.New("Instance must be stopped for a stateless move across projects"))
+				}
+
+				if !s.ServerClustered {
+					return response.BadRequest(errors.New("Live project changes aren't supported on standalone systems"))
+				}
+
+				if target == "" {
+					return response.BadRequest(errors.New("Live project changes require the instance be moved to another cluster member"))
+				}
+
+				err := checkProjectMoveLive(r.Context(), s, inst, req.Project, req)
+				if err != nil {
+					return response.BadRequest(err)
+				}
 			}
 
 			// Name changes require a stopped instance.
@@ -282,6 +326,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	// If clustered, consider a new location for the instance.
 	var targetMemberInfo *db.NodeInfo
 	var targetCandidates []db.NodeInfo
+	var targetProject *api.Project
 	if s.ServerClustered && (target != "" || req.Project != "") {
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 			var targetGroupName string
@@ -292,7 +337,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 				return err
 			}
 
-			targetProject, err := p.ToAPI(ctx, tx.Tx())
+			targetProject, err = p.ToAPI(ctx, tx.Tx())
 			if err != nil {
 				return err
 			}
@@ -371,12 +416,12 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 						return err
 					}
 
-					dbProfileConfigs, err := dbCluster.GetAllProfileConfigs(ctx, tx.Tx())
+					dbProfileConfigs, err := dbCluster.GetReferencedProfileConfigs(ctx, tx.Tx(), dbProfiles)
 					if err != nil {
 						return err
 					}
 
-					dbProfileDevices, err := dbCluster.GetAllProfileDevices(ctx, tx.Tx())
+					dbProfileDevices, err := dbCluster.GetReferencedProfileDevices(ctx, tx.Tx(), dbProfiles)
 					if err != nil {
 						return err
 					}
@@ -426,12 +471,14 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 				// Get a new target.
 				targetMemberInfo, err = scriptlet.InstancePlacementRun(r.Context(), logger.Log, s, &req, targetCandidates, leaderAddress)
 				if err != nil {
+					logger.Warn("Instance placement scriptlet refused the move", logger.Ctx{"project": instProject, "instance": name, "err": err})
 					return response.BadRequest(fmt.Errorf("Failed instance placement scriptlet: %w", err))
 				}
 			} else {
 				// Validate the current target.
 				_, err = scriptlet.InstancePlacementRun(r.Context(), logger.Log, s, &req, targetCandidates, leaderAddress)
 				if err != nil {
+					logger.Warn("Instance placement scriptlet refused the move", logger.Ctx{"project": instProject, "instance": name, "err": err})
 					return response.BadRequest(fmt.Errorf("Failed instance placement scriptlet: %w", err))
 				}
 			}
@@ -454,7 +501,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 					return response.SmartError(errNoCapableMember(requiredDriver))
 				}
 
-				return response.InternalError(errors.New("Couldn't find a cluster member for the instance"))
+				return response.SmartError(project.NoCandidateMemberError(targetProject))
 			}
 
 			targetMemberInfo = &filteredCandidateMembers[0]
@@ -485,8 +532,17 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(errors.New("Requested target server is the same as current server"))
 	}
 
+	if req.Project != "" {
+		memberChange := targetMemberInfo != nil && targetMemberInfo.Name != inst.Location()
+
+		err = checkProjectMove(s, inst, req.Project, memberChange)
+		if err != nil {
+			return response.BadRequest(err)
+		}
+	}
+
 	// If the instance needs to move, make sure it doesn't have backups.
-	if targetMemberInfo != nil && targetMemberInfo.Name != inst.Location() {
+	if req.Project != "" || (targetMemberInfo != nil && targetMemberInfo.Name != inst.Location()) {
 		// Check if instance has backups.
 		var backups []string
 		err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -513,7 +569,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		// Setup the instance move operation.
 		run := func(op *operations.Operation) error {
 			inst.SetOperation(op)
-			return migrateInstance(context.TODO(), s, inst, req, sourceMemberInfo, targetMemberInfo, targetGroupName, op)
+			return migrateInstance(context.TODO(), s, inst, req, sourceMemberInfo, targetMemberInfo, targetGroupName, op, nil)
 		}
 
 		resources := map[string][]api.URL{}
@@ -527,10 +583,21 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Cross-server instance migration.
-	ws, err := newMigrationSource(inst, req.Live, req.InstanceOnly, req.AllowInconsistent, "", "", req.Target)
+	if req.Target != nil {
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.AllowMigrationTarget(tx, projectName)
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
+	ws, err := newMigrationSource(inst, req.Live, req.InstanceOnly, req.AllowInconsistent, "", "", req.Devices, nil, req.Target)
 	if err != nil {
 		return response.InternalError(err)
 	}
+
+	ws.keepPaused = req.KeepPaused
 
 	resources := map[string][]api.URL{}
 	resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", name)}
@@ -562,8 +629,28 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
+// errInstanceStorageInUse is returned when the storage of an instance may still be in use by another cluster member.
+var errInstanceStorageInUse = errors.New("Instance storage may still be in use by another cluster member")
+
 // Perform the server-side migration.
-func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance, req api.InstancePost, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, targetGroupName string, op *operations.Operation) error {
+func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance, req api.InstancePost, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, targetGroupName string, op *operations.Operation, progressHandler func(newOp api.Operation)) error {
+	if progressHandler == nil {
+		progressHandler = func(newOp api.Operation) {
+			_ = op.UpdateMetadata(newOp.Metadata)
+		}
+	}
+
+	// Let an in-flight start, stop or restart finish before deciding how to migrate.
+	instOp := operationlock.Get(inst.Project().Name, inst.Name())
+	if instOp != nil && instOp.ActionMatch(operationlock.ActionStart, operationlock.ActionStop, operationlock.ActionRestart) {
+		_ = instOp.Wait(ctx)
+	}
+
+	// A stopped instance can't be migrated live.
+	if req.Live && !inst.IsRunning() {
+		req.Live = false
+	}
+
 	// Load the instance storage pool.
 	sourcePool, err := storagePools.LoadByInstance(s, inst)
 	if err != nil {
@@ -588,6 +675,16 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 	// Handle migration of an instance away from an offline server (on shared storage).
 	if targetMemberInfo != nil && sourceMemberInfo != nil && sourceMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) && sourcePool.Driver().Info().Remote {
+		// The offline member may still be running the instance.
+		locked, err := sourcePool.IsInstanceLocked(inst, nil)
+		if err != nil {
+			return err
+		}
+
+		if locked {
+			return errInstanceStorageInUse
+		}
+
 		// Update the database records.
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			err := tx.UpdateInstanceNode(ctx, inst.Project().Name, inst.Name(), inst.Name(), targetMemberInfo.Name, sourcePool.ID(), volDBType)
@@ -644,6 +741,11 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	// Apply the config overrides.
 	maps.Copy(targetInstInfo.Config, req.Config)
 
+	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
+	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
+		targetInstInfo.Config["volatile.apply_nvram"] = "true"
+	}
+
 	// Apply the device overrides.
 	maps.Copy(targetInstInfo.Devices, req.Devices)
 
@@ -654,6 +756,15 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 	// Handle storage pool override.
 	if req.Pool != "" {
+		err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.GetStoragePoolID(ctx, req.Pool)
+
+			return err
+		})
+		if response.IsNotFoundError(err) {
+			return fmt.Errorf("Can't find a storage pool '%s' for the instance to use", req.Pool)
+		}
+
 		rootDevKey, rootDev, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
 		if err != nil {
 			return err
@@ -664,6 +775,15 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// Add the device to local config.
 		targetInstInfo.Devices[rootDevKey] = rootDev
+	}
+
+	// Enforce project restrictions against the overridden config, including the
+	// pool override, as the target member doesn't check cluster notifications.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowInstanceUpdate(tx, inst.Project().Name, inst.Name(), targetInstInfo.Writable(), inst.LocalConfig())
+	})
+	if err != nil {
+		return err
 	}
 
 	// Handle local changes (name, project, storage).
@@ -685,7 +805,8 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	}
 
 	// Handle pool and project moves for stopped instances.
-	if (req.Project != "" || req.Pool != "") && !req.Live {
+	sameMember := targetMemberInfo == nil || inst.Location() == targetMemberInfo.Name
+	if !req.Live && (req.Project != "" || (req.Pool != "" && sameMember)) {
 		// Get a local client.
 		args := &incus.ConnectionArgs{
 			SkipGetServer: true,
@@ -710,6 +831,10 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		target = target.UseProject(targetProject)
 
+		// The copy gets a new instance record, so its cluster group is set after the move.
+		instGroupName := targetInstInfo.Config["volatile.cluster.group"]
+		delete(targetInstInfo.Config, "volatile.cluster.group")
+
 		// Check if we have a root disk in local config.
 		_, _, err = internalInstance.GetRootDiskDevice(targetInstInfo.Devices)
 		if err != nil && req.Project != "" {
@@ -731,12 +856,12 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 					return err
 				}
 
-				profileConfigs, err := dbCluster.GetAllProfileConfigs(ctx, tx.Tx())
+				profileConfigs, err := dbCluster.GetReferencedProfileConfigs(ctx, tx.Tx(), rawProfiles)
 				if err != nil {
 					return err
 				}
 
-				profileDevices, err := dbCluster.GetAllProfileDevices(ctx, tx.Tx())
+				profileDevices, err := dbCluster.GetReferencedProfileDevices(ctx, tx.Tx(), rawProfiles)
 				if err != nil {
 					return err
 				}
@@ -810,11 +935,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		}
 
 		// Setup a progress handler.
-		handler := func(newOp api.Operation) {
-			_ = op.UpdateMetadata(newOp.Metadata)
-		}
-
-		_, err = destOp.AddHandler(handler)
+		_, err = destOp.AddHandler(progressHandler)
 		if err != nil {
 			return err
 		}
@@ -826,7 +947,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		}
 
 		// Delete the source instance.
-		err = inst.Delete(true)
+		err = inst.Delete(true, false)
 		if err != nil {
 			return err
 		}
@@ -844,10 +965,44 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			}
 		}
 
+		err = cleanupDependentDisks(s, inst, req.Devices, req.Project, op)
+		if err != nil {
+			return fmt.Errorf("Failed deleting instance dependent volumes on source member: %w", err)
+		}
+
 		// Reload the instance.
 		inst, err = instance.LoadByProjectAndName(s, targetProject, inst.Name())
 		if err != nil {
 			return err
+		}
+
+		// Keep the recorded cluster group only if the new member is still part of it.
+		if targetGroupName != "" {
+			instGroupName = targetGroupName
+		} else if instGroupName != "" && targetMemberInfo != nil {
+			var groupMembers []string
+
+			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+
+				groupMembers, err = tx.GetClusterGroupNodes(ctx, instGroupName)
+
+				return err
+			})
+			if err != nil {
+				return err
+			}
+
+			if !slices.Contains(groupMembers, targetMemberInfo.Name) {
+				instGroupName = ""
+			}
+		}
+
+		if instGroupName != "" {
+			err = inst.VolatileSet(map[string]string{"volatile.cluster.group": instGroupName})
+			if err != nil {
+				return err
+			}
 		}
 
 		// Clear the pool and project part of the request.
@@ -864,7 +1019,15 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return fmt.Errorf("Failed to connect to destination server %q: %w", targetMemberInfo.Address, err)
 		}
 
-		target = target.UseProject(inst.Project().Name)
+		// A project change can't reuse the instance record, so it goes over as a new instance.
+		targetProject := inst.Project().Name
+		clusterMoveSourceName := inst.Name()
+		if req.Project != "" {
+			targetProject = req.Project
+			clusterMoveSourceName = ""
+		}
+
+		target = target.UseProject(targetProject)
 		target = target.UseTarget(targetMemberInfo.Name)
 
 		// Get the source member info if missing.
@@ -890,8 +1053,58 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return fmt.Errorf("Failed getting source instance snapshots: %w", err)
 		}
 
+		// A requested stateless move of a running container is performed as a near-live migration.
+		nearLiveRestart := false
+		nearLiveReverter := revert.New()
+		defer nearLiveReverter.Fail()
+
+		// Copy of the instance's dependent volumes on local storage, only started for a
+		// near-live migration onto shared storage.
+		localDiskTransfer := dependentDiskTransfer{s: s, inst: inst, target: target, sourceMemberInfo: sourceMemberInfo, op: op}
+
+		if req.Refresh && !req.Live && inst.IsRunning() {
+			err := nearLiveMigrationSupported(s, inst, req, targetMemberInfo.Name)
+			if err != nil {
+				return err
+			}
+
+			// On shared storage there is nothing to pre-copy.
+			if !sourcePool.Driver().Info().Remote {
+				return migrateInstanceNearLive(ctx, s, inst, target, targetInstInfo, sourceMemberInfo, req.Devices, op, progressHandler)
+			}
+
+			// Copy the dependent volumes on local storage while the instance runs.
+			err = localDiskTransfer.start(ctx, nearLiveReverter)
+			if err != nil {
+				return err
+			}
+
+			err = instanceShutdownOrForceStop(s, inst, "cluster move")
+			if err != nil {
+				return err
+			}
+
+			nearLiveRestart = true
+
+			nearLiveReverter.Add(func() {
+				err := inst.Start(false)
+				if err != nil {
+					logger.Error("Failed restarting instance after failed near-live migration", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+				}
+			})
+
+			// Final transfer of local disks, with the instance stopped.
+			err = localDiskTransfer.finalTransfer(ctx)
+			if err != nil {
+				return err
+			}
+
+			// Prevent target instance start at this moment.
+			delete(targetInstInfo.Config, "volatile.last_state.power")
+		}
+
 		// Setup a new migration source.
-		sourceMigration, err := newMigrationSource(inst, req.Live, false, req.AllowInconsistent, inst.Name(), req.Pool, nil)
+		sourceMigration, err := newMigrationSource(inst, req.Live, false, req.AllowInconsistent, clusterMoveSourceName, req.Pool, req.Devices, localDiskTransfer.diskNames(), nil)
 		if err != nil {
 			return fmt.Errorf("Failed setting up instance migration on source: %w", err)
 		}
@@ -946,7 +1159,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 				Websockets:  sourceSecrets,
 				Certificate: string(networkCert.PublicKey()),
 				Live:        req.Live,
-				Source:      inst.Name(),
+				Source:      clusterMoveSourceName,
 			},
 		})
 		if err != nil {
@@ -954,35 +1167,37 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		}
 
 		// Setup a progress handler.
-		handler := func(newOp api.Operation) {
-			_ = op.UpdateMetadata(newOp.Metadata)
-		}
-
-		_, err = destOp.AddHandler(handler)
+		_, err = destOp.AddHandler(progressHandler)
 		if err != nil {
 			return err
 		}
 
-		// Wait for the migration to complete.
+		// Wait for the migration to complete, letting the destination clean up after a source failure.
 		err = sourceOp.Wait(context.Background())
 		if err != nil {
+			_ = destOp.Wait()
+
 			return fmt.Errorf("Instance move to destination failed on source: %w", err)
 		}
 
-		err = destOp.Wait()
-		if err != nil {
-			return fmt.Errorf("Instance move to destination failed: %w", err)
+		// A live migration on the same shared storage is handed over once the source succeeds,
+		// so the database record must follow the instance even if the destination reported an error.
+		destErr := destOp.Wait()
+		if destErr != nil && (!req.Live || !sourcePool.Driver().Info().Remote || req.Pool != "" || req.Project != "") {
+			return fmt.Errorf("Instance move to destination failed: %w", destErr)
 		}
 
 		// Update the database post-migration.
 		err = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// Update instance DB record to indicate its location on the new cluster member.
-			err = tx.UpdateInstanceNode(ctx, inst.Project().Name, inst.Name(), inst.Name(), targetMemberInfo.Name, sourcePool.ID(), volDBType)
-			if err != nil {
-				return fmt.Errorf("Failed updating cluster member to %q for instance %q: %w", targetMemberInfo.Name, inst.Name(), err)
+			if req.Project == "" {
+				// Update instance DB record to indicate its location on the new cluster member.
+				err = tx.UpdateInstanceNode(ctx, inst.Project().Name, inst.Name(), inst.Name(), targetMemberInfo.Name, sourcePool.ID(), volDBType)
+				if err != nil {
+					return fmt.Errorf("Failed updating cluster member to %q for instance %q: %w", targetMemberInfo.Name, inst.Name(), err)
+				}
 			}
 
-			id, err := dbCluster.GetInstanceID(ctx, tx.Tx(), inst.Project().Name, inst.Name())
+			id, err := dbCluster.GetInstanceID(ctx, tx.Tx(), targetProject, inst.Name())
 			if err != nil {
 				return fmt.Errorf("Failed to get ID of moved instance: %w", err)
 			}
@@ -996,7 +1211,28 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 				err = tx.CreateInstanceConfig(ctx, int(id), map[string]string{"volatile.cluster.group": targetGroupName})
 				if err != nil {
-					return fmt.Errorf("Failed to set volatile.apply_template config key: %w", err)
+					return fmt.Errorf("Failed to set volatile.cluster.group config key: %w", err)
+				}
+			} else if targetMemberInfo != nil {
+				config, err := dbCluster.GetInstanceConfig(ctx, tx.Tx(), inst.ID())
+				if err != nil {
+					return err
+				}
+
+				// Remove 'volatile.cluster.group' if the instance is on a node outside the specified cluster group.
+				group := config["volatile.cluster.group"]
+				if group != "" {
+					groupMembers, err := tx.GetClusterGroupNodes(ctx, group)
+					if err != nil {
+						return err
+					}
+
+					if !slices.Contains(groupMembers, targetMemberInfo.Name) {
+						err = tx.DeleteInstanceConfigKey(ctx, id, "volatile.cluster.group")
+						if err != nil {
+							return fmt.Errorf("Failed to remove volatile.cluster.group config key: %w", err)
+						}
+					}
 				}
 			}
 
@@ -1023,12 +1259,30 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return err
 		}
 
-		// Cleanup instance paths on source member if using remote shared storage
-		// and there was no storage pool change.
-		if sourcePool.Driver().Info().Remote && req.Pool == "" {
+		// The instance now belongs to the target member, so restarting the source is no longer the right thing to do on failure.
+		nearLiveReverter.Success()
+
+		// A project change leaves a full instance record behind on the source member.
+		if req.Project != "" {
+			// The instance runs on the target member now, so the source is only a left-over copy.
+			if inst.IsRunning() {
+				err = inst.Stop(false)
+				if err != nil {
+					return fmt.Errorf("Failed stopping instance on source member: %w", err)
+				}
+			}
+
+			err = inst.Delete(true, false)
+			if err != nil {
+				return fmt.Errorf("Failed deleting instance on source member: %w", err)
+			}
+		} else if sourcePool.Driver().Info().Remote && req.Pool == "" {
+			// Cleanup instance paths on source member if using remote shared storage
+			// and there was no storage pool change.
+			// The instance already belongs to the target, so leftovers here can't fail the move.
 			err = sourcePool.CleanupInstancePaths(inst, nil)
 			if err != nil {
-				return fmt.Errorf("Failed cleaning up instance paths on source member: %w", err)
+				logger.Warn("Failed cleaning up instance paths on source member", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
 			}
 		} else {
 			// Delete the instance on source member if pool isn't remote shared storage.
@@ -1039,7 +1293,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 				// Delete the snapshots in reverse order.
 				k = snapshotCount - 1 - k
 
-				err = sourcePool.DeleteInstanceSnapshot(snapshots[k], nil)
+				err = sourcePool.DeleteInstanceSnapshot(snapshots[k], false, nil)
 				if err != nil {
 					return fmt.Errorf("Failed delete instance snapshot %q on source member: %w", snapshots[k].Name(), err)
 				}
@@ -1050,7 +1304,257 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 				return fmt.Errorf("Failed deleting instance on source member: %w", err)
 			}
 		}
+
+		err = cleanupDependentDisks(s, inst, req.Devices, req.Project, op)
+		if err != nil {
+			return fmt.Errorf("Failed deleting instance dependent volumes on source member: %w", err)
+		}
+
+		// The volumes following the instance were only transferred on a cluster move.
+		if clusterMoveSourceName != "" {
+			err = cleanupFollowingDisks(s, inst, op)
+			if err != nil {
+				return fmt.Errorf("Failed deleting instance following volumes on source member: %w", err)
+			}
+		}
+
+		localDiskTransfer.deleteSnapshots()
+
+		// Start the target instance for a near-live migration onto shared storage.
+		if nearLiveRestart {
+			startOp, err := target.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "start"}, "")
+			if err == nil {
+				err = startOp.Wait()
+			}
+
+			if err != nil {
+				return fmt.Errorf("Failed starting instance on target member: %w", err)
+			}
+		}
+
+		if destErr != nil {
+			return fmt.Errorf("Instance moved to %q but destination reported an error: %w", targetMemberInfo.Name, destErr)
+		}
 	}
 
 	return nil
+}
+
+// cleanupDependentDisks removes dependent volumes from the source after migration if needed.
+func cleanupDependentDisks(s *state.State, inst instance.Instance, deviceOverrides api.DevicesMap, targetProject string, op *operations.Operation) error {
+	volProject, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	// A volume only left the source project if the two projects have separate storage volumes.
+	volumeProjectChanged := false
+	if targetProject != "" {
+		targetVolProject, err := project.StorageVolumeProject(s.DB.Cluster, targetProject, db.StoragePoolVolumeTypeCustom)
+		if err != nil {
+			return err
+		}
+
+		volumeProjectChanged = targetVolProject != volProject
+	}
+
+	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		diskPool, err := storagePools.LoadByName(s, dev.Config["pool"])
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+
+		// If new disk was created than delete source volume.
+		override, ok := deviceOverrides[dev.Name]
+		if ok {
+			overrideVolName, _ := internalInstance.SplitVolumeSource(override["source"])
+			if (override["source"] != "" && overrideVolName != volName) || (override["pool"] != "" && override["pool"] != dev.Config["pool"]) {
+				_ = diskPool.DeleteCustomVolume(volProject, volName, op)
+			}
+		}
+
+		// Volumes on remote pools cannot be removed, unless they were copied into another project.
+		if diskPool.Driver().Info().Remote && !volumeProjectChanged {
+			return nil
+		}
+
+		_ = diskPool.DeleteCustomVolume(volProject, volName, op)
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// cleanupFollowingDisks removes the volumes that followed the instance from the source member.
+func cleanupFollowingDisks(s *state.State, inst instance.Instance, op *operations.Operation) error {
+	volProject, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	return storagePools.ForEachFollowingDisk(s, inst, func(dev deviceConfig.DeviceNamed, pool storagePools.Pool, dbVol *db.StorageVolume) error {
+		_ = pool.DeleteCustomVolume(volProject, dbVol.Name, op)
+
+		return nil
+	})
+}
+
+// checkProjectMove validates that an instance can be moved to the given project.
+func checkProjectMove(s *state.State, inst instance.Instance, targetProject string, memberChange bool) error {
+	srcVolProject, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	dstVolProject, err := project.StorageVolumeProject(s.DB.Cluster, targetProject, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	sharedVolumes := srcVolProject == dstVolProject
+
+	dependentDisks := []string{}
+	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		dependentDisks = append(dependentDisks, dev.Name)
+
+		if !sharedVolumes {
+			return nil
+		}
+
+		// With a shared volume project, only a volume on a local pool can follow, onto another member.
+		diskPool, err := storagePools.LoadByName(s, dev.Config["pool"])
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		if diskPool.Driver().Info().Remote || !memberChange {
+			return fmt.Errorf("Dependent disk %q can't follow the instance, as both projects share their storage volumes", dev.Name)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if sharedVolumes {
+		return nil
+	}
+
+	// Other attached custom volumes are left behind when the volume project changes.
+	for _, dev := range inst.ExpandedDevices().Sorted() {
+		if dev.Config["type"] != "disk" || dev.Config["path"] == "/" || dev.Config["pool"] == "" || dev.Config["source"] == "" {
+			continue
+		}
+
+		if slices.Contains(dependentDisks, dev.Name) {
+			continue
+		}
+
+		return fmt.Errorf("Device %q uses a custom volume which isn't available in project %q", dev.Name, targetProject)
+	}
+
+	return nil
+}
+
+// checkProjectMoveLive validates that a running instance can be handed over to the target project unchanged.
+func checkProjectMoveLive(ctx context.Context, s *state.State, inst instance.Instance, targetProject string, req api.InstancePost) error {
+	profileNames := req.Profiles
+	if profileNames == nil {
+		profileNames = make([]string, 0, len(inst.Profiles()))
+		for _, profile := range inst.Profiles() {
+			profileNames = append(profileNames, profile.Name)
+		}
+	}
+
+	profiles := make([]api.Profile, 0, len(profileNames))
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProfiles, err := dbCluster.GetProfilesIfEnabled(ctx, tx.Tx(), targetProject, profileNames)
+		if err != nil {
+			return err
+		}
+
+		profileConfigs, err := dbCluster.GetReferencedProfileConfigs(ctx, tx.Tx(), dbProfiles)
+		if err != nil {
+			return err
+		}
+
+		profileDevices, err := dbCluster.GetReferencedProfileDevices(ctx, tx.Tx(), dbProfiles)
+		if err != nil {
+			return err
+		}
+
+		profilesByName := make(map[string]dbCluster.Profile, len(dbProfiles))
+		for _, dbProfile := range dbProfiles {
+			profilesByName[dbProfile.Name] = dbProfile
+		}
+
+		// Expansion is order sensitive, so follow the instance's own profile order.
+		for _, profileName := range profileNames {
+			dbProfile, found := profilesByName[profileName]
+			if !found {
+				return fmt.Errorf("Requested profile %q doesn't exist in project %q", profileName, targetProject)
+			}
+
+			apiProfile, err := dbProfile.ToAPI(ctx, tx.Tx(), profileConfigs, profileDevices)
+			if err != nil {
+				return err
+			}
+
+			profiles = append(profiles, *apiProfile)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	localDevices := inst.LocalDevices().CloneNative()
+	maps.Copy(localDevices, req.Devices)
+
+	// A live hand-over can't apply a different device set to the running instance.
+	targetDevices := db.ExpandInstanceDevices(deviceConfig.NewDevices(localDevices), profiles)
+	currentDevices := inst.ExpandedDevices()
+
+	for name, dev := range targetDevices {
+		current, ok := currentDevices[name]
+		if !ok {
+			return fmt.Errorf("Device %q is only present in project %q, which a live migration can't apply", name, targetProject)
+		}
+
+		if !maps.Equal(current, dev) {
+			return fmt.Errorf("Device %q differs in project %q, which a live migration can't apply", name, targetProject)
+		}
+	}
+
+	for name := range currentDevices {
+		_, ok := targetDevices[name]
+		if !ok {
+			return fmt.Errorf("Device %q is missing from project %q, which a live migration can't apply", name, targetProject)
+		}
+	}
+
+	// The target member skips this check, as it receives the instance as a cluster notification.
+	localConfig := maps.Clone(inst.LocalConfig())
+	maps.Copy(localConfig, req.Config)
+
+	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowInstanceCreation(tx, targetProject, api.InstancesPost{
+			Name: inst.Name(),
+			Type: inst.Type().ToAPI(),
+			InstancePut: api.InstancePut{
+				Config:   localConfig,
+				Devices:  localDevices,
+				Profiles: profileNames,
+			},
+		})
+	})
 }

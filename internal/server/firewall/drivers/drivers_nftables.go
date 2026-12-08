@@ -9,18 +9,17 @@ import (
 	"net"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"text/template"
 
 	"github.com/google/uuid"
+	"github.com/mdlayher/netx/eui64"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 const (
@@ -33,9 +32,6 @@ const (
 // to contain underscores (where as instance name is not).
 const nftablesChainSeparator = "."
 
-// nftablesMinVersion We need at least 0.9.1 as this was when the arp ether saddr filters were added.
-const nftablesMinVersion = "0.9.1"
-
 // Nftables is an implementation of Incus firewall using nftables.
 type Nftables struct{}
 
@@ -46,60 +42,10 @@ func (d Nftables) String() string {
 
 // Compat returns whether the driver backend is in use, and any host compatibility errors.
 func (d Nftables) Compat() (bool, error) {
-	// Get the kernel version.
-	uname, err := linux.Uname()
-	if err != nil {
-		return false, err
-	}
-
-	// We require a >= 5.2 kernel to avoid weird conflicts with xtables and support for inet table NAT rules.
-	releaseLen := len(uname.Release)
-	if releaseLen > 1 {
-		verErr := errors.New("Kernel version does not meet minimum requirement of 5.2")
-		releaseParts := strings.SplitN(uname.Release, ".", 3)
-		if len(releaseParts) < 2 {
-			return false, fmt.Errorf("Failed parsing kernel version number into parts: %w", err)
-		}
-
-		majorVer := releaseParts[0]
-		majorVerInt, err := strconv.Atoi(majorVer)
-		if err != nil {
-			return false, fmt.Errorf("Failed parsing kernel major version number %q: %w", majorVer, err)
-		}
-
-		if majorVerInt < 5 {
-			return false, verErr
-		}
-
-		if majorVerInt == 5 {
-			minorVer := releaseParts[1]
-			minorVerInt, err := strconv.Atoi(minorVer)
-			if err != nil {
-				return false, fmt.Errorf("Failed parsing kernel minor version number %q: %w", minorVer, err)
-			}
-
-			if minorVerInt < 2 {
-				return false, verErr
-			}
-		}
-	}
-
-	// Check if nftables nft command exists, if not use xtables.
-	_, err = exec.LookPath("nft")
+	// Check if nftables nft command exists.
+	_, err := exec.LookPath("nft")
 	if err != nil {
 		return false, fmt.Errorf("Backend command %q missing", "nft")
-	}
-
-	// Get nftables version.
-	nftVersion, err := d.hostVersion()
-	if err != nil {
-		return false, fmt.Errorf("Failed detecting nft version: %w", err)
-	}
-
-	// Check nft version meets minimum required.
-	minVer, _ := version.NewDottedVersion(nftablesMinVersion)
-	if nftVersion.Compare(minVer) < 0 {
-		return false, fmt.Errorf("nft version %q is too low, need %q or above", nftVersion, nftablesMinVersion)
 	}
 
 	// Check that nftables works at all (some kernels let you list ruleset despite missing support).
@@ -142,7 +88,7 @@ type nftGenericItem struct {
 // nftParseRuleset parses the ruleset and returns the generic parts as a slice of items.
 func (d Nftables) nftParseRuleset() ([]nftGenericItem, error) {
 	// Dump ruleset as JSON. Use -nn flags to avoid doing DNS lookups of IPs mentioned in any rules.
-	cmd := exec.Command("nft", "--json", "-nn", "list", "ruleset")
+	cmd := exec.Command("nft", "--terse", "--json", "-nn", "list", "ruleset")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -153,8 +99,6 @@ func (d Nftables) nftParseRuleset() ([]nftGenericItem, error) {
 		return nil, err
 	}
 
-	defer func() { _ = cmd.Wait() }()
-
 	// This only extracts certain generic parts of the ruleset, see man libnftables-json for more info.
 	v := &struct {
 		Nftables []map[string]nftGenericItem `json:"nftables"`
@@ -162,6 +106,7 @@ func (d Nftables) nftParseRuleset() ([]nftGenericItem, error) {
 
 	err = json.NewDecoder(stdout).Decode(v)
 	if err != nil {
+		_ = cmd.Wait()
 		return nil, err
 	}
 
@@ -188,17 +133,6 @@ func (d Nftables) nftParseRuleset() ([]nftGenericItem, error) {
 	}
 
 	return items, nil
-}
-
-// GetVersion returns the version of nftables.
-func (d Nftables) hostVersion() (*version.DottedVersion, error) {
-	output, err := subprocess.RunCommandCLocale("nft", "--version")
-	if err != nil {
-		return nil, fmt.Errorf("Failed to check nftables version: %w", err)
-	}
-
-	lines := strings.Split(string(output), " ")
-	return version.Parse(strings.TrimPrefix(lines[1], "v"))
 }
 
 // networkSetupForwardingPolicy allows forwarding dependent on boolean argument.
@@ -238,10 +172,10 @@ func (d Nftables) networkSetupForwardingPolicy(networkName string, ip4Allow *boo
 	return nil
 }
 
-// networkSetupOutboundNAT configures outbound NAT.
+// NetworkSetupOutboundNAT configures outbound NAT.
 // If srcIP is non-nil then SNAT is used with the specified address, otherwise MASQUERADE mode is used.
 // Append mode is always on and so the append argument is ignored.
-func (d Nftables) networkSetupOutboundNAT(networkName string, SNATV4 *SNATOpts, SNATV6 *SNATOpts) error {
+func (d Nftables) NetworkSetupOutboundNAT(networkName string, SNATV4 *SNATOpts, SNATV6 *SNATOpts) error {
 	rules := make(map[string]*SNATOpts)
 
 	tplFields := map[string]any{
@@ -288,6 +222,7 @@ func (d Nftables) networkSetupICMPDHCPDNSAccess(networkName string, ipVersions [
 		"networkName":    networkName,
 		"family":         "inet",
 		"ipFamilies":     ipFamilies,
+		"udpChecksum":    !linux.RunningInUserNS(),
 	}
 
 	err := d.applyNftConfig(nftablesNetICMPDHCPDNS, tplFields)
@@ -330,8 +265,20 @@ func (d Nftables) NetworkSetup(networkName string, opts Opts) error {
 		}
 	}
 
+	// Add the network to the managed bridges set, traffic between those isn't NAT-ed.
+	tplFields := map[string]any{
+		"namespace":   nftablesNamespace,
+		"family":      "inet",
+		"networkName": networkName,
+	}
+
+	err := d.applyNftConfig(nftablesNetBridgesSet, tplFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding network %q to the managed bridges set: %w", networkName, err)
+	}
+
 	if opts.SNATV4 != nil || opts.SNATV6 != nil {
-		err := d.networkSetupOutboundNAT(networkName, opts.SNATV4, opts.SNATV6)
+		err := d.NetworkSetupOutboundNAT(networkName, opts.SNATV4, opts.SNATV6)
 		if err != nil {
 			return err
 		}
@@ -388,6 +335,10 @@ func (d Nftables) NetworkClear(networkName string, _ bool, _ []uint) error {
 		return fmt.Errorf("Failed clearing nftables rules for network %q: %w", networkName, err)
 	}
 
+	// Remove the network from the managed bridges set.
+	// This will fail if the set doesn't exist or the network was never added to it.
+	_, _ = subprocess.RunCommand("nft", "delete", "element", "inet", nftablesNamespace, "bridges", fmt.Sprintf("{ %q }", networkName))
+
 	// Attempt to delete our address sets.
 	// This will fail so long as there are still rules referencing them (other networks).
 	_ = d.RemoveIncusAddressSets("bridge")
@@ -424,8 +375,8 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		tplFields["macFiltering"] = true
 	}
 
-	// Filter unwanted ethernet frames when using IP filtering.
-	if len(IPv4Nets)+len(IPv6Nets) > 0 {
+	// Filter unwanted ethernet frames when using IP filtering, including when a family is blocked.
+	if IPv4Nets != nil || IPv6Nets != nil {
 		tplFields["filterUnwantedFrames"] = true
 		tplFields["macFiltering"] = true
 	}
@@ -443,6 +394,16 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 	if IPv6Nets != nil && len(IPv6Nets) == 0 {
 		tplFields["ipv6FilterAll"] = true
 		tplFields["macFiltering"] = true
+	}
+
+	// Allow the EUI-64 link-local address so NDP and DHCPv6 replies to the instance keep working.
+	if len(IPv6Nets) > 0 {
+		linkLocal, err := eui64.ParseMAC(net.ParseIP("fe80::"), mac)
+		if err != nil {
+			return err
+		}
+
+		IPv6Nets = append(slices.Clone(IPv6Nets), &net.IPNet{IP: linkLocal, Mask: net.CIDRMask(128, 128)})
 	}
 
 	ipv6NetsList := make([]string, 0, len(IPv6Nets))
@@ -484,9 +445,68 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 	tplFields["dnsIPv4"] = IPv4DNS
 	tplFields["dnsIPv6"] = IPv6DNS
 
+	// Replace any existing chains in the same transaction so a failure leaves them untouched.
+	existingChains, err := d.findChains([]string{"bridge"}, deviceLabel, "in", "fwd", "out")
+	if err != nil {
+		return err
+	}
+
+	preamble := []string{}
+	for _, chain := range existingChains {
+		preamble = append(preamble, fmt.Sprintf("flush chain %s %s %s", chain.Family, nftablesNamespace, chain.Name), fmt.Sprintf("delete chain %s %s %s", chain.Family, nftablesNamespace, chain.Name))
+	}
+
+	tplFields["preamble"] = preamble
+
 	err = d.applyNftConfig(nftablesInstanceBridgeFilter, tplFields)
 	if err != nil {
 		return fmt.Errorf("Failed adding bridge filter rules for instance device %q (%s): %w", deviceLabel, tplFields["family"], err)
+	}
+
+	// The bridge hooks run after the frame has been recorded against this port, so the source MAC
+	// also has to be filtered at the device's ingress.
+	if tplFields["macFiltering"] != nil {
+		err = d.instanceSetupSrcMACFilter(deviceLabel, hostName, hwAddr)
+		if err != nil {
+			return err
+		}
+	} else {
+		err = d.removeChains([]string{"netdev"}, deviceLabel, "srcmac")
+		if err != nil {
+			return fmt.Errorf("Failed clearing source MAC filter for instance device %q: %w", deviceLabel, err)
+		}
+	}
+
+	return nil
+}
+
+// instanceSetupSrcMACFilter installs the device ingress chain dropping spoofed source MACs.
+func (d Nftables) instanceSetupSrcMACFilter(deviceLabel string, hostName string, hwAddr string) error {
+	tplFields := map[string]any{
+		"namespace":      nftablesNamespace,
+		"chainSeparator": nftablesChainSeparator,
+		"family":         "netdev",
+		"deviceLabel":    deviceLabel,
+		"hostName":       hostName,
+		"hwAddr":         hwAddr,
+	}
+
+	// Replace any existing chain in the same transaction so a failure leaves it untouched.
+	existingChains, err := d.findChains([]string{"netdev"}, deviceLabel, "srcmac")
+	if err != nil {
+		return err
+	}
+
+	preamble := []string{}
+	for _, chain := range existingChains {
+		preamble = append(preamble, fmt.Sprintf("flush chain %s %s %s", chain.Family, nftablesNamespace, chain.Name), fmt.Sprintf("delete chain %s %s %s", chain.Family, nftablesNamespace, chain.Name))
+	}
+
+	tplFields["preamble"] = preamble
+
+	err = d.applyNftConfig(nftablesInstanceSrcMACFilter, tplFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding source MAC filter for instance device %q: %w", deviceLabel, err)
 	}
 
 	return nil
@@ -500,6 +520,89 @@ func (d Nftables) InstanceClearBridgeFilter(projectName string, instanceName str
 	err := d.removeChains([]string{"bridge"}, deviceLabel, "in", "fwd", "out")
 	if err != nil {
 		return fmt.Errorf("Failed clearing bridge filter rules for instance device %q: %w", deviceLabel, err)
+	}
+
+	err = d.removeChains([]string{"netdev"}, deviceLabel, "srcmac")
+	if err != nil {
+		return fmt.Errorf("Failed clearing source MAC filter for instance device %q: %w", deviceLabel, err)
+	}
+
+	return nil
+}
+
+// InstanceSetupRoutedFilter applies network ACLs to a routed NIC's host-side interface in the inet family.
+func (d Nftables) InstanceSetupRoutedFilter(projectName string, instanceName string, deviceName string, hostName string, vrf bool, aclRules []ACLRule) error {
+	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
+
+	nftRules, err := d.aclRulesToNftRules(hostName, aclRules)
+	if err != nil {
+		return fmt.Errorf("Failed generating routed ACL rules for instance device %q: %w", deviceLabel, err)
+	}
+
+	// In a VRF, the input and forward hooks see the VRF device as iifname, so match the enslaved device instead.
+	inMatch := "iifname"
+	if vrf {
+		inMatch = "meta sdifname"
+	}
+
+	hostNameQuoted := "\"" + hostName + "\""
+	egressRules := func(rules ...string) []string {
+		out := make([]string, 0, len(rules))
+		for _, rule := range rules {
+			out = append(out, strings.Replace(rule, "iifname "+hostNameQuoted, inMatch+" "+hostNameQuoted, 1))
+		}
+
+		return out
+	}
+
+	tplFields := map[string]any{
+		"namespace":      nftablesNamespace,
+		"chainSeparator": nftablesChainSeparator,
+		"family":         "inet",
+		"deviceLabel":    deviceLabel,
+		"hostName":       hostName,
+		"inMatch":        inMatch,
+
+		// Egress rules match traffic from the instance, reject works in every inet hook.
+		"aclEgressDropRules":   egressRules(nftRules.inDropRules...),
+		"aclEgressRejectRules": egressRules(nftRules.inRejectRules...),
+		"aclEgressAcceptRules": egressRules(append(nftRules.inAcceptRules4, nftRules.inAcceptRules6...)...),
+		"aclEgressDefaultRule": egressRules(nftRules.defaultInRule)[0],
+
+		// Ingress rules match traffic to the instance.
+		"aclIngressDropRules":   nftRules.outDropRules,
+		"aclIngressAcceptRules": nftRules.outAcceptRules,
+		"aclIngressDefaultRule": nftRules.defaultOutRule,
+	}
+
+	// Replace any existing chains in the same transaction so a failure leaves them untouched.
+	existingChains, err := d.findChains([]string{"inet"}, deviceLabel, nftablesRoutedFilterChains...)
+	if err != nil {
+		return err
+	}
+
+	preamble := []string{}
+	for _, chain := range existingChains {
+		preamble = append(preamble, fmt.Sprintf("flush chain %s %s %s", chain.Family, nftablesNamespace, chain.Name), fmt.Sprintf("delete chain %s %s %s", chain.Family, nftablesNamespace, chain.Name))
+	}
+
+	tplFields["preamble"] = preamble
+
+	err = d.applyNftConfig(nftablesInstanceRoutedFilter, tplFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding routed filter rules for instance device %q (%s): %w", deviceLabel, tplFields["family"], err)
+	}
+
+	return nil
+}
+
+// InstanceClearRoutedFilter removes the filter rules that apply network ACLs to a routed NIC.
+func (d Nftables) InstanceClearRoutedFilter(projectName string, instanceName string, deviceName string) error {
+	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
+
+	err := d.removeChains([]string{"inet"}, deviceLabel, nftablesRoutedFilterChains...)
+	if err != nil {
+		return fmt.Errorf("Failed clearing routed filter rules for instance device %q: %w", deviceLabel, err)
 	}
 
 	return nil
@@ -531,7 +634,21 @@ func (d Nftables) InstanceSetupProxyNAT(projectName string, instanceName string,
 		ipFamily = "ip6"
 	}
 
-	listenAddressStr := forward.ListenAddress.String()
+	// A wildcard listen address means traffic to any destination address is forwarded, so the
+	// destination address match is omitted from the generated rules.
+	listenAddressStr := ""
+	if !forward.ListenAddress.IsUnspecified() {
+		listenAddressStr = forward.ListenAddress.String()
+	}
+
+	// Only used for wildcard listen addresses, where no address match constrains the family.
+	nfProto := "ipv4"
+	loopbackNet := "127.0.0.0/8"
+	if ipFamily == "ip6" {
+		nfProto = "ipv6"
+		loopbackNet = "::1/128"
+	}
+
 	targetAddressStr := forward.TargetAddress.String()
 
 	// Generate slices of rules to add.
@@ -563,6 +680,8 @@ func (d Nftables) InstanceSetupProxyNAT(projectName string, instanceName string,
 
 		dnatRules = append(dnatRules, map[string]any{
 			"ipFamily":      ipFamily,
+			"nfProto":       nfProto,
+			"loopbackNet":   loopbackNet,
 			"protocol":      forward.Protocol,
 			"listenAddress": listenAddressStr,
 			"listenPorts":   portRangeStr(listenPortRange, "-"),
@@ -671,7 +790,6 @@ func (d Nftables) aclRulesToNftRules(hostName string, aclRules []ACLRule) (*nftR
 					nftRules.defaultInRuleConverted = nftRules.defaultInRule
 				}
 			} else {
-
 				if rule.Action == "reject" {
 					// Always convert ingress reject rules to drop rules to address nftables limitation.
 					rule.Action = "drop"
@@ -709,14 +827,14 @@ func (d Nftables) aclRulesToNftRules(hostName string, aclRules []ACLRule) (*nftR
 
 		switch rule.Direction {
 		case "ingress":
-			switch {
-			case rule.Action == "drop":
+			switch rule.Action {
+			case "drop":
 				nftRules.outDropRules = append(nftRules.outDropRules, newNftRules...)
 
-			case rule.Action == "reject":
+			case "reject":
 				nftRules.outDropRules = append(nftRules.outDropRules, newNftRules...)
 
-			case rule.Action == "allow":
+			case "allow":
 				nftRules.outAcceptRules = append(nftRules.outAcceptRules, newNftRules...)
 
 			default:
@@ -724,11 +842,11 @@ func (d Nftables) aclRulesToNftRules(hostName string, aclRules []ACLRule) (*nftR
 			}
 
 		case "egress":
-			switch {
-			case rule.Action == "drop":
+			switch rule.Action {
+			case "drop":
 				nftRules.inDropRules = append(nftRules.inDropRules, newNftRules...)
 
-			case rule.Action == "reject":
+			case "reject":
 				nftRules.inRejectRules = append(nftRules.inRejectRules, newNftRules...)
 
 				// Generate reject rule converted to a drop rule.
@@ -741,7 +859,7 @@ func (d Nftables) aclRulesToNftRules(hostName string, aclRules []ACLRule) (*nftR
 
 				nftRules.inRejectRulesConverted = append(nftRules.inRejectRulesConverted, newNftRules...)
 
-			case rule.Action == "allow":
+			case "allow":
 				if len(nft4Rules) != 0 {
 					nftRules.inAcceptRules4 = append(nftRules.inAcceptRules4, nft4Rules...)
 				}
@@ -778,11 +896,9 @@ func (d Nftables) aclRuleToNftRules(hostNameQuoted string, rule ACLRule) ([]stri
 		if err != nil {
 			return nil, nil, nil, err
 		}
+	}
 
-		if len(nft6Rules) == 0 {
-			return nil, nil, nil, errors.New("Invalid empty rule generated")
-		}
-	} else if len(nft4Rules) == 0 {
+	if len(nft4Rules) == 0 && len(nft6Rules) == 0 {
 		return nil, nil, nil, errors.New("Invalid empty rule generated")
 	}
 
@@ -801,15 +917,21 @@ func (d Nftables) aclRuleToNftRules(hostNameQuoted string, rule ACLRule) ([]stri
 // applyNftConfig loads the specified config template and then applies it to the common template before sending to
 // the nft command to be atomically applied to the system.
 func (d Nftables) applyNftConfig(tpl *template.Template, tplFields map[string]any) error {
+	// Clone the common table template so concurrent callers don't share parse trees.
+	tables, err := nftablesCommonTable.Clone()
+	if err != nil {
+		return fmt.Errorf("Failed cloning common table template: %w", err)
+	}
+
 	// Load the specified template into the common template's parse tree under the nftableContentTemplate
 	// name so that the nftableContentTemplate template can use it with the generic name.
-	_, err := nftablesCommonTable.AddParseTree(nftablesContentTemplate, tpl.Tree)
+	_, err = tables.AddParseTree(nftablesContentTemplate, tpl.Tree)
 	if err != nil {
 		return fmt.Errorf("Failed loading %q template: %w", tpl.Name(), err)
 	}
 
 	config := &strings.Builder{}
-	err = nftablesCommonTable.Execute(config, tplFields)
+	err = tables.Execute(config, tplFields)
 	if err != nil {
 		return fmt.Errorf("Failed running %q template: %w", tpl.Name(), err)
 	}
@@ -822,12 +944,12 @@ func (d Nftables) applyNftConfig(tpl *template.Template, tplFields map[string]an
 	return nil
 }
 
-// removeChains removes the specified chains from the specified families.
+// findChains returns the specified chains that exist in the specified families, in the order they were requested.
 // If not empty, chain suffix is appended to each chain name, separated with "_".
-func (d Nftables) removeChains(families []string, chainSuffix string, chains ...string) error {
+func (d Nftables) findChains(families []string, chainSuffix string, chains ...string) ([]nftGenericItem, error) {
 	ruleset, err := d.nftParseRuleset()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	fullChains := chains
@@ -848,13 +970,27 @@ func (d Nftables) removeChains(families []string, chainSuffix string, chains ...
 		}
 	}
 
-	// Delete the chains in the order specified in chains slice (to avoid dependency issues).
+	items := []nftGenericItem{}
 	for _, fullChain := range fullChains {
 		item, found := foundChains[fullChain]
-		if !found {
-			continue
+		if found {
+			items = append(items, item)
 		}
+	}
 
+	return items, nil
+}
+
+// removeChains removes the specified chains from the specified families.
+// If not empty, chain suffix is appended to each chain name, separated with "_".
+func (d Nftables) removeChains(families []string, chainSuffix string, chains ...string) error {
+	items, err := d.findChains(families, chainSuffix, chains...)
+	if err != nil {
+		return err
+	}
+
+	// Delete the chains in the order specified in chains slice (to avoid dependency issues).
+	for _, item := range items {
 		_, err = subprocess.RunCommand("nft", "flush", "chain", item.Family, nftablesNamespace, item.Name, ";", "delete", "chain", item.Family, nftablesNamespace, item.Name)
 		if err != nil {
 			return fmt.Errorf("Failed deleting nftables chain %q (%s): %w", item.Name, item.Family, err)
@@ -919,7 +1055,7 @@ func (d Nftables) InstanceSetupNetPrio(projectName string, instanceName string, 
 // InstanceClearNetPrio removes setting of skb->priority for the specified instance device on the host interface.
 func (d Nftables) InstanceClearNetPrio(projectName string, instanceName string, deviceName string) error {
 	if deviceName == "" {
-		return fmt.Errorf("Failed clearing netprio rules for instance %q in project %q: device name is empty", projectName, instanceName)
+		return fmt.Errorf("Failed clearing netprio rules for instance %q in project %q: device name is empty", instanceName, projectName)
 	}
 
 	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
@@ -1005,13 +1141,14 @@ func (d Nftables) buildRemainingRuleParts(rule *ACLRule, ipVersion uint) (string
 	} else if slices.Contains([]string{"icmp4", "icmp6"}, rule.Protocol) {
 		var protoName string
 
+		// Match on l4proto rather than the IP header so ICMPv6 behind extension headers (MLD) is seen.
 		switch rule.Protocol {
 		case "icmp4":
 			protoName = "icmp"
-			args = append(args, "ip", "protocol", protoName)
+			args = append(args, "meta", "protocol", "ip", "meta", "l4proto", "icmp")
 		case "icmp6":
 			protoName = "icmpv6"
-			args = append(args, "ip6", "nexthdr", protoName)
+			args = append(args, "meta", "protocol", "ip6", "meta", "l4proto", "ipv6-icmp")
 		}
 
 		if rule.ICMPType != "" {
@@ -1073,15 +1210,16 @@ func (d Nftables) aclRuleCriteriaToRules(networkName string, ipVersion uint, rul
 		}
 
 		if len(matchFragments) == 0 {
-			overallPartial = true
-		} else {
-			// For each fragment generated from the source criteria,
-			// start a new rule fragment beginning with the base arguments.
-			for _, frag := range matchFragments {
-				// if fragment contain IP address sets of different family than icmp drop fragment
-				// This is ok for icmp only as we may apply both ipv4 and ipv6 restriction in match field for tcp/udp
-				ruleFragments = append(ruleFragments, append(slices.Clone(baseArgs), frag))
-			}
+			// The rule can't match this IP version, don't render a wider rule from the destination alone.
+			return nil, true, nil
+		}
+
+		// For each fragment generated from the source criteria,
+		// start a new rule fragment beginning with the base arguments.
+		for _, frag := range matchFragments {
+			// if fragment contain IP address sets of different family than icmp drop fragment
+			// This is ok for icmp only as we may apply both ipv4 and ipv6 restriction in match field for tcp/udp
+			ruleFragments = append(ruleFragments, append(slices.Clone(baseArgs), frag))
 		}
 	}
 
@@ -1095,37 +1233,38 @@ func (d Nftables) aclRuleCriteriaToRules(networkName string, ipVersion uint, rul
 		}
 
 		if len(matchFragments) == 0 {
-			overallPartial = true
-		} else {
-			if len(ruleFragments) > 0 {
-				// Combine each existing fragment with each destination fragment.
-				var combined [][]string
-				contains := func(fragMap [][]string, item []string) bool {
-					for _, s := range fragMap {
-						if strings.Join(s, " ") == strings.Join(item, " ") {
-							return true
-						}
-					}
+			// The rule can't match this IP version, don't render a wider rule from the source alone.
+			return nil, true, nil
+		}
 
-					return false
-				}
-
-				for _, frag := range ruleFragments {
-					for _, df := range matchFragments {
-						newRule := append(slices.Clone(frag), df)
-
-						if !contains(combined, newRule) {
-							combined = append(combined, newRule)
-						}
+		if len(ruleFragments) > 0 {
+			// Combine each existing fragment with each destination fragment.
+			var combined [][]string
+			contains := func(fragMap [][]string, item []string) bool {
+				for _, s := range fragMap {
+					if strings.Join(s, " ") == strings.Join(item, " ") {
+						return true
 					}
 				}
 
-				ruleFragments = combined
-			} else {
-				// If no source criteria were provided, start with baseArgs and add destination fragments.
+				return false
+			}
+
+			for _, frag := range ruleFragments {
 				for _, df := range matchFragments {
-					ruleFragments = append(ruleFragments, append(slices.Clone(baseArgs), df))
+					newRule := append(slices.Clone(frag), df)
+
+					if !contains(combined, newRule) {
+						combined = append(combined, newRule)
+					}
 				}
+			}
+
+			ruleFragments = combined
+		} else {
+			// If no source criteria were provided, start with baseArgs and add destination fragments.
+			for _, df := range matchFragments {
+				ruleFragments = append(ruleFragments, append(slices.Clone(baseArgs), df))
 			}
 		}
 	}
@@ -1291,7 +1430,7 @@ func (d Nftables) aclRuleSubjectToACLMatch(direction string, ipVersion uint, sub
 }
 
 // aclRulePortToACLMatch converts protocol (tcp/udp), direction (sports/dports) and port criteria list into
-// xtables args.
+// nftables args.
 func (d Nftables) aclRulePortToACLMatch(direction string, portCriteria ...string) []string {
 	fieldParts := make([]string, 0, len(portCriteria))
 
@@ -1467,40 +1606,21 @@ func (d Nftables) NetworkApplyAddressSets(sets []AddressSet, nftTable string) er
 			return fmt.Errorf("Failed to create table %q: %w", nftTable, err)
 		}
 	}
+
 	for _, set := range sets {
 		var ipv4Addrs, ipv6Addrs, ethAddrs []string
-		name := set.Name
-		addresses := set.Addresses
-		// Flush current addresses in set if set exists
-		for _, suffix := range []string{"ipv4", "ipv6", "eth"} {
-			flush := &strings.Builder{}
-			setName := fmt.Sprintf("%s_%s", name, suffix)
-			exists, err := d.NamedAddressSetExists(setName, nftTable)
-			if err != nil {
-				return fmt.Errorf("Failed to check existence of set %q: %w", setName, err)
-			}
 
-			if exists {
-				// Append a flush command for this set.
-				fmt.Fprintf(flush, " flush set %s %s %s\n", nftTable, nftablesNamespace, setName)
-				err = subprocess.RunCommandWithFds(context.TODO(), strings.NewReader(flush.String()), nil, "nft", "-f", "-")
-				if err != nil {
-					return fmt.Errorf("Failed to flush nft set for address set %q: %w", setName, err)
-				}
-			}
-		}
-
-		for _, addr := range addresses {
+		for _, addr := range set.Addresses {
 			// Try IP first.
 			ip := net.ParseIP(addr)
 			if ip != nil {
 				if ip.To4() != nil {
 					ipv4Addrs = append(ipv4Addrs, addr)
-					continue
 				} else {
 					ipv6Addrs = append(ipv6Addrs, addr)
-					continue
 				}
+
+				continue
 			}
 
 			// Try to parse as CIDR.
@@ -1525,94 +1645,38 @@ func (d Nftables) NetworkApplyAddressSets(sets []AddressSet, nftTable string) er
 			return fmt.Errorf("unsupported address format: %q", addr)
 		}
 
-		// Build NFT config.
-		configv4 := &strings.Builder{}
-		configv6 := &strings.Builder{}
-		configeth := &strings.Builder{}
-
-		if len(ipv4Addrs) >= 0 {
-			// Create v4 named set
-			fmt.Fprintf(configv4, "add set %s %s ", nftTable, nftablesNamespace)
-			setExtendedName := fmt.Sprintf("%s_ipv4", name)
-			if len(ipv4Addrs) == 0 {
-				// Create empty set to avoid errors
-				fmt.Fprintf(configv4, " %s {\n    type ipv4_addr;\n  flags interval;\n}\n", setExtendedName)
-			} else {
-				fmt.Fprintf(configv4, " %s {\n    type ipv4_addr;\n  flags interval;\n  elements = { %s }\n  }\n", setExtendedName, strings.Join(ipv4Addrs, ", "))
+		// Replace the content of every set in a single transaction so a rejected change keeps the old members.
+		config := &strings.Builder{}
+		for _, family := range []struct {
+			suffix string
+			flags  string
+			addrs  []string
+		}{
+			{"ipv4", "type ipv4_addr; flags interval;", ipv4Addrs},
+			{"ipv6", "type ipv6_addr; flags interval;", ipv6Addrs},
+			{"eth", "type ether_addr;", ethAddrs},
+		} {
+			// MAC address sets are only created when used.
+			if family.suffix == "eth" && len(family.addrs) == 0 {
+				continue
 			}
 
-			err := subprocess.RunCommandWithFds(context.TODO(), strings.NewReader(configv4.String()), nil, "nft", "-f", "-")
-			if err != nil {
-				return fmt.Errorf("Failed to apply nft sets for address set %q: %w", name, err)
-			}
-		}
+			setName := fmt.Sprintf("%s_%s", set.Name, family.suffix)
+			fmt.Fprintf(config, "add set %s %s %s { %s }\n", nftTable, nftablesNamespace, setName, family.flags)
+			fmt.Fprintf(config, "flush set %s %s %s\n", nftTable, nftablesNamespace, setName)
 
-		if len(ipv6Addrs) >= 0 {
-			fmt.Fprintf(configv6, "add set %s %s ", nftTable, nftablesNamespace)
-			setExtendedName := fmt.Sprintf("%s_ipv6", name)
-			// Create v6 named set
-			if len(ipv6Addrs) == 0 {
-				// Create empty set to avoid errors
-				fmt.Fprintf(configv6, " %s {\n    type ipv6_addr;\n  flags interval;\n}\n", setExtendedName)
-			} else {
-				fmt.Fprintf(configv6, " %s {\n    type ipv6_addr;\n  flags interval;\n  elements = { %s }\n  }\n", setExtendedName, strings.Join(ipv6Addrs, ", "))
-			}
-
-			err := subprocess.RunCommandWithFds(context.TODO(), strings.NewReader(configv6.String()), nil, "nft", "-f", "-")
-			if err != nil {
-				return fmt.Errorf("Failed to apply nft sets for address set %q: %w", name, err)
+			if len(family.addrs) > 0 {
+				fmt.Fprintf(config, "add element %s %s %s { %s }\n", nftTable, nftablesNamespace, setName, strings.Join(family.addrs, ", "))
 			}
 		}
 
-		// Should be >= but since we do not support it for now leave it as a dead portion
-		if len(ethAddrs) > 0 {
-			fmt.Fprintf(configeth, "add set %s %s ", nftTable, nftablesNamespace)
-			setExtendedName := fmt.Sprintf("%s_eth", name)
-			// Create eth named set perhaps future support
-			if len(ethAddrs) == 0 {
-				fmt.Fprintf(configeth, "  set %s {\n    type ether_addr;\n}\n", setExtendedName)
-			} else {
-				fmt.Fprintf(configeth, "  set %s {\n    type ether_addr;\n    elements = { %s }\n  }\n", setExtendedName, strings.Join(ethAddrs, ", "))
-			}
-
-			err := subprocess.RunCommandWithFds(context.TODO(), strings.NewReader(configv6.String()), nil, "nft", "-f", "-")
-			if err != nil {
-				return fmt.Errorf("Failed to apply nft sets for address set %q: %w", name, err)
-			}
+		err = subprocess.RunCommandWithFds(context.TODO(), strings.NewReader(config.String()), nil, "nft", "-f", "-")
+		if err != nil {
+			return fmt.Errorf("Failed to apply nft sets for address set %q: %w", set.Name, err)
 		}
 	}
 
 	return nil
-}
-
-// NamedAddressSetExists checks if a named set exists in nftables.
-// It returns true if the set exists in the nftables namespace.
-func (d Nftables) NamedAddressSetExists(setName string, family string) (bool, error) {
-	// Execute the nft command with JSON output using subprocess.
-	output, err := subprocess.RunCommand("nft", "-j", "list", "sets")
-	if err != nil {
-		return false, fmt.Errorf("Failed to execute nft command: %w", err)
-	}
-
-	var setsOutput NftListSetsOutput
-	err = json.Unmarshal([]byte(output), &setsOutput)
-	if err != nil {
-		return false, fmt.Errorf("Failed to parse nft command output: %w", err)
-	}
-
-	// Iterate through the sets to find a match.
-	for _, entry := range setsOutput.Nftables {
-		if entry.Set != nil {
-			if strings.EqualFold(entry.Set.Name, setName) &&
-				strings.EqualFold(entry.Set.Family, family) &&
-				strings.EqualFold(entry.Set.Table, nftablesNamespace) {
-				return true, nil
-			}
-		}
-	}
-
-	// Set not found.
-	return false, nil
 }
 
 // RemoveIncusAddressSets remove every address set in incus namespace.
@@ -1662,13 +1726,13 @@ func (d Nftables) NetworkDeleteAddressSetsIfUnused(nftTable string) error {
 	// Collect set names.
 	setNames := make(map[string]struct{})
 	for _, entry := range setsOutput.Nftables {
-		if entry.Set != nil && entry.Set.Family == nftTable {
+		if entry.Set != nil && entry.Set.Family == nftTable && entry.Set.Table == nftablesNamespace {
 			setNames[entry.Set.Name] = struct{}{}
 		}
 	}
 
 	// List rules to check for usage of sets aka @setName.
-	outputRules, err := subprocess.RunCommand("nft", "list", "ruleset", nftTable)
+	outputRules, err := subprocess.RunCommand("nft", "--terse", "list", "ruleset", nftTable)
 	if err != nil {
 		return fmt.Errorf("Failed to list nft ruleset: %w", err)
 	}

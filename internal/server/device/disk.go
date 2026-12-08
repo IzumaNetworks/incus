@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,33 +14,40 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/rsync"
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/project"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/warnings"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/rsync"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/warnings"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/idmap"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/osinfo"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
+
+var diskISOGenerateMu sync.Mutex
 
 // Special disk "source" value used for generating a VM cloud-init config ISO.
 const diskSourceCloudInit = "cloud-init:config"
@@ -73,11 +81,72 @@ const DiskIOUring = "io_uring"
 // DiskLoopBacked is used to indicate disk is backed onto a loop device.
 const DiskLoopBacked = "loop"
 
+// IsSpecialDisk checks whether the provided source is a special disk.
+func IsSpecialDisk(source string) bool {
+	return slices.Contains([]string{diskSourceCloudInit, diskSourceAgent, diskSourceTmpfs, diskSourceTmpfsOverlay}, source)
+}
+
 type diskBlockLimit struct {
 	readBps   int64
 	readIops  int64
 	writeBps  int64
 	writeIops int64
+
+	readBpsBurst     int64
+	readIopsBurst    int64
+	readBurstLength  int64
+	writeBpsBurst    int64
+	writeIopsBurst   int64
+	writeBurstLength int64
+}
+
+// hasReadBurst reports whether a read burst limit is set.
+func (l *diskBlockLimit) hasReadBurst() bool {
+	return l.readBpsBurst > 0 || l.readIopsBurst > 0
+}
+
+// hasWriteBurst reports whether a write burst limit is set.
+func (l *diskBlockLimit) hasWriteBurst() bool {
+	return l.writeBpsBurst > 0 || l.writeIopsBurst > 0
+}
+
+// hasBurst reports whether any burst limit is set.
+func (l *diskBlockLimit) hasBurst() bool {
+	return l.hasReadBurst() || l.hasWriteBurst()
+}
+
+// toDeviceLimits converts the limits to their run config representation.
+func (l *diskBlockLimit) toDeviceLimits() *deviceConfig.DiskLimits {
+	return &deviceConfig.DiskLimits{
+		ReadBytes:  l.readBps,
+		ReadIOps:   l.readIops,
+		WriteBytes: l.writeBps,
+		WriteIOps:  l.writeIops,
+
+		ReadBytesBurst:   l.readBpsBurst,
+		ReadIOpsBurst:    l.readIopsBurst,
+		ReadBurstLength:  l.readBurstLength,
+		WriteBytesBurst:  l.writeBpsBurst,
+		WriteIOpsBurst:   l.writeIopsBurst,
+		WriteBurstLength: l.writeBurstLength,
+	}
+}
+
+// diskLimitsConfigKeys is the list of disk device config keys that make up the I/O limits.
+var diskLimitsConfigKeys = []string{"limits.read", "limits.write", "limits.max"}
+
+// diskBurstLimitsConfigKeys is the list of disk device config keys that make up the burst I/O limits.
+var diskBurstLimitsConfigKeys = []string{"limits.read.burst", "limits.write.burst", "limits.max.burst", "limits.read.burst.length", "limits.write.burst.length", "limits.max.burst.length"}
+
+// diskHasLimitsConfig reports whether any I/O limit is configured on the device.
+func diskHasLimitsConfig(dev deviceConfig.Device) bool {
+	for _, key := range append(diskLimitsConfigKeys, diskBurstLimitsConfigKeys...) {
+		if dev[key] != "" {
+			return true
+		}
+	}
+
+	return false
 }
 
 // diskSourceNotFoundError error used to indicate source not found.
@@ -117,7 +186,7 @@ func (d *disk) CanMigrate() bool {
 	}
 
 	// Virtual disks are migratable.
-	if slices.Contains([]string{diskSourceCloudInit, diskSourceAgent, diskSourceTmpfs, diskSourceTmpfsOverlay}, d.config["source"]) {
+	if IsSpecialDisk(d.config["source"]) {
 		return true
 	}
 
@@ -126,12 +195,14 @@ func (d *disk) CanMigrate() bool {
 
 // sourceIsCephFs returns true if the disks source config setting is a CephFS share.
 func (d *disk) sourceIsCephFs() bool {
-	return strings.HasPrefix(d.config["source"], "cephfs:")
+	// The source of a disk with a pool is always a volume name, whatever it looks like.
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "cephfs:")
 }
 
 // sourceIsCeph returns true if the disks source config setting is a Ceph RBD.
 func (d *disk) sourceIsCeph() bool {
-	return strings.HasPrefix(d.config["source"], "ceph:")
+	// The source of a disk with a pool is always a volume name, whatever it looks like.
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "ceph:")
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running.
@@ -158,6 +229,53 @@ func (d *disk) isRequired(devConfig deviceConfig.Device) bool {
 	}
 
 	return false
+}
+
+// isAvailable checks whether the source is currently available.
+func (d *disk) isAvailable() bool {
+	if d.config["pool"] == "" {
+		// We only check managed volumes.
+		return true
+	}
+
+	if d.config["path"] == "/" {
+		// Root disks are always considered available.
+		return true
+	}
+
+	// Load the pool if missing.
+	var err error
+	d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
+	if err != nil {
+		// If we can't load the pool, the volume isn't available.
+		return false
+	}
+
+	// We need instance data for further checks.
+	if d.inst == nil {
+		return true
+	}
+
+	// Check if the volume exists.
+	storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return false
+	}
+
+	// Parse the volume name and path.
+	volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
+
+	// GetStoragePoolVolume returns a volume with an empty Location field for remote drivers.
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err = tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+		return err
+	})
+	if err != nil {
+		return false
+	}
+
+	// We managed to get the entry from the database, consider it available.
+	return true
 }
 
 // sourceIsLocalPath returns true if the source supplied should be considered a local path on the host.
@@ -187,7 +305,7 @@ func (d *disk) sourceIsLocalPath(source string) bool {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *disk) validateConfig(instConf instance.ConfigReader) error {
+func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -255,7 +373,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  required: no
-		//  shortdesc: I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) or in IOPS (must be suffixed with `iops`) - see also {ref}`storage-configure-IO`
+		//  shortdesc: I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) and/or in IOPS (must be suffixed with `iops`), comma separated when specifying both - see also {ref}`storage-configure-IO`
 		"limits.read": validate.IsAny,
 
 		// gendoc:generate(entity=devices, group=disk, key=limits.write)
@@ -263,7 +381,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  required: no
-		//  shortdesc: I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) or in IOPS (must be suffixed with `iops`) - see also {ref}`storage-configure-IO`
+		//  shortdesc: I/O limit in byte/s (various suffixes supported, see {ref}`instances-limit-units`) and/or in IOPS (must be suffixed with `iops`), comma separated when specifying both - see also {ref}`storage-configure-IO`
 		"limits.write": validate.IsAny,
 
 		// gendoc:generate(entity=devices, group=disk, key=limits.max)
@@ -271,8 +389,59 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  required: no
-		//  shortdesc: I/O limit in byte/s or IOPS for both read and write (same as setting both `limits.read` and `limits.write`)
+		//  shortdesc: I/O limit in byte/s and/or IOPS for both read and write (same as setting both `limits.read` and `limits.write`)
 		"limits.max": validate.IsAny,
+
+		// gendoc:generate(entity=devices, group=disk, key=limits.read.burst)
+		//
+		// ---
+		//  type: string
+		//  required: no
+		//  shortdesc: I/O limit in byte/s and/or IOPS that reads may burst up to for `limits.read.burst.length` (only for virtual machines) - see also {ref}`storage-configure-IO`
+		"limits.read.burst": validate.IsAny,
+
+		// gendoc:generate(entity=devices, group=disk, key=limits.write.burst)
+		//
+		// ---
+		//  type: string
+		//  required: no
+		//  shortdesc: I/O limit in byte/s and/or IOPS that writes may burst up to for `limits.write.burst.length` (only for virtual machines) - see also {ref}`storage-configure-IO`
+		"limits.write.burst": validate.IsAny,
+
+		// gendoc:generate(entity=devices, group=disk, key=limits.max.burst)
+		//
+		// ---
+		//  type: string
+		//  required: no
+		//  shortdesc: I/O limit in byte/s and/or IOPS that both reads and writes may burst up to (same as setting both `limits.read.burst` and `limits.write.burst`)
+		"limits.max.burst": validate.IsAny,
+
+		// gendoc:generate(entity=devices, group=disk, key=limits.read.burst.length)
+		//
+		// ---
+		//  type: string
+		//  default: `1s`
+		//  required: no
+		//  shortdesc: How long `limits.read.burst` may be sustained for before falling back to the sustained limit
+		"limits.read.burst.length": validate.Optional(validate.IsMinimumDuration(time.Second)),
+
+		// gendoc:generate(entity=devices, group=disk, key=limits.write.burst.length)
+		//
+		// ---
+		//  type: string
+		//  default: `1s`
+		//  required: no
+		//  shortdesc: How long `limits.write.burst` may be sustained for before falling back to the sustained limit
+		"limits.write.burst.length": validate.Optional(validate.IsMinimumDuration(time.Second)),
+
+		// gendoc:generate(entity=devices, group=disk, key=limits.max.burst.length)
+		//
+		// ---
+		//  type: string
+		//  default: `1s`
+		//  required: no
+		//  shortdesc: How long the burst limits may be sustained for (same as setting both `limits.read.burst.length` and `limits.write.burst.length`)
+		"limits.max.burst.length": validate.Optional(validate.IsMinimumDuration(time.Second)),
 
 		// gendoc:generate(entity=devices, group=disk, key=size)
 		//
@@ -335,10 +504,11 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		// gendoc:generate(entity=devices, group=disk, key=boot.priority)
 		//
 		// ---
-		//  type: integer
+		//  type: string
+		//  default: `0`
 		//  required: no
-		//  shortdesc: Boot priority for VMs (higher value boots first)
-		"boot.priority": validate.Optional(validate.IsUint32),
+		//  shortdesc: Boot priority for VMs (higher value boots first), `skip` to skip
+		"boot.priority": validate.Optional(validate.Or(validate.IsUint32, validate.IsOneOf("skip"))),
 
 		// gendoc:generate(entity=devices, group=disk, key=path)
 		// This controls which path inside the instance the disk should be mounted on.
@@ -346,14 +516,16 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		// With containers, this option supports mounting file system disk devices, and paths and single files within them.
 		//
 		// With VMs, this option supports mounting file system disk devices and paths within them. Mounting single files is not supported.
+		//
+		// The path is required for file system disks (`/` identifies the root disk). It cannot be set for block or ISO disks attached to VMs.
 		// ---
 		//  type: string
-		//  required: yes
+		//  required: for file system disks
 		//  shortdesc: Path inside the instance where the disk will be mounted (only for file system disk devices)
-		"path": validate.IsAny,
+		"path": validateInstancePath,
 
 		// gendoc:generate(entity=devices, group=disk, key=io.cache)
-		// This controls what bus a disk device should be attached to.
+		// This controls the caching mode used for the disk device.
 		//
 		// For block devices (disks), this is one of:
 		// - `none` (default)
@@ -401,13 +573,29 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		//  type: bool
 		//  default: `true`
 		//  required: no
-		//  shortdesc: Only for VMs: Whether the disk is attached or ejected
+		//  shortdesc: Only for VMs: Whether the disk is attached or ejected (only for custom ISO volumes)
 		"attached": validate.Optional(validate.IsBool),
+
+		// gendoc:generate(entity=devices, group=disk, key=dependent)
+		// A dependent disk ties a custom storage volume to the instance.
+		// The volume is snapshotted, restored, copied, moved, exported and deleted together with the instance.
+		//
+		// A dependent volume cannot be attached to another instance or snapshotted on its own.
+		// It cannot use `security.shared` or any `snapshots.*` option, and a volume that already has snapshots cannot be made dependent.
+		//
+		// When the instance moves to another cluster member, dependent volumes on shared storage are taken over rather than transferred.
+		// Live migration is not supported with dependent file system volumes.
+		// ---
+		//  type: bool
+		//  default: `false`
+		//  required: no
+		//  shortdesc: Specifies if the disk is instance dependent
+		"dependent": validate.Optional(validate.IsBool),
 
 		// gendoc:generate(entity=devices, group=disk, key=wwn)
 		//
 		// ---
-		//  type: bool
+		//  type: string
 		//  default: ``
 		//  required: no
 		//  shortdesc: Only for VMs: Set the disk World Wide Name (only supported on `virtio-scsi` bus)
@@ -435,6 +623,19 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		return errors.New("WWN can only be set on virtio-scsi disks")
 	}
 
+	if instConf.Type() == instancetype.Container {
+		for _, key := range diskBurstLimitsConfigKeys {
+			if d.config[key] != "" {
+				return errors.New("Burst I/O limits cannot be applied to containers")
+			}
+		}
+	}
+
+	err = diskValidateBurstLimits(d.config)
+	if err != nil {
+		return err
+	}
+
 	if d.config["required"] != "" && d.config["optional"] != "" {
 		return errors.New(`Cannot use both "required" and deprecated "optional" properties at the same time`)
 	}
@@ -449,6 +650,10 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 
 	if d.config["path"] == "/" && d.config["pool"] == "" {
 		return errors.New(`Root disk entry must have a "pool" property set`)
+	}
+
+	if d.config["pool"] != "" && IsSpecialDisk(d.config["source"]) {
+		return fmt.Errorf(`Disk entry with source %q cannot have a "pool" property set`, d.config["source"])
 	}
 
 	if d.config["size"] != "" && d.config["path"] != "/" && d.config["source"] != diskSourceTmpfs && d.config["source"] != diskSourceTmpfsOverlay {
@@ -468,8 +673,21 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 	}
 
 	// Check ceph options are only used when ceph or cephfs type source is specified.
-	if !(d.sourceIsCeph() || d.sourceIsCephFs()) && (d.config["ceph.cluster_name"] != "" || d.config["ceph.user_name"] != "") {
+	if !d.sourceIsCeph() && !d.sourceIsCephFs() && (d.config["ceph.cluster_name"] != "" || d.config["ceph.user_name"] != "") {
 		return fmt.Errorf("Invalid options ceph.cluster_name/ceph.user_name for source %q", d.config["source"])
+	}
+
+	// A VM disk path ends up in a quoted qemu.conf value, which has no escaping.
+	if d.inst != nil && d.inst.Type() == instancetype.VM && strings.ContainsAny(d.config["path"], "\"\r\n") {
+		return errors.New(`Disk "path" may not contain quotes or line breaks`)
+	}
+
+	// An external ceph or cephfs source must name a <pool>/<volume> or <fs>/<path>, so a start can't index past a missing slash.
+	if d.sourceIsCeph() || d.sourceIsCephFs() {
+		_, cephSource, _ := strings.Cut(d.config["source"], ":")
+		if !strings.Contains(cephSource, "/") {
+			return fmt.Errorf("Invalid ceph or cephfs source %q, expected <name>/<path>", d.config["source"])
+		}
 	}
 
 	if (d.config["source"] == diskSourceTmpfs || d.config["source"] == diskSourceTmpfsOverlay) && d.config["path"] == "" {
@@ -507,6 +725,13 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		return fmt.Errorf("Missing source path %q for disk %q", d.config["source"], d.name)
 	}
 
+	if d.config["initial.copy"] != "" && d.config["pool"] == "" {
+		return errors.New(`The "initial.copy" property can only be used with custom storage volumes`)
+	}
+
+	// Whether the custom volume follows the instance across cluster members.
+	followsInstance := false
+
 	if d.config["pool"] != "" {
 		if d.config["shift"] != "" {
 			return errors.New(`The "shift" property cannot be used with custom storage volumes (set "security.shifted=true" on the volume instead)`)
@@ -519,7 +744,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 		var dbVolume *db.StorageVolume
 		var storageProjectName string
 
-		if d.inst != nil && !d.inst.IsSnapshot() && d.config["source"] != "" && d.config["path"] != "/" {
+		if !partialValidation && d.inst != nil && !d.inst.IsSnapshot() && d.config["source"] != "" && d.config["path"] != "/" && (d.isRequired(d.config) || d.isAvailable()) {
 			d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
 			if err != nil {
 				return fmt.Errorf("Failed to get storage pool %q: %w", d.config["pool"], err)
@@ -543,10 +768,52 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 				return fmt.Errorf("Failed loading custom volume: %w", err)
 			}
 
+			// Volumes holding the daemon's own data can't be attached.
+			if storageProjectName == api.ProjectDefaultName {
+				frag, err := storagePools.VolumeUsedByDaemon(d.state, d.pool.Name(), volName)
+				if err != nil {
+					return err
+				}
+
+				if frag != "" {
+					return errors.New("Volumes used by Incus itself cannot be attached")
+				}
+			}
+
 			// Check that block volumes are *only* attached to VM instances.
 			contentType, err := storagePools.VolumeContentTypeNameToContentType(dbVolume.ContentType)
 			if err != nil {
 				return err
+			}
+
+			// Check that the dependent disk is attached to exactly one instance, including when claimed here.
+			if util.IsTrue(dbVolume.Config["dependent"]) || util.IsTrue(d.config["dependent"]) {
+				count, err := d.getAttachedInstanceCount(storageProjectName, dbVolume)
+				if err != nil {
+					return err
+				}
+
+				if count > 0 {
+					return errors.New("Cannot add dependent custom storage block volume to more than one instance")
+				}
+			}
+
+			// Check that a volume following its instance is attached to exactly one virtual machine.
+			if util.IsTrue(dbVolume.Config["migration.follow_instance"]) {
+				if instConf.Type() != instancetype.VM {
+					return errors.New("Custom storage volumes with migration.follow_instance can only be attached to virtual machines")
+				}
+
+				count, err := d.getAttachedInstanceCount(storageProjectName, dbVolume)
+				if err != nil {
+					return err
+				}
+
+				if count > 0 {
+					return errors.New("Cannot add custom storage volume with migration.follow_instance to more than one instance")
+				}
+
+				followsInstance = true
 			}
 
 			// Check that only shared custom storage block volume are added to profiles, or multiple instances.
@@ -555,23 +822,12 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 					return errors.New("Cannot add un-shared custom storage block volume to profile")
 				}
 
-				var usedBy []string
-
-				err = storagePools.VolumeUsedByInstanceDevices(d.state, d.pool.Name(), storageProjectName, &dbVolume.StorageVolume, true, func(inst db.InstanceArgs, project api.Project, usedByDevices []string) error {
-					// Don't count the current instance.
-					if d.inst != nil && d.inst.Project().Name == inst.Project && d.inst.Name() == inst.Name {
-						return nil
-					}
-
-					usedBy = append(usedBy, inst.Name)
-
-					return nil
-				})
+				count, err := d.getAttachedInstanceCount(storageProjectName, dbVolume)
 				if err != nil {
 					return err
 				}
 
-				if len(usedBy) > 0 {
+				if count > 0 {
 					return errors.New("Cannot add un-shared custom storage block volume to more than one instance")
 				}
 			}
@@ -592,7 +848,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 			}
 
 			// Custom volume validation.
-			if d.config["source"] != "" && d.config["path"] != "/" {
+			if !partialValidation && d.config["source"] != "" && d.config["path"] != "/" && (d.isRequired(d.config) || d.isAvailable()) {
 				if storageProjectName == "" {
 					// Derive the effective storage project name from the instance config's project.
 					storageProjectName, err = project.StorageVolumeProject(d.state.DB.Cluster, instConf.Project().Name, db.StoragePoolVolumeTypeCustom)
@@ -653,7 +909,6 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 					if volPath != "" {
 						return errors.New("Custom block volume snapshots cannot be used directly")
 					}
-
 				} else if contentType == db.StoragePoolVolumeContentTypeISO {
 					if instConf.Type() == instancetype.Container {
 						return errors.New("Custom ISO volumes cannot be used on containers")
@@ -665,15 +920,33 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 				} else if d.config["path"] == "" {
 					return errors.New("Custom filesystem volumes require a path to be defined")
 				}
+
+				if util.IsTrue(d.config["dependent"]) {
+					err = storageDrivers.ValidateDependentConfigKey(dbVolume.Config)
+					if err != nil {
+						return err
+					}
+				}
 			}
 
 			// Extract initial configuration from the profile and validate them against appropriate
-			// storage driver. Currently initial configuration is only applicable to root disk devices.
+			// storage driver. Initial configuration is applicable to root disk devices and to non-root
+			// custom volume disks (where initial.uid/gid/mode are used when auto-creating sub-directories).
 			initialConfig := make(map[string]string)
 			for k, v := range d.config {
-
 				// gendoc:generate(entity=devices, group=disk, key=initial.*)
 				//
+				// For root disk devices, this is used to override the storage pool's default volume
+				// configuration when creating the instance's root volume.
+				//
+				// For custom volumes, only `initial.uid`, `initial.gid`, `initial.mode` and
+				// `initial.copy` are accepted. The first three are used when auto-creating
+				// sub-directories inside the custom volume (when the `source` includes a sub-path
+				// that doesn't exist). `initial.copy` copies the container's existing content at
+				// `path` into the volume the first time it's used, if the volume is empty.
+				//
+				// `initial.uid`, `initial.gid` and `initial.mode` are also used to set the ownership
+				// and mode of the file system when the `source` is `tmpfs:` or `tmpfs-overlay:`.
 				// ---
 				//  type: string
 				//  required: no
@@ -686,27 +959,45 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 
 			if len(initialConfig) > 0 {
 				if !internalInstance.IsRootDiskDevice(d.config) {
-					return errors.New("Non-root disk device cannot contain initial.* configuration")
-				}
+					// For non-root disks, only allow initial.uid/gid/mode (used for auto-creating
+					// missing sub-directories on custom volumes) and initial.copy.
+					for k := range initialConfig {
+						if k != "uid" && k != "gid" && k != "mode" && k != "copy" {
+							return fmt.Errorf("Non-root disk device only supports initial.uid, initial.gid, initial.mode and initial.copy configuration, not %q", "initial."+k)
+						}
+					}
 
-				volumeType, err := storagePools.InstanceTypeToVolumeType(d.inst.Type())
-				if err != nil {
-					return err
-				}
+					if initialConfig["copy"] != "" {
+						err := validate.IsBool(initialConfig["copy"])
+						if err != nil {
+							return fmt.Errorf(`Invalid "initial.copy" value: %w`, err)
+						}
 
-				// Create temporary volume definition.
-				vol := storageDrivers.NewVolume(
-					d.pool.Driver(),
-					d.pool.Name(),
-					volumeType,
-					storagePools.InstanceContentType(d.inst),
-					d.name,
-					initialConfig,
-					d.pool.Driver().Config())
+						if instConf.Type() == instancetype.VM {
+							return errors.New(`The "initial.copy" property is only supported on containers`)
+						}
+					}
+				} else {
+					volumeType, err := storagePools.InstanceTypeToVolumeType(d.inst.Type())
+					if err != nil {
+						return err
+					}
 
-				err = d.pool.Driver().ValidateVolume(vol, true)
-				if err != nil {
-					return fmt.Errorf("Invalid initial device configuration: %v", err)
+					// Create temporary volume definition.
+					vol := storageDrivers.NewVolume(
+						d.pool.Driver(),
+						d.pool.Name(),
+						volumeType,
+						storagePools.InstanceContentType(d.inst),
+						d.name,
+						initialConfig,
+						d.pool.Driver().Config(),
+					)
+
+					err = d.pool.Driver().ValidateVolume(vol, true)
+					if err != nil {
+						return fmt.Errorf("Invalid initial device configuration: %v", err)
+					}
 				}
 			}
 		}
@@ -718,13 +1009,12 @@ func (d *disk) validateConfig(instConf instance.ConfigReader) error {
 			return errors.New("Only Incus-managed disks are allowed with migration.stateful=true")
 		}
 
-		if d.config["io.bus"] == "nvme" {
-			return errors.New("NVME disks aren't supported with migration.stateful=true")
-		} else if d.config["io.bus"] == "virtiofs" {
+		switch d.config["io.bus"] {
+		case "virtiofs":
 			return errors.New("Virtiofs mounts aren't supported with migration.stateful=true")
 		}
 
-		if d.config["path"] != "/" && d.pool != nil && !d.pool.Driver().Info().Remote {
+		if d.config["path"] != "/" && d.pool != nil && !d.pool.Driver().Info().Remote && util.IsFalseOrEmpty(d.config["dependent"]) && !followsInstance {
 			return errors.New("Only additional disks coming from a shared storage pool are supported with migration.stateful=true")
 		}
 	}
@@ -809,7 +1099,7 @@ func (d *disk) UpdatableFields(oldDevice Type) []string {
 		return []string{}
 	}
 
-	return []string{"limits.max", "limits.read", "limits.write", "size", "size.state"}
+	return []string{"limits.max", "limits.read", "limits.write", "limits.max.burst", "limits.read.burst", "limits.write.burst", "limits.read.burst.length", "limits.write.burst.length", "limits.max.burst.length", "size", "size.state", "dependent", "boot.priority"}
 }
 
 // Register calls mount for the disk volume (which should already be mounted) to reinitialize the reference counter
@@ -854,6 +1144,21 @@ func (d *disk) Register() error {
 	return nil
 }
 
+// Add performs any setup when a device is added to an instance.
+// It is called irrespective of whether the instance is running or not.
+func (d *disk) Add() error {
+	if d.config["pool"] != "" && d.config["source"] != "" {
+		// During migration, the storage volume may not be present at this moment,
+		// so do not raise an error.
+		_, err := d.updateDependentConfig()
+		if err != nil && !response.IsNotFoundError(err) {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // PreStartCheck checks the storage pool is available (if relevant).
 func (d *disk) PreStartCheck() error {
 	// volatile.<disk>.io.bus needs to be reset so that we aren't reading the previous one.
@@ -869,7 +1174,7 @@ func (d *disk) PreStartCheck() error {
 
 	// Custom volume disks that are not required don't need to be checked as if the pool is
 	// not available we should still start the instance.
-	if d.config["path"] != "/" && util.IsFalse(d.config["required"]) {
+	if d.config["path"] != "/" && !d.isRequired(d.config) {
 		return nil
 	}
 
@@ -883,6 +1188,16 @@ func (d *disk) PreStartCheck() error {
 
 // Start is run when the device is added to the instance.
 func (d *disk) Start() (*deviceConfig.RunConfig, error) {
+	// Ignore detached disks.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil, nil
+	}
+
+	// Ignore missing disks.
+	if !d.isRequired(d.config) && !d.isAvailable() {
+		return nil, nil
+	}
+
 	var runConfig *deviceConfig.RunConfig
 
 	err := d.validateEnvironment()
@@ -988,6 +1303,7 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 				"/opt/incus/lib/lxc/rootfs/",
 				"/usr/lib/x86_64-linux-gnu/lxc/rootfs/",
 				"/usr/lib/aarch64-linux-gnu/lxc/rootfs/",
+				"/usr/lib/loongarch64-linux-gnu/lxc/rootfs/",
 			}
 
 			rootFsPath := ""
@@ -1154,6 +1470,14 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 
 		reverter.Add(revertFunc)
 
+		// Populate an empty custom volume with the instance's existing content.
+		if d.config["pool"] != "" && util.IsTrue(d.config["initial.copy"]) {
+			err = d.initialCopy(srcPath)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		if isFile {
 			options = append(options, "create=file")
 		} else {
@@ -1181,8 +1505,8 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 
 // vmVirtiofsdPaths returns the path for the socket and PID file to use with virtiofsd process.
 func (d *disk) vmVirtiofsdPaths() (string, string) {
-	sockPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("virtio-fs.%s.sock", d.name))
-	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("virtio-fs.%s.pid", d.name))
+	sockPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("virtio-fs.%s.sock", linux.PathNameEncode(d.name)))
+	pidPath := filepath.Join(d.inst.DevicesPath(), fmt.Sprintf("virtio-fs.%s.pid", linux.PathNameEncode(d.name)))
 
 	return sockPath, pidPath
 }
@@ -1222,11 +1546,6 @@ func (d *disk) setBus(entry *deviceConfig.MountEntryItem) error {
 
 // startVM starts the disk device for a virtual machine instance.
 func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
-	// Ignore detached disks.
-	if !util.IsTrueOrEmpty(d.config["attached"]) {
-		return nil, nil
-	}
-
 	runConf := deviceConfig.RunConfig{}
 
 	reverter := revert.New()
@@ -1247,19 +1566,14 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 
 	// Add I/O limits if set.
 	var diskLimits *deviceConfig.DiskLimits
-	if d.config["limits.read"] != "" || d.config["limits.write"] != "" || d.config["limits.max"] != "" {
+	if diskHasLimitsConfig(d.config) {
 		// Parse the limits into usable values.
-		readBps, readIops, writeBps, writeIops, err := d.parseLimit(d.config)
+		limits, err := diskParseLimits(d.config)
 		if err != nil {
 			return nil, err
 		}
 
-		diskLimits = &deviceConfig.DiskLimits{
-			ReadBytes:  readBps,
-			ReadIOps:   readIops,
-			WriteBytes: writeBps,
-			WriteIOps:  writeIops,
-		}
+		diskLimits = limits.toDeviceLimits()
 	}
 
 	if internalInstance.IsRootDiskDevice(d.config) {
@@ -1366,6 +1680,10 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 				Limits:  diskLimits,
 			}
 
+			if strings.HasSuffix(fields[1], ".iso") {
+				mount.FSType = "iso9660"
+			}
+
 			err := d.setBus(&mount)
 			if err != nil {
 				return nil, err
@@ -1391,6 +1709,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 			// be returned as the path to the block device).
 			if d.config["pool"] != "" {
 				var revertFunc func()
+				var mountInfo *storagePools.MountInfo
 
 				// Derive the effective storage project name from the instance config's project.
 				storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
@@ -1436,8 +1755,17 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 						clusterName = storageDrivers.CephDefaultUser
 					}
 
+					driverContentType, err := storagePools.VolumeDBContentTypeToContentType(contentType)
+					if err != nil {
+						return nil, err
+					}
+
+					volStorageName := project.StorageVolume(storageProjectName, volName)
+					vol := d.pool.GetVolume(storageDrivers.VolumeTypeCustom, driverContentType, volStorageName, dbVolume.Config)
+					rbdImageName := storageDrivers.CephGetRBDImageName(vol, "", false)
+
 					mount := deviceConfig.MountEntryItem{
-						DevPath: DiskGetRBDFormat(clusterName, userName, poolName, d.config["source"]),
+						DevPath: DiskGetRBDFormat(clusterName, userName, poolName, rbdImageName),
 						DevName: d.name,
 						Opts:    opts,
 						Limits:  diskLimits,
@@ -1457,7 +1785,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 					return &runConf, nil
 				}
 
-				revertFunc, mount.DevPath, _, err = d.mountPoolVolume()
+				revertFunc, mount.DevPath, mountInfo, err = d.mountPoolVolume()
 				if err != nil {
 					return nil, diskSourceNotFoundError{msg: "Failed mounting volume", err: err}
 				}
@@ -1465,6 +1793,8 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 				reverter.Add(revertFunc)
 
 				mount.Opts = append(mount.Opts, d.detectVMPoolMountOpts()...)
+				mount.BackingPath = append(mount.BackingPath, mountInfo.BackingPath...)
+				mount.Qcow2 = mountInfo.Qcow2
 			}
 
 			if util.IsTrue(d.config["readonly"]) {
@@ -1530,7 +1860,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 					logPath := filepath.Join(d.inst.LogPath(), fmt.Sprintf("disk.%s.log", d.name))
 					_ = os.Remove(logPath) // Remove old log if needed.
 
-					revertFunc, unixListener, err := DiskVMVirtiofsdStart(d.state.OS.ExecPath, d.inst, sockPath, pidPath, logPath, mount.DevPath, rawIDMaps.Entries, d.config["io.cache"])
+					revertFunc, unixListener, err := DiskVMVirtiofsdStart(d.state.OS.ExecPath, d.inst, sockPath, pidPath, logPath, mount.DevPath, rawIDMaps.Entries, d.restrictedParentSourcePath != "", d.config["io.cache"])
 					if err != nil {
 						var errUnsupported UnsupportedError
 						if d.bus != "virtiofs" && errors.As(err, &errUnsupported) {
@@ -1540,11 +1870,11 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 
 							if errors.Is(errUnsupported, ErrMissingVirtiofsd) {
 								_ = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-									return tx.UpsertWarningLocalNode(ctx, d.inst.Project().Name, cluster.TypeInstance, d.inst.ID(), warningtype.MissingVirtiofsd, "Using 9p as a fallback")
+									return tx.UpsertWarning(ctx, d.state.ServerName, d.inst.Project().Name, cluster.TypeInstance, d.inst.ID(), warningtype.MissingVirtiofsd, "Using 9p as a fallback")
 								})
 							} else {
 								// Resolve previous warning.
-								_ = warnings.ResolveWarningsByLocalNodeAndProjectAndType(d.state.DB.Cluster, d.inst.Project().Name, warningtype.MissingVirtiofsd)
+								_ = warnings.ResolveWarningsByNodeAndProjectAndType(d.state.DB.Cluster, d.state.ServerName, d.inst.Project().Name, warningtype.MissingVirtiofsd)
 							}
 
 							return nil
@@ -1560,7 +1890,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 					runConf.PostHooks = append(runConf.PostHooks, unixListener.Close)
 
 					// Resolve previous warning
-					_ = warnings.ResolveWarningsByLocalNodeAndProjectAndType(d.state.DB.Cluster, d.inst.Project().Name, warningtype.MissingVirtiofsd)
+					_ = warnings.ResolveWarningsByNodeAndProjectAndType(d.state.DB.Cluster, d.state.ServerName, d.inst.Project().Name, warningtype.MissingVirtiofsd)
 
 					// Add the socket path to the mount options to indicate to the qemu driver
 					// that this share is available.
@@ -1661,6 +1991,9 @@ func (d *disk) postStart() error {
 func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 	expandedDevices := d.inst.ExpandedDevices()
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	if internalInstance.IsRootDiskDevice(d.config) {
 		// Make sure we have a valid root disk device (and only one).
 		newRootDiskDeviceKey, _, err := internalInstance.GetRootDiskDevice(expandedDevices.CloneNative())
@@ -1734,6 +2067,23 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 				}
 			}
 		}
+	} else if d.config["pool"] != "" && d.config["source"] != "" {
+		cleanup, err := d.updateDependentConfig()
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() { _ = cleanup() })
+
+		oldDependent := util.IsTrue(oldDevices[d.name]["dependent"])
+		if isRunning && oldDependent != util.IsTrue(d.config["dependent"]) {
+			revertMode, err := d.updateDependentAccessMode()
+			if err != nil {
+				return err
+			}
+
+			reverter.Add(revertMode)
+		}
 	}
 
 	// Only apply IO limits and attach/detach logic if instance is running.
@@ -1748,28 +2098,17 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		}
 
 		if d.inst.Type() == instancetype.VM {
-			var diskLimits *deviceConfig.DiskLimits
-			runConf.Mounts = []deviceConfig.MountEntryItem{}
-			if d.config["limits.read"] != "" || d.config["limits.write"] != "" || d.config["limits.max"] != "" {
-				// Parse the limits into usable values.
-				readBps, readIops, writeBps, writeIops, err := d.parseLimit(d.config)
-				if err != nil {
-					return err
-				}
-
-				// Apply the limits to a minimal mount entry.
-				diskLimits = &deviceConfig.DiskLimits{
-					ReadBytes:  readBps,
-					ReadIOps:   readIops,
-					WriteBytes: writeBps,
-					WriteIOps:  writeIops,
-				}
-
-				runConf.Mounts = append(runConf.Mounts, deviceConfig.MountEntryItem{
-					DevName: d.name,
-					Limits:  diskLimits,
-				})
+			// Parse the limits into usable values (zero when unset, which clears any existing throttle).
+			limits, err := diskParseLimits(d.config)
+			if err != nil {
+				return err
 			}
+
+			// Always apply the limits so unsetting the config keys resets the throttle.
+			runConf.Mounts = []deviceConfig.MountEntryItem{{
+				DevName: d.name,
+				Limits:  limits.toDeviceLimits(),
+			}}
 		}
 
 		err := d.inst.DeviceEventHandler(&runConf)
@@ -1778,6 +2117,7 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		}
 	}
 
+	reverter.Success()
 	return nil
 }
 
@@ -1862,8 +2202,8 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 	}
 
 	if hasDiskLimits {
-		if !d.state.OS.CGInfo.Supports(cgroup.Blkio, nil) {
-			return errors.New("Cannot apply disk limits as blkio cgroup controller is missing")
+		if !cgroup.Supports(cgroup.IO) {
+			return errors.New("Cannot apply disk limits as IO cgroup controller is missing")
 		}
 
 		diskLimits, err := d.getDiskLimits()
@@ -1914,11 +2254,13 @@ type cgroupWriter struct {
 	runConf *deviceConfig.RunConfig
 }
 
-func (w *cgroupWriter) Get(version cgroup.Backend, controller string, key string) (string, error) {
+// Get is unimplemented for this cgroup handler.
+func (w *cgroupWriter) Get(controller string, key string) (string, error) {
 	return "", errors.New("This cgroup handler does not support reading")
 }
 
-func (w *cgroupWriter) Set(version cgroup.Backend, controller string, key string, value string) error {
+// Set queues a cgroup key/value to be applied as part of the run config.
+func (w *cgroupWriter) Set(controller string, key string, value string) error {
 	w.runConf.CGroups = append(w.runConf.CGroups, deviceConfig.RunConfigItem{
 		Key:   key,
 		Value: value,
@@ -1970,13 +2312,13 @@ func (d *disk) mountPoolVolume() (func(), string, *storagePools.MountInfo, error
 	}
 
 	if d.inst.Type() == instancetype.Container {
-		if dbVolume.ContentType == db.StoragePoolVolumeContentTypeNameFS {
-			err = d.storagePoolVolumeAttachShift(storageProjectName, d.pool.Name(), volName, db.StoragePoolVolumeTypeCustom, srcPath)
-			if err != nil {
-				return nil, "", nil, fmt.Errorf("Failed shifting custom storage volume %q on storage pool %q: %w", volName, d.pool.Name(), err)
-			}
-		} else {
+		if dbVolume.ContentType != db.StoragePoolVolumeContentTypeNameFS {
 			return nil, "", nil, errors.New("Only filesystem volumes are supported for containers")
+		}
+
+		err = d.storagePoolVolumeAttachShift(storageProjectName, d.pool.Name(), volName, db.StoragePoolVolumeTypeCustom, srcPath)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("Failed shifting custom storage volume %q on storage pool %q: %w", volName, d.pool.Name(), err)
 		}
 	}
 
@@ -2079,14 +2421,29 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 				return nil, "", false, err
 			}
 
-			defer func() { _ = f.Close() }()
+			defer logger.WarnOnError(f.Close, "Failed to close file")
 
 			srcPath = fmt.Sprintf("/proc/self/fd/%d", f.Fd())
 		}
 	} else if d.config["source"] != "" {
 		// Handle mounting a sub-path.
-		_, volPath := internalInstance.SplitVolumeSource(d.config["source"])
+		volName, volPath := internalInstance.SplitVolumeSource(d.config["source"])
 		if volPath != "" {
+			// Get the parent volume.
+			storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+			if err != nil {
+				return nil, "", false, err
+			}
+
+			var dbVolume *db.StorageVolume
+			err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				dbVolume, err = tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+				return err
+			})
+			if err != nil {
+				return nil, "", false, err
+			}
+
 			// Open file handle to parent for use with openat2 later.
 			// Has to use unix.O_PATH to support directories and sockets.
 			srcVolPath, err := os.OpenFile(srcPath, unix.O_PATH, 0)
@@ -2094,23 +2451,39 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 				return nil, "", false, fmt.Errorf("Failed opening volume path %q: %w", srcPath, err)
 			}
 
-			defer func() { _ = srcVolPath.Close() }()
+			defer logger.WarnOnError(srcVolPath.Close, "Failed to close volume path")
 
-			// Use openat2 to prevent resolving to a mount path outside of the volume.
-			fd, err := unix.Openat2(int(srcVolPath.Fd()), volPath, &unix.OpenHow{
+			openHow := &unix.OpenHow{
 				Flags:   unix.O_PATH | unix.O_CLOEXEC,
 				Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS,
-			})
+			}
+
+			// Use openat2 to prevent resolving to a mount path outside of the volume.
+			fd, err := unix.Openat2(int(srcVolPath.Fd()), volPath, openHow)
 			if err != nil {
 				if errors.Is(err, unix.EXDEV) {
 					return nil, "", false, fmt.Errorf("Volume sub-path %q resolves outside of the volume", volPath)
 				}
 
-				return nil, "", false, fmt.Errorf("Failed opening volume sub-path %q: %w", volPath, err)
+				if !errors.Is(err, unix.ENOENT) {
+					return nil, "", false, fmt.Errorf("Failed opening volume sub-path %q: %w", volPath, err)
+				}
+
+				// Sub-path doesn't exist, attempt to create the missing directories
+				// using the initial.* configuration (if provided).
+				err = d.createVolumeSubPath(dbVolume.Config, srcPath, volPath)
+				if err != nil {
+					return nil, "", false, err
+				}
+
+				fd, err = unix.Openat2(int(srcVolPath.Fd()), volPath, openHow)
+				if err != nil {
+					return nil, "", false, fmt.Errorf("Failed opening volume sub-path %q: %w", volPath, err)
+				}
 			}
 
 			srcPathFd := os.NewFile(uintptr(fd), volPath)
-			defer func() { _ = srcPathFd.Close() }()
+			defer logger.WarnOnError(srcPathFd.Close, "Failed to close volume sub-path")
 
 			// Check if the sub-path is a file or a directory.
 			fullSubPath := filepath.Join(srcPath, volPath)
@@ -2168,12 +2541,131 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 		return nil, "", false, err
 	}
 
+	// Prevent running a setuid file from the staging mount, which sits under a traversable directory.
+	err = DiskMountSetNoSuid(devPath, isRecursive)
+	if err != nil {
+		_ = DiskMountClear(devPath)
+		return nil, "", false, err
+	}
+
 	reverter.Add(func() { _ = DiskMountClear(devPath) })
 
 	cleanup := reverter.Clone().Fail // Clone before calling revert.Success() so we can return the Fail func.
 	reverter.Success()
 
 	return cleanup, devPath, isFile, err
+}
+
+// createVolumeSubPath creates any missing directory components of volPath, anchored at volRootPath.
+// It uses os.Root to ensure that path resolution stays within the volume root. Newly created
+// directories use the initial.uid, initial.gid and initial.mode configuration when provided.
+func (d *disk) createVolumeSubPath(volConfig map[string]string, volRootPath string, volPath string) error {
+	// Get the instance idmap.
+	var nextIdmap *idmap.Set
+
+	if util.IsFalseOrEmpty(volConfig["security.shifted"]) {
+		var err error
+
+		c, ok := d.inst.(instance.Container)
+		// Get the container's idmap.
+		if ok {
+			if c.IsRunning() {
+				nextIdmap, err = c.CurrentIdmap()
+				if err != nil {
+					return err
+				}
+			} else {
+				nextIdmap, err = c.NextIdmap()
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	mode := os.FileMode(0o711)
+	if d.config["initial.mode"] != "" {
+		m, err := strconv.ParseInt(d.config["initial.mode"], 8, 0)
+		if err != nil {
+			return fmt.Errorf(`Invalid "initial.mode" value %q: %w`, d.config["initial.mode"], err)
+		}
+
+		mode = os.FileMode(m)
+	}
+
+	uid := int64(0)
+	if d.config["initial.uid"] != "" {
+		v, err := strconv.Atoi(d.config["initial.uid"])
+		if err != nil {
+			return fmt.Errorf(`Invalid "initial.uid" value %q: %w`, d.config["initial.uid"], err)
+		}
+
+		uid = int64(v)
+	}
+
+	gid := int64(0)
+	if d.config["initial.gid"] != "" {
+		v, err := strconv.Atoi(d.config["initial.gid"])
+		if err != nil {
+			return fmt.Errorf(`Invalid "initial.gid" value %q: %w`, d.config["initial.gid"], err)
+		}
+
+		gid = int64(v)
+	}
+
+	if nextIdmap != nil {
+		uid, gid = nextIdmap.ShiftIntoNS(uid, gid)
+	}
+
+	volRoot, err := os.OpenRoot(volRootPath)
+	if err != nil {
+		return fmt.Errorf("Failed opening volume path %q: %w", volRootPath, err)
+	}
+
+	defer logger.WarnOnError(volRoot.Close, "Failed to close volume path")
+
+	var current string
+	for component := range strings.SplitSeq(volPath, "/") {
+		if component == "" || component == "." {
+			continue
+		}
+
+		if component == ".." {
+			return fmt.Errorf("Volume sub-path %q must not contain %q components", volPath, "..")
+		}
+
+		if current == "" {
+			current = component
+		} else {
+			current = current + "/" + component
+		}
+
+		_, err := volRoot.Lstat(current)
+		if err == nil {
+			continue
+		}
+
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("Failed checking volume sub-path component %q: %w", current, err)
+		}
+
+		err = volRoot.Mkdir(current, mode.Perm())
+		if err != nil {
+			return fmt.Errorf("Failed creating volume sub-path component %q: %w", current, err)
+		}
+
+		err = volRoot.Lchown(current, int(uid), int(gid))
+		if err != nil {
+			return fmt.Errorf("Failed setting ownership on volume sub-path component %q: %w", current, err)
+		}
+
+		err = volRoot.Chmod(current, mode.Perm())
+		if err != nil {
+			return fmt.Errorf("Failed setting permissions on volume sub-path component %q: %w", current, err)
+		}
+	}
+
+	return nil
 }
 
 // localSourceOpen opens a local disk source path and returns a file handle to it.
@@ -2197,7 +2689,7 @@ func (d *disk) localSourceOpen(srcPath string) (*os.File, error) {
 			return nil, fmt.Errorf("Failed opening allowed parent source path %q: %w", d.restrictedParentSourcePath, err)
 		}
 
-		defer func() { _ = allowedParent.Close() }()
+		defer logger.WarnOnError(allowedParent.Close, "Failed to close allowed parent source path")
 
 		// For restricted source paths we use openat2 to prevent resolving to a mount path above the
 		// allowed parent source path. Requires Linux kernel >= 5.6.
@@ -2236,7 +2728,7 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 		return err
 	}
 
-	poolVolumePut := dbVolume.StorageVolume.Writable()
+	poolVolumePut := dbVolume.Writable()
 
 	// Check if unmapped.
 	if util.IsTrue(poolVolumePut.Config["security.unmapped"]) {
@@ -2257,7 +2749,11 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 	var nextIdmap *idmap.Set
 	nextJSONMap := "[]"
 	if util.IsFalseOrEmpty(poolVolumePut.Config["security.shifted"]) {
-		c := d.inst.(instance.Container)
+		c, ok := d.inst.(instance.Container)
+		if !ok {
+			return errors.New("Storage volume idmap shifting is only supported for containers")
+		}
+
 		// Get the container's idmap.
 		if c.IsRunning() {
 			nextIdmap, err = c.CurrentIdmap()
@@ -2303,7 +2799,16 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 						continue
 					}
 
-					ct := inst.(instance.Container)
+					ct, ok := inst.(instance.Container)
+					if !ok {
+						continue
+					}
+
+					// A container still being created has no idmap yet, it gets checked when it starts.
+					localConfig := ct.LocalConfig()
+					if localConfig["volatile.idmap.next"] == "" && localConfig["volatile.idmap.current"] == "" && localConfig["volatile.last_state.idmap"] == "" {
+						continue
+					}
 
 					var ctNextIdmap *idmap.Set
 
@@ -2391,6 +2896,11 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 
 // Stop is run when the device is removed from the instance.
 func (d *disk) Stop() (*deviceConfig.RunConfig, error) {
+	// Ignore missing disks.
+	if !d.isRequired(d.config) && !d.isAvailable() {
+		return nil, nil
+	}
+
 	if d.inst.Type() == instancetype.VM {
 		return d.stopVM()
 	}
@@ -2448,6 +2958,14 @@ func (d *disk) postStop() error {
 
 		// Parse the volume name and path.
 		volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
+
+		// The pool may not have been loaded if validation failed before start.
+		if d.pool == nil {
+			d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
+			if err != nil {
+				return fmt.Errorf("Failed to get storage pool %q: %w", d.config["pool"], err)
+			}
+		}
 
 		_, err = d.pool.UnmountCustomVolume(storageProjectName, volName, nil)
 		if err != nil && !errors.Is(err, storageDrivers.ErrInUse) {
@@ -2538,7 +3056,7 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 		}
 
 		// Parse the user input
-		readBps, readIops, writeBps, writeIops, err := d.parseLimit(dev)
+		limits, err := diskParseLimits(dev)
 		if err != nil {
 			return nil, err
 		}
@@ -2561,7 +3079,7 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 		// Get the backing block devices (major:minor)
 		blocks, err := d.getParentBlocks(source)
 		if err != nil {
-			if readBps == 0 && readIops == 0 && writeBps == 0 && writeIops == 0 {
+			if limits.readBps == 0 && limits.readIops == 0 && limits.writeBps == 0 && limits.writeIops == 0 {
 				// If the device doesn't exist, there is no limit to clear so ignore the failure
 				continue
 			} else {
@@ -2569,7 +3087,7 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 			}
 		}
 
-		device := diskBlockLimit{readBps: readBps, readIops: readIops, writeBps: writeBps, writeIops: writeIops}
+		device := *limits
 		for _, block := range blocks {
 			blockStr := ""
 
@@ -2650,10 +3168,69 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 	return result, nil
 }
 
-// parseLimit parses the disk configuration for its I/O limits and returns the I/O bytes/iops limits.
-func (d *disk) parseLimit(dev deviceConfig.Device) (int64, int64, int64, int64, error) {
+// diskValidateBurstLimits checks that the burst I/O limits of a device are consistent with its sustained limits.
+func diskValidateBurstLimits(dev deviceConfig.Device) error {
+	limits, err := diskParseLimits(dev)
+	if err != nil {
+		return err
+	}
+
+	// A burst length needs a burst limit to apply to.
+	if dev["limits.max.burst.length"] != "" {
+		if !limits.hasBurst() {
+			return errors.New("limits.max.burst.length requires a burst I/O limit to be set")
+		}
+	} else {
+		if dev["limits.read.burst.length"] != "" && !limits.hasReadBurst() {
+			return errors.New("limits.read.burst.length requires a read burst I/O limit to be set")
+		}
+
+		if dev["limits.write.burst.length"] != "" && !limits.hasWriteBurst() {
+			return errors.New("limits.write.burst.length requires a write burst I/O limit to be set")
+		}
+	}
+
+	if !limits.hasBurst() {
+		return nil
+	}
+
+	// A burst limit needs something to burst above, and can only ever raise that limit.
+	checks := []struct {
+		name      string
+		sustained int64
+		burst     int64
+	}{
+		{"read byte/s", limits.readBps, limits.readBpsBurst},
+		{"read IOPS", limits.readIops, limits.readIopsBurst},
+		{"write byte/s", limits.writeBps, limits.writeBpsBurst},
+		{"write IOPS", limits.writeIops, limits.writeIopsBurst},
+	}
+
+	for _, check := range checks {
+		if check.burst == 0 {
+			continue
+		}
+
+		if check.sustained == 0 {
+			return fmt.Errorf("A %s burst limit requires a matching sustained limit", check.name)
+		}
+
+		if check.burst < check.sustained {
+			return fmt.Errorf("The %s burst limit must be higher than the sustained limit", check.name)
+		}
+	}
+
+	return nil
+}
+
+// diskParseLimits parses a device configuration for its I/O limits and returns the I/O bytes/iops limits.
+func diskParseLimits(dev deviceConfig.Device) (*diskBlockLimit, error) {
+	limits := &diskBlockLimit{}
+
 	readSpeed := dev["limits.read"]
 	writeSpeed := dev["limits.write"]
+	readBurstSpeed := dev["limits.read.burst"]
+	writeBurstSpeed := dev["limits.write.burst"]
 
 	// Apply max limit.
 	if dev["limits.max"] != "" {
@@ -2661,7 +3238,20 @@ func (d *disk) parseLimit(dev deviceConfig.Device) (int64, int64, int64, int64, 
 		writeSpeed = dev["limits.max"]
 	}
 
-	// parseValue parses a single value to either a B/s limit or iops limit.
+	if dev["limits.max.burst"] != "" {
+		readBurstSpeed = dev["limits.max.burst"]
+		writeBurstSpeed = dev["limits.max.burst"]
+	}
+
+	readBurstLength := dev["limits.read.burst.length"]
+	writeBurstLength := dev["limits.write.burst.length"]
+
+	if dev["limits.max.burst.length"] != "" {
+		readBurstLength = dev["limits.max.burst.length"]
+		writeBurstLength = dev["limits.max.burst.length"]
+	}
+
+	// parseValue parses a comma separated list of B/s and iops limits.
 	parseValue := func(value string) (int64, int64, error) {
 		var err error
 
@@ -2672,15 +3262,33 @@ func (d *disk) parseLimit(dev deviceConfig.Device) (int64, int64, int64, int64, 
 			return bps, iops, nil
 		}
 
-		if strings.HasSuffix(value, "iops") {
-			iops, err = strconv.ParseInt(strings.TrimSuffix(value, "iops"), 10, 64)
-			if err != nil {
-				return -1, -1, err
-			}
-		} else {
-			bps, err = units.ParseByteSizeString(value)
-			if err != nil {
-				return -1, -1, err
+		hasBps := false
+		hasIops := false
+
+		for _, field := range util.SplitNTrimSpace(value, ",", -1, true) {
+			before, ok := strings.CutSuffix(field, "iops")
+			if ok {
+				if hasIops {
+					return -1, -1, fmt.Errorf("More than one IOPS limit in %q", value)
+				}
+
+				hasIops = true
+
+				iops, err = strconv.ParseInt(before, 10, 64)
+				if err != nil {
+					return -1, -1, err
+				}
+			} else {
+				if hasBps {
+					return -1, -1, fmt.Errorf("More than one byte/s limit in %q", value)
+				}
+
+				hasBps = true
+
+				bps, err = units.ParseByteSizeString(field)
+				if err != nil {
+					return -1, -1, err
+				}
 			}
 		}
 
@@ -2690,16 +3298,64 @@ func (d *disk) parseLimit(dev deviceConfig.Device) (int64, int64, int64, int64, 
 	// Process reads.
 	readBps, readIops, err := parseValue(readSpeed)
 	if err != nil {
-		return -1, -1, -1, -1, err
+		return nil, err
 	}
 
 	// Process writes.
 	writeBps, writeIops, err := parseValue(writeSpeed)
 	if err != nil {
-		return -1, -1, -1, -1, err
+		return nil, err
 	}
 
-	return readBps, readIops, writeBps, writeIops, nil
+	limits.readBps = readBps
+	limits.readIops = readIops
+	limits.writeBps = writeBps
+	limits.writeIops = writeIops
+
+	readBpsBurst, readIopsBurst, err := parseValue(readBurstSpeed)
+	if err != nil {
+		return nil, err
+	}
+
+	writeBpsBurst, writeIopsBurst, err := parseValue(writeBurstSpeed)
+	if err != nil {
+		return nil, err
+	}
+
+	limits.readBpsBurst = readBpsBurst
+	limits.readIopsBurst = readIopsBurst
+	limits.writeBpsBurst = writeBpsBurst
+	limits.writeIopsBurst = writeIopsBurst
+
+	// parseLength parses a burst length, defaulting to a second.
+	parseLength := func(value string) (int64, error) {
+		if value == "" {
+			return 1, nil
+		}
+
+		length, err := time.ParseDuration(value)
+		if err != nil {
+			return -1, fmt.Errorf("Invalid burst length %q: %w", value, err)
+		}
+
+		return int64(length.Seconds()), nil
+	}
+
+	if limits.hasReadBurst() {
+		limits.readBurstLength, err = parseLength(readBurstLength)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if limits.hasWriteBurst() {
+		limits.writeBurstLength, err = parseLength(writeBurstLength)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return limits, nil
 }
 
 func (d *disk) getParentBlocks(path string) ([]string, error) {
@@ -2723,7 +3379,7 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 		return nil, err
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnError(file.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(file)
 	match := ""
@@ -2756,11 +3412,11 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 
 	// Deal with per-filesystem oddities. We don't care about failures here
 	// because any non-special filesystem => directory backend.
-	fs, _ := linux.DetectFilesystem(expPath)
+	fsName, _ := linux.DetectFilesystem(expPath)
 
-	if fs == "zfs" && util.PathExists("/dev/zfs") {
+	if fsName == "zfs" && util.PathExists("/dev/zfs") {
 		// Accessible zfs filesystems
-		poolName := strings.Split(dev[1], "/")[0]
+		poolName, _, _ := strings.Cut(dev[1], "/")
 
 		output, err := subprocess.RunCommand("zpool", "status", "-P", "-L", poolName)
 		if err != nil {
@@ -2768,7 +3424,7 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 		}
 
 		header := true
-		for _, line := range strings.Split(output, "\n") {
+		for line := range strings.SplitSeq(output, "\n") {
 			fields := strings.Fields(line)
 			if len(fields) < 5 {
 				continue
@@ -2784,19 +3440,19 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 			}
 
 			var path string
-			if util.PathExists(fields[0]) {
-				if linux.IsBlockdevPath(fields[0]) {
-					path = fields[0]
-				} else {
-					subDevices, err := d.getParentBlocks(fields[0])
-					if err != nil {
-						return nil, err
-					}
-
-					devices = append(devices, subDevices...)
-				}
-			} else {
+			if !util.PathExists(fields[0]) {
 				continue
+			}
+
+			if linux.IsBlockdevPath(fields[0]) {
+				path = fields[0]
+			} else {
+				subDevices, err := d.getParentBlocks(fields[0])
+				if err != nil {
+					return nil, err
+				}
+
+				devices = append(devices, subDevices...)
 			}
 
 			if path != "" {
@@ -2812,7 +3468,7 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 		if len(devices) == 0 {
 			return nil, fmt.Errorf("Unable to find backing block for zfs pool %q", poolName)
 		}
-	} else if fs == "btrfs" && util.PathExists(dev[1]) {
+	} else if fsName == "btrfs" && util.PathExists(dev[1]) {
 		// Accessible btrfs filesystems
 		output, err := subprocess.RunCommand("btrfs", "filesystem", "show", dev[1])
 		if err != nil {
@@ -2825,7 +3481,7 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 			devices = append(devices, fmt.Sprintf("%d:%d", major, minor))
 		}
 
-		for _, line := range strings.Split(output, "\n") {
+		for line := range strings.SplitSeq(output, "\n") {
 			fields := strings.Fields(line)
 			if len(fields) == 0 || fields[0] != "devid" {
 				continue
@@ -2856,8 +3512,12 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 // generateVMAgent generates an ISO containing the VM agent binary and config.
 // Returns the path to the ISO.
 func (d *disk) generateVMAgentDrive() (string, error) {
+	// Take a lock to avoid concurrent start/migrate filling up the disk.
+	diskISOGenerateMu.Lock()
+	defer diskISOGenerateMu.Unlock()
+
 	scratchDir := filepath.Join(d.inst.DevicesPath(), linux.PathNameEncode(d.name))
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer logger.WarnOnError(func() error { return os.RemoveAll(scratchDir) }, "Failed to remove scratch directory")
 
 	// Check we have the mkisofs or genisoimage tool available.
 	var mkisofsPath string
@@ -2885,16 +3545,22 @@ func (d *disk) generateVMAgentDrive() (string, error) {
 
 	// Include the most likely agent.
 	if util.PathExists(os.Getenv("INCUS_AGENT_PATH")) {
-		var srcFilename string
-		var dstFilename string
+		dstFilename := "incus-agent"
+		guestOS := d.inst.GuestOS()
 
-		if strings.Contains(strings.ToLower(d.inst.ExpandedConfig()["image.os"]), "windows") {
-			srcFilename = fmt.Sprintf("incus-agent.windows.%s", d.state.OS.Uname.Machine)
+		switch guestOS {
+		case osinfo.UnknownOS:
+			guestOS = osinfo.Linux
+		case osinfo.Windows:
 			dstFilename = "incus-agent.exe"
-		} else {
-			srcFilename = fmt.Sprintf("incus-agent.linux.%s", d.state.OS.Uname.Machine)
-			dstFilename = "incus-agent"
 		}
+
+		archName, err := osarch.ArchitectureName(d.inst.Architecture())
+		if err != nil {
+			return "", err
+		}
+
+		srcFilename := fmt.Sprintf("incus-agent.%s.%s", guestOS, archName)
 
 		agentInstallPath := filepath.Join(scratchDir, dstFilename)
 		os.Remove(agentInstallPath)
@@ -2929,8 +3595,12 @@ func (d *disk) generateVMAgentDrive() (string, error) {
 // generateVMConfigDrive generates an ISO containing the cloud init config for a VM.
 // Returns the path to the ISO.
 func (d *disk) generateVMConfigDrive() (string, error) {
+	// Take a lock to avoid concurrent start/migrate filling up the disk.
+	diskISOGenerateMu.Lock()
+	defer diskISOGenerateMu.Unlock()
+
 	scratchDir := filepath.Join(d.inst.DevicesPath(), linux.PathNameEncode(d.name))
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer logger.WarnOnError(func() error { return os.RemoveAll(scratchDir) }, "Failed to remove scratch directory")
 
 	// Check we have the mkisofs tool available.
 	mkisofsPath, err := exec.LookPath("mkisofs")
@@ -3028,7 +3698,7 @@ func (d *disk) cephCreds() (string, string) {
 }
 
 // Remove cleans up the device when it is removed from an instance.
-func (d *disk) Remove() error {
+func (d *disk) Remove(cleanupDependencies bool) error {
 	// Remove the config.iso file for cloud-init config drives.
 	if d.config["source"] == diskSourceCloudInit {
 		pool, err := storagePools.LoadByInstance(d.state, d.inst)
@@ -3041,7 +3711,7 @@ func (d *disk) Remove() error {
 			return err
 		}
 
-		defer func() { _ = pool.UnmountInstance(d.inst, nil) }()
+		defer logger.WarnOnError(func() error { return pool.UnmountInstance(d.inst, nil) }, "Failed to unmount instance")
 
 		isoPath := filepath.Join(d.inst.Path(), "config.iso")
 		err = os.Remove(isoPath)
@@ -3050,5 +3720,169 @@ func (d *disk) Remove() error {
 		}
 	}
 
+	if d.config["pool"] != "" && d.config["source"] != "" && util.IsTrue(d.config["dependent"]) && cleanupDependencies {
+		d.config["dependent"] = ""
+		// If the volume doesn't exist, ignore this as we remove the device anyway.
+		_, err := d.updateDependentConfig()
+		if err != nil && !response.IsNotFoundError(err) {
+			return err
+		}
+	}
+
 	return nil
+}
+
+// getAttachedInstanceCount returns the number of instances
+// to which this disk is currently attached.
+func (d *disk) getAttachedInstanceCount(projectName string, volume *db.StorageVolume) (int, error) {
+	count := 0
+
+	err := storagePools.VolumeUsedByInstanceDevices(d.state, d.pool.Name(), projectName, &volume.StorageVolume, true, func(inst db.InstanceArgs, project api.Project, usedByDevices []string) error {
+		// Don't count the current instance.
+		if d.inst != nil && d.inst.Project().Name == inst.Project && d.inst.Name() == inst.Name {
+			return nil
+		}
+
+		count += 1
+
+		return nil
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	return count, nil
+}
+
+// updateDependentAccessMode switches the lock of the volume to match its dependent setting.
+func (d *disk) updateDependentAccessMode() (func(), error) {
+	volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
+
+	storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return nil, err
+	}
+
+	dbVolume, err := storagePools.VolumeDBGet(d.pool, storageProjectName, volName, storageDrivers.VolumeTypeCustom)
+	if err != nil {
+		return nil, err
+	}
+
+	vol := d.pool.GetVolume(storageDrivers.VolumeTypeCustom, storageDrivers.ContentType(dbVolume.ContentType), project.StorageVolume(storageProjectName, volName), dbVolume.Config)
+
+	mode := storageDrivers.VolumeAccessModeShared
+	revertMode := storageDrivers.VolumeAccessModeExclusive
+	if util.IsTrue(d.config["dependent"]) {
+		mode, revertMode = revertMode, mode
+	}
+
+	err = d.pool.Driver().SetVolumeAccessMode(vol, mode)
+	if err != nil {
+		return nil, err
+	}
+
+	// Exclusive locks are only taken on dependent volumes, so revert with the previous setting.
+	revertConfig := maps.Clone(dbVolume.Config)
+	if revertMode == storageDrivers.VolumeAccessModeExclusive {
+		revertConfig["dependent"] = "true"
+	} else {
+		delete(revertConfig, "dependent")
+	}
+
+	revertVol := d.pool.GetVolume(storageDrivers.VolumeTypeCustom, storageDrivers.ContentType(dbVolume.ContentType), project.StorageVolume(storageProjectName, volName), revertConfig)
+
+	return func() { _ = d.pool.Driver().SetVolumeAccessMode(revertVol, revertMode) }, nil
+}
+
+// updateDependentConfig applies changes to dependent configuration settings.
+func (d *disk) updateDependentConfig() (func() error, error) {
+	// Parse the volume name and path.
+	volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
+
+	storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return nil, err
+	}
+
+	var dbVolume *db.StorageVolume
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbVolume, err = tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if util.IsTrue(d.config["dependent"]) == util.IsTrue(dbVolume.Config["dependent"]) {
+		return func() error { return nil }, nil
+	}
+
+	// Writable shares the config map with dbVolume.
+	oldConfig := maps.Clone(dbVolume.Config)
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	if dbVolume.Type == db.StoragePoolVolumeTypeNameCustom {
+		// A volume already flagged dependent was restored with its instance, its snapshots are in sync.
+		if util.IsTrue(d.config["dependent"]) && !util.IsTrue(dbVolume.Config["dependent"]) {
+			var volSnapshots []db.StorageVolumeArgs
+			err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				volSnapshots, err = tx.GetLocalStoragePoolVolumeSnapshotsWithType(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID())
+				return err
+			})
+			if err != nil {
+				return nil, fmt.Errorf("Failed loading custom volume: %w", err)
+			}
+
+			if len(volSnapshots) > 0 {
+				return nil, fmt.Errorf("Cannot attach volume with snapshots as dependent")
+			}
+
+			var snapshots []cluster.Instance
+			err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				snapshots, err = tx.GetInstanceSnapshotsWithName(ctx, d.inst.Project().Name, d.inst.Name())
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+
+			for _, snap := range snapshots {
+				_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
+				err = d.pool.CreateCustomVolumeSnapshot(storageProjectName, volName, snapName, snap.ExpiryDate.Time, false, nil)
+				if err != nil {
+					return nil, err
+				}
+
+				reverter.Add(func() {
+					_ = d.pool.DeleteCustomVolumeSnapshot(storageProjectName, fmt.Sprintf("%s/%s", volName, snapName), nil)
+				})
+			}
+		}
+
+		poolVolumePut := dbVolume.Writable()
+		poolVolumePut.Config["dependent"] = d.config["dependent"]
+
+		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		reverter.Add(func() {
+			_ = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), dbVolume.Description, oldConfig)
+			})
+		})
+	}
+
+	cleanup := reverter.Clone().Fail
+	reverter.Success()
+
+	return func() error {
+		cleanup()
+		return nil
+	}, nil
 }

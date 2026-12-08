@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	serverCluster "github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // LoadByName loads and initializes a Network zone from the database by name.
@@ -119,20 +120,8 @@ func Create(s *state.State, projectName string, zoneInfo *api.NetworkZonesPost) 
 	}
 
 	// Validate restrictions.
-	if util.IsTrue(p.Config["restricted"]) {
-		found := false
-		for _, entry := range strings.Split(p.Config["restricted.networks.zones"], ",") {
-			entry = strings.TrimSpace(entry)
-
-			if zoneInfo.Name == entry || strings.HasSuffix(zoneInfo.Name, "."+entry) {
-				found = true
-				break
-			}
-		}
-
-		if !found {
-			return api.StatusErrorf(http.StatusForbidden, "Project isn't allowed to use this DNS zone")
-		}
+	if !project.NetworkZoneAllowed(p.Config, zoneInfo.Name) {
+		return api.StatusErrorf(http.StatusForbidden, "Project isn't allowed to use this DNS zone")
 	}
 
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -163,6 +152,22 @@ func Create(s *state.State, projectName string, zoneInfo *api.NetworkZonesPost) 
 	if err != nil {
 		return err
 	}
+
+	// Have the online members refresh their TSIG entries too, the others reload them on startup.
+	notifier, err := serverCluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), serverCluster.NotifyAlive)
+	if err != nil {
+		return err
+	}
+
+	err = notifier(func(client incus.InstanceServer) error {
+		return client.UseProject(projectName).UpdateNetworkZone(zoneInfo.Name, zoneInfo.NetworkZonePut, "")
+	})
+	if err != nil {
+		return err
+	}
+
+	// Notify the DNS peers of the new zone.
+	s.DNS.NotifyZone(zoneInfo.Name)
 
 	return nil
 }

@@ -20,6 +20,8 @@ import (
 	"io/fs"
 	"log"
 	"os"
+
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 var (
@@ -32,6 +34,11 @@ var (
 
 // Load reads the USB database from disk.
 func Load() {
+	// Only load the database once.
+	if Vendors != nil && Classes != nil {
+		return
+	}
+
 	usbidFile := os.Getenv("INCUS_USBIDS_PATH")
 	if usbidFile == "" {
 		usbidFile = "/usr/share/misc/usb.ids"
@@ -46,7 +53,7 @@ func Load() {
 		return
 	}
 
-	defer func() { _ = usbids.Close() }()
+	defer logger.WarnOnError(usbids.Close, "Failed to close file")
 
 	ids, cls, err := ParseIDs(usbids)
 	if err != nil {

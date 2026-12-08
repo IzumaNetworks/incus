@@ -6,12 +6,15 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/lxc/incus/v6/internal/migration"
-	backupConfig "github.com/lxc/incus/v6/internal/server/backup/config"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/units"
+	"google.golang.org/protobuf/proto"
+
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/migration"
+	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/units"
 )
 
 // Info represents the index frame sent if supported.
@@ -45,6 +48,17 @@ type Type struct {
 	Features []string                  // Feature hints for selected FSType transport mode.
 }
 
+// DependentVolumeArgs represents the arguments needed to set up a dependent volume migration.
+type DependentVolumeArgs struct {
+	Name          string
+	Pool          string
+	DeviceName    string
+	ContentType   string
+	MigrationType Type
+	Snapshots     []*migration.Snapshot
+	VolumeSize    int64
+}
+
 // VolumeSourceArgs represents the arguments needed to setup a volume migration source.
 type VolumeSourceArgs struct {
 	IndexHeaderVersion uint32
@@ -62,6 +76,7 @@ type VolumeSourceArgs struct {
 	VolumeOnly         bool
 	ClusterMove        bool
 	StorageMove        bool
+	DependentVolumes   []DependentVolumeArgs
 }
 
 // VolumeTargetArgs represents the arguments needed to setup a volume migration sink.
@@ -81,6 +96,7 @@ type VolumeTargetArgs struct {
 	VolumeOnly            bool
 	ClusterMoveSourceName string
 	StoragePool           string
+	DependentVolumes      []DependentVolumeArgs
 }
 
 // TypesToHeader converts one or more Types to a MigrationHeader. It uses the first type argument
@@ -107,11 +123,12 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		}
 
 		for _, feature := range preferredType.Features {
-			if feature == "compress" {
+			switch feature {
+			case "compress":
 				features.Compress = &hasFeature
-			} else if feature == migration.ZFSFeatureMigrationHeader {
+			case migration.ZFSFeatureMigrationHeader:
 				features.MigrationHeader = &hasFeature
-			} else if feature == migration.ZFSFeatureZvolFilesystems {
+			case migration.ZFSFeatureZvolFilesystems:
 				features.HeaderZvols = &hasFeature
 			}
 		}
@@ -127,11 +144,12 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		}
 
 		for _, feature := range preferredType.Features {
-			if feature == migration.BTRFSFeatureMigrationHeader {
+			switch feature {
+			case migration.BTRFSFeatureMigrationHeader:
 				features.MigrationHeader = &hasFeature
-			} else if feature == migration.BTRFSFeatureSubvolumes {
+			case migration.BTRFSFeatureSubvolumes:
 				features.HeaderSubvolumes = &hasFeature
-			} else if feature == migration.BTRFSFeatureSubvolumeUUIDs {
+			case migration.BTRFSFeatureSubvolumeUUIDs:
 				features.HeaderSubvolumeUuids = &hasFeature
 			}
 		}
@@ -153,13 +171,14 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		}
 
 		for _, feature := range t.Features {
-			if feature == "xattrs" {
+			switch feature {
+			case "xattrs":
 				features.Xattrs = &hasFeature
-			} else if feature == "delete" {
+			case "delete":
 				features.Delete = &hasFeature
-			} else if feature == "compress" {
+			case "compress":
 				features.Compress = &hasFeature
-			} else if feature == "bidirectional" {
+			case "bidirectional":
 				features.Bidirectional = &hasFeature
 			}
 		}
@@ -167,6 +186,20 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		header.RsyncFeatures = &features
 		break // Only use the first rsync transport type found to generate rsync features list.
 	}
+
+	// Always list the block transport features so the peer can tell that we understand them.
+	blockFeatures := migration.BlockFeatures{
+		Compress: &missingFeature,
+	}
+
+	for _, t := range types {
+		if t.FSType == migration.MigrationFSType_BLOCK_AND_RSYNC && slices.Contains(t.Features, migration.BlockFeatureCompress) {
+			blockFeatures.Compress = &hasFeature
+			break
+		}
+	}
+
+	header.BlockFeatures = &blockFeatures
 
 	return &header
 }
@@ -193,12 +226,16 @@ func MatchTypes(offer *migration.MigrationHeader, fallbackType migration.Migrati
 
 			// We got a match, now extract the relevant offered features.
 			var offeredFeatures []string
-			if offerFSType == migration.MigrationFSType_ZFS {
+			switch offerFSType {
+			case migration.MigrationFSType_ZFS:
 				offeredFeatures = offer.GetZfsFeaturesSlice()
-			} else if offerFSType == migration.MigrationFSType_BTRFS {
+			case migration.MigrationFSType_BTRFS:
 				offeredFeatures = offer.GetBtrfsFeaturesSlice()
-			} else if offerFSType == migration.MigrationFSType_RSYNC {
+			case migration.MigrationFSType_RSYNC:
 				offeredFeatures = offer.GetRsyncFeaturesSlice()
+			case migration.MigrationFSType_BLOCK_AND_RSYNC:
+				// The rsync features were never negotiated for this transport, keep it that way for compatibility.
+				offeredFeatures = offer.GetBlockFeaturesSlice()
 			}
 
 			// Find common features in both our type and offered type.
@@ -247,11 +284,95 @@ func MatchTypes(offer *migration.MigrationHeader, fallbackType migration.Migrati
 	return matchedTypes, nil
 }
 
-func progressWrapperRender(op *operations.Operation, key string, description string, progressInt int64, speedInt int64) {
-	meta := op.Metadata()
-	if meta == nil {
-		meta = make(map[string]any)
+// DependentVolumeFromHeader creates a DependentVolume from a MigrationHeader.
+func DependentVolumeFromHeader(header *migration.MigrationHeader, volName string, poolName string, contentType string, volSize int64, deviceName string) *migration.DependentVolume {
+	fs := header.GetFs()
+	return &migration.DependentVolume{
+		Fs:            &fs,
+		BtrfsFeatures: header.GetBtrfsFeatures(),
+		RsyncFeatures: header.GetRsyncFeatures(),
+		ZfsFeatures:   header.GetZfsFeatures(),
+		BlockFeatures: header.GetBlockFeatures(),
+		Name:          &volName,
+		Pool:          &poolName,
+		ContentType:   &contentType,
+		VolumeSize:    &volSize,
+		DeviceName:    &deviceName,
 	}
+}
+
+// HeaderFromDependentVolume creates a MigrationHeader from a DependentVolume.
+func HeaderFromDependentVolume(volume *migration.DependentVolume) *migration.MigrationHeader {
+	return &migration.MigrationHeader{
+		Fs:            volume.Fs,
+		BtrfsFeatures: volume.GetBtrfsFeatures(),
+		RsyncFeatures: volume.GetRsyncFeatures(),
+		ZfsFeatures:   volume.GetZfsFeatures(),
+		BlockFeatures: volume.GetBlockFeatures(),
+	}
+}
+
+// ProtobufToDependentVolume converts a migration.DependentVolume into DependentVolumeArgs.
+func ProtobufToDependentVolume(volume *migration.DependentVolume, migrationType Type, overrides map[string]string) DependentVolumeArgs {
+	volName := volume.GetName()
+	poolName := volume.GetPool()
+	if overrides != nil {
+		if overrides["pool"] != "" {
+			poolName = overrides["pool"]
+		}
+
+		if overrides["source"] != "" {
+			volName, _ = internalInstance.SplitVolumeSource(overrides["source"])
+		}
+	}
+
+	return DependentVolumeArgs{
+		Name:          volName,
+		Pool:          poolName,
+		DeviceName:    volume.GetDeviceName(),
+		ContentType:   volume.GetContentType(),
+		MigrationType: migrationType,
+		Snapshots:     volume.Snapshots,
+		VolumeSize:    volume.GetVolumeSize(),
+	}
+}
+
+// RequestedSnapshots returns the requested snapshot names that were offered, the target can't add any.
+func RequestedSnapshots(offered []string, requested []string) []string {
+	snapshots := make([]string, 0, len(requested))
+	for _, name := range requested {
+		if slices.Contains(offered, name) {
+			snapshots = append(snapshots, name)
+		}
+	}
+
+	return snapshots
+}
+
+// VolumeSnapshotToProtobuf converts an api.StorageVolumeSnapshot into a migration.Snapshot.
+func VolumeSnapshotToProtobuf(vol *api.StorageVolumeSnapshot) *migration.Snapshot {
+	config := []*migration.Config{}
+	for k, v := range vol.Config {
+		kCopy := string(k)
+		vCopy := string(v)
+		config = append(config, &migration.Config{Key: &kCopy, Value: &vCopy})
+	}
+
+	return &migration.Snapshot{
+		Name:         &vol.Name,
+		LocalConfig:  config,
+		Profiles:     []string{},
+		Ephemeral:    new(false),
+		LocalDevices: []*migration.Device{},
+		Architecture: proto.Int32(0),
+		Stateful:     new(false),
+		CreationDate: new(vol.CreatedAt.UnixNano()),
+		ExpiryDate:   new(vol.CreatedAt.UnixNano()),
+	}
+}
+
+func progressWrapperRender(op *operations.Operation, key string, description string, progressInt int64, speedInt int64) {
+	meta := map[string]any{}
 
 	progress := fmt.Sprintf("%s (%s/s)", units.GetByteSizeString(progressInt, 2), units.GetByteSizeString(speedInt, 2))
 	if description != "" {
@@ -260,7 +381,7 @@ func progressWrapperRender(op *operations.Operation, key string, description str
 
 	if meta[key] != progress {
 		meta[key] = progress
-		_ = op.UpdateMetadata(meta)
+		_ = op.ExtendMetadata(meta)
 	}
 }
 

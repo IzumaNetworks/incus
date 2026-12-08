@@ -8,12 +8,14 @@ import (
 
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/shared/api"
-	config "github.com/lxc/incus/v6/shared/cliconfig"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdCopy struct {
@@ -35,13 +37,14 @@ type cmdCopy struct {
 	flagAllowInconsistent   bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdCopy) Command() *cobra.Command {
+var cmdCopyUsage = u.Usage{u.MakePath(u.Instance, u.Snapshot.Optional()).Remote(), u.NewName(u.Instance).Optional().Remote()}
+
+func (c *cmdCopy) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("copy", i18n.G("[<remote>:]<source>[/<snapshot>] [[<remote>:]<destination>]"))
+	cmd.Use = cli.U("copy", cmdCopyUsage...)
 	cmd.Aliases = []string{"cp"}
 	cmd.Short = i18n.G("Copy instances within or in between servers")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Copy instances within or in between servers
 
 Transfer modes (--mode):
@@ -50,23 +53,28 @@ Transfer modes (--mode):
  - relay: The CLI connects to both source and server and proxies the data (both source and target must listen on network)
 
 The pull transfer mode is the default as it is compatible with all server versions.
-`))
+`,
+	))
 
-	cmd.RunE = c.Run
-	cmd.Flags().StringArrayVarP(&c.flagConfig, "config", "c", nil, i18n.G("Config key/value to apply to the new instance")+"``")
-	cmd.Flags().StringArrayVarP(&c.flagDevice, "device", "d", nil, i18n.G("New key/value to apply to a specific device")+"``")
-	cmd.Flags().StringArrayVarP(&c.flagProfile, "profile", "p", nil, i18n.G("Profile to apply to the new instance")+"``")
-	cmd.Flags().BoolVarP(&c.flagEphemeral, "ephemeral", "e", false, i18n.G("Ephemeral instance"))
-	cmd.Flags().StringVar(&c.flagMode, "mode", "pull", i18n.G("Transfer mode. One of pull, push or relay")+"``")
-	cmd.Flags().BoolVar(&c.flagInstanceOnly, "instance-only", false, i18n.G("Copy the instance without its snapshots"))
-	cmd.Flags().BoolVar(&c.flagStateless, "stateless", false, i18n.G("Copy a stateful instance stateless"))
-	cmd.Flags().StringVarP(&c.flagStorage, "storage", "s", "", i18n.G("Storage pool name")+"``")
-	cmd.Flags().StringVar(&c.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagTargetProject, "target-project", "", i18n.G("Copy to a project different from the source")+"``")
-	cmd.Flags().BoolVar(&c.flagNoProfiles, "no-profiles", false, i18n.G("Create the instance with no profiles applied"))
-	cmd.Flags().BoolVar(&c.flagRefresh, "refresh", false, i18n.G("Perform an incremental copy"))
-	cmd.Flags().BoolVar(&c.flagRefreshExcludeOlder, "refresh-exclude-older", false, i18n.G("During incremental copy, exclude source snapshots earlier than latest target snapshot"))
-	cmd.Flags().BoolVar(&c.flagAllowInconsistent, "allow-inconsistent", false, i18n.G("Ignore copy errors for volatile files"))
+	cmd.RunE = c.run
+	cli.AddStringArrayFlag(cmd.Flags(), &c.flagConfig, "config|c", i18n.G("Config key/value to apply to the new instance (may be passed multiple times)"))
+	cli.AddStringArrayFlag(cmd.Flags(), &c.flagDevice, "device|d", i18n.G("New key/value to apply to a specific device (may be passed multiple times)"))
+	cli.AddStringArrayFlag(cmd.Flags(), &c.flagProfile, "profile|p", i18n.G("Profile to apply to the new instance (may be passed multiple times)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagEphemeral, "ephemeral|e", i18n.G("Ephemeral instance"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagMode, "mode", "pull", "", i18n.G("Transfer mode. One of pull, push or relay"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagInstanceOnly, "instance-only", i18n.G("Copy the instance without its snapshots"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagStateless, "stateless", i18n.G("Copy a stateful instance stateless"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagStorage, "storage|s", "", "", i18n.G("Storage pool name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagTargetProject, "target-project", "", "", i18n.G("Copy to a project different from the source"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagNoProfiles, "no-profiles", i18n.G("Create the instance with no profiles applied"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagRefresh, "refresh", i18n.G("Perform an incremental copy"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagRefreshExcludeOlder, "refresh-exclude-older", i18n.G("During incremental copy, exclude source snapshots earlier than latest target snapshot"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllowInconsistent, "allow-inconsistent", i18n.G("Ignore copy errors for volatile files"))
+
+	_ = cmd.RegisterFlagCompletionFunc("target-project", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return c.global.cmpTargetProjectNames(args)
+	})
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -83,23 +91,61 @@ The pull transfer mode is the default as it is compatible with all server versio
 	return cmd
 }
 
-func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destResource string, keepVolatile bool, ephemeral int, stateful bool, instanceOnly bool, mode string, pool string, move bool) error {
-	// Parse the source
-	sourceRemote, sourceName, err := conf.ParseRemote(sourceResource)
-	if err != nil {
-		return err
+// applyStoragePool sets the storage pool on the root disk and any dependent
+// disk device, unless their pool was explicitly overridden via --device.
+func applyStoragePool(devices map[string]map[string]string, deviceOverrides map[string]map[string]string, pool string) {
+	if pool == "" {
+		return
 	}
 
-	// Parse the destination
-	destRemote, destName, err := conf.ParseRemote(destResource)
-	if err != nil {
-		return err
+	rootDiskDeviceKey, _, _ := instance.GetRootDiskDevice(devices)
+
+	for devName, dev := range devices {
+		if dev["type"] != "disk" {
+			continue
+		}
+
+		// Only override the root disk and dependent disk devices.
+		if devName != rootDiskDeviceKey && util.IsFalseOrEmpty(dev["dependent"]) {
+			continue
+		}
+
+		// Don't override devices with an explicit pool override.
+		if deviceOverrides[devName]["pool"] != "" {
+			continue
+		}
+
+		dev["pool"] = pool
 	}
 
-	// Make sure we have an instance or snapshot name
-	if sourceName == "" {
-		return errors.New(i18n.G("You must specify a source instance name"))
+	// Create a root disk device if the instance doesn't have one.
+	if rootDiskDeviceKey == "" {
+		devices["root"] = map[string]string{
+			"type": "disk",
+			"path": "/",
+			"pool": pool,
+		}
 	}
+}
+
+// copyOrMove runs the post-parsing command logic.
+func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, keepVolatile bool, ephemeral int, stateful bool, instanceOnly bool, mode string, pool string, move bool) error {
+	srcServer := src.RemoteServer
+	srcInstanceName := src.RemoteObject.String
+
+	// This function can be called from both the `copy` and `move` commands. As their first arguments
+	// have a different grammar, additional care is taken here to normalize them.
+	srcIsSnapshot := false
+	srcSnapName := ""
+	if cmd.Name() == "copy" {
+		srcInstanceName = src.RemoteObject.List[0].String
+		srcIsSnapshot = !src.RemoteObject.List[1].Skipped
+		srcSnapName = src.RemoteObject.List[1].String
+	}
+
+	dstServer := dst.RemoteServer
+	hasDstInstance := !dst.RemoteObject.Skipped
+	dstInstanceName := dst.RemoteObject.String
 
 	// Don't allow refreshing without profiles.
 	if c.flagRefresh && c.flagNoProfiles {
@@ -107,43 +153,22 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 	}
 
 	// If the instance is being copied to a different remote and no destination name is
-	// specified, use the source name with snapshot suffix trimmed (in case a new instance
-	// is being created from a snapshot).
-	if destName == "" && destResource != "" && c.flagTarget == "" {
-		destName = strings.SplitN(sourceName, instance.SnapshotDelimiter, 2)[0]
-	}
-
-	// Ensure that a destination name is provided.
-	if destName == "" {
-		return errors.New(i18n.G("You must specify a destination instance name"))
-	}
-
-	// Connect to the source host
-	source, err := conf.GetInstanceServer(sourceRemote)
-	if err != nil {
-		return err
-	}
-
-	// Connect to the destination host
-	var dest incus.InstanceServer
-	if sourceRemote == destRemote {
-		// Source and destination are the same
-		dest = source
-	} else {
-		// Destination is different, connect to it
-		dest, err = conf.GetInstanceServer(destRemote)
-		if err != nil {
-			return err
+	// specified, use the source name.
+	if !hasDstInstance {
+		if srcServer == dstServer && c.flagTarget == "" {
+			return errors.New(i18n.G("You must specify a destination instance name"))
 		}
+
+		dstInstanceName = srcInstanceName
 	}
 
 	// Project copies
 	if c.flagTargetProject != "" {
-		dest = dest.UseProject(c.flagTargetProject)
+		dstServer = dstServer.UseProject(c.flagTargetProject)
 	}
 
 	// Confirm that --target is only used with a cluster
-	if c.flagTarget != "" && !dest.IsClustered() {
+	if c.flagTarget != "" && !dstServer.IsClustered() {
 		return errors.New(i18n.G("To use --target, the destination remote must be a cluster"))
 	}
 
@@ -167,14 +192,14 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 	var writable api.InstancePut
 	var start bool
 
-	if instance.IsSnapshot(sourceName) {
+	if srcIsSnapshot {
 		if instanceOnly {
 			return errors.New(i18n.G("--instance-only can't be passed when the source is a snapshot"))
 		}
 
 		// Prepare the instance creation request
 		args := incus.InstanceSnapshotCopyArgs{
-			Name: destName,
+			Name: dstInstanceName,
 			Mode: mode,
 			Live: stateful,
 		}
@@ -184,8 +209,7 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 		}
 
 		// Copy of a snapshot into a new instance
-		srcFields := strings.SplitN(sourceName, instance.SnapshotDelimiter, 2)
-		entry, _, err := source.GetInstanceSnapshot(srcFields[0], srcFields[1])
+		entry, _, err := srcServer.GetInstanceSnapshot(srcInstanceName, srcSnapName)
 		if err != nil {
 			return err
 		}
@@ -224,17 +248,7 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 			entry.Ephemeral = false
 		}
 
-		rootDiskDeviceKey, _, _ := instance.GetRootDiskDevice(entry.Devices)
-
-		if rootDiskDeviceKey != "" && pool != "" {
-			entry.Devices[rootDiskDeviceKey]["pool"] = pool
-		} else if pool != "" {
-			entry.Devices["root"] = map[string]string{
-				"type": "disk",
-				"path": "/",
-				"pool": pool,
-			}
-		}
+		applyStoragePool(entry.Devices, deviceMap, pool)
 
 		if entry.Config != nil {
 			// Strip the last_state.power key in all cases
@@ -242,7 +256,7 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 
 			if !keepVolatile {
 				for k := range entry.Config {
-					if !instance.InstanceIncludeWhenCopying(k, true) {
+					if !instance.InstanceIncludeWhenCopying(k, true, stateful) {
 						delete(entry.Config, k)
 					}
 				}
@@ -251,18 +265,19 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 
 		// Do the actual copy
 		if c.flagTarget != "" {
-			dest = dest.UseTarget(c.flagTarget)
+			dstServer = dstServer.UseTarget(c.flagTarget)
 		}
 
-		op, err = dest.CopyInstanceSnapshot(source, srcFields[0], *entry, &args)
+		op, err = dstServer.CopyInstanceSnapshot(srcServer, srcInstanceName, *entry, &args)
 		if err != nil {
 			return err
 		}
 	} else {
 		// Prepare the instance creation request
 		args := incus.InstanceCopyArgs{
-			Name:                destName,
+			Name:                dstInstanceName,
 			Live:                stateful,
+			KeepPaused:          move,
 			InstanceOnly:        instanceOnly,
 			Mode:                mode,
 			Refresh:             c.flagRefresh,
@@ -271,7 +286,7 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 		}
 
 		// Copy of an instance into a new instance
-		entry, _, err := source.GetInstance(sourceName)
+		entry, _, err := srcServer.GetInstance(srcInstanceName)
 		if err != nil {
 			return err
 		}
@@ -316,21 +331,12 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 			entry.Ephemeral = false
 		}
 
-		rootDiskDeviceKey, _, _ := instance.GetRootDiskDevice(entry.Devices)
-		if rootDiskDeviceKey != "" && pool != "" {
-			entry.Devices[rootDiskDeviceKey]["pool"] = pool
-		} else if pool != "" {
-			entry.Devices["root"] = map[string]string{
-				"type": "disk",
-				"path": "/",
-				"pool": pool,
-			}
-		}
+		applyStoragePool(entry.Devices, deviceMap, pool)
 
 		// Strip the volatile keys if requested
 		if !keepVolatile {
 			for k := range entry.Config {
-				if !instance.InstanceIncludeWhenCopying(k, true) {
+				if !instance.InstanceIncludeWhenCopying(k, true, stateful) {
 					delete(entry.Config, k)
 				}
 			}
@@ -343,10 +349,15 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 
 		// Do the actual copy
 		if c.flagTarget != "" {
-			dest = dest.UseTarget(c.flagTarget)
+			dstServer = dstServer.UseTarget(c.flagTarget)
 		}
 
-		op, err = dest.CopyInstance(source, *entry, &args)
+		// A stateless move of a running container is performed as a near-live migration.
+		if srcServer.HasExtension("container_incremental_copy") && dstServer.HasExtension("container_incremental_copy") && move && !stateful && c.flagRefresh && !instanceOnly && entry.StatusCode == api.Running && entry.Type == "container" {
+			return c.nearLiveMoveInstance(srcServer, dstServer, srcInstanceName, dstInstanceName, entry, &args)
+		}
+
+		op, err = dstServer.CopyInstance(srcServer, *entry, &args)
 		if err != nil {
 			return err
 		}
@@ -376,9 +387,9 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 	progress.Done("")
 
 	if c.flagRefresh {
-		inst, etag, err := dest.GetInstance(destName)
+		inst, etag, err := dstServer.GetInstance(dstInstanceName)
 		if err != nil {
-			return fmt.Errorf(i18n.G("Failed to refresh target instance '%s': %v"), destName, err)
+			return fmt.Errorf(i18n.G("Failed to refresh target instance '%s': %v"), dstInstanceName, err)
 		}
 
 		// Ensure we don't change the target's volatile.idmap.next value.
@@ -391,9 +402,32 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 		destRootDiskDeviceKey, destRootDiskDevice, _ := instance.GetRootDiskDevice(inst.Devices)
 		if srcRootDiskDeviceKey != "" && srcRootDiskDeviceKey == destRootDiskDeviceKey {
 			writable.Devices[destRootDiskDeviceKey]["pool"] = destRootDiskDevice["pool"]
+		} else if srcRootDiskDeviceKey == "" && destRootDiskDeviceKey != "" {
+			// The target got its own root disk device (e.g. from --storage), keep it.
+			writable.Devices[destRootDiskDeviceKey] = destRootDiskDevice
 		}
 
-		op, err := dest.UpdateInstance(destName, writable, etag)
+		// Ensure we don't change the target's dependent volumes unless overridden.
+		for devName, dstDev := range inst.Devices {
+			if dstDev["type"] != "disk" || !util.IsTrue(dstDev["dependent"]) || dstDev["path"] == "/" || dstDev["pool"] == "" {
+				continue
+			}
+
+			srcDev, ok := writable.Devices[devName]
+			if !ok {
+				continue
+			}
+
+			if deviceMap[devName]["source"] == "" {
+				srcDev["source"] = dstDev["source"]
+			}
+
+			if deviceMap[devName]["pool"] == "" {
+				srcDev["pool"] = dstDev["pool"]
+			}
+		}
+
+		op, err := dstServer.UpdateInstance(dstInstanceName, writable, etag)
 		if err != nil {
 			return err
 		}
@@ -426,7 +460,7 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 			Action: string(instance.Start),
 		}
 
-		op, err := dest.UpdateInstanceState(destName, req, "")
+		op, err := dstServer.UpdateInstanceState(dstInstanceName, req, "")
 		if err != nil {
 			return err
 		}
@@ -440,13 +474,9 @@ func (c *cmdCopy) copyInstance(conf *config.Config, sourceResource string, destR
 	return nil
 }
 
-// Run runs the actual command logic.
-func (c *cmdCopy) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 2)
-	if exit {
+func (c *cmdCopy) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdCopyUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
@@ -466,11 +496,5 @@ func (c *cmdCopy) Run(cmd *cobra.Command, args []string) error {
 	keepVolatile := c.flagRefresh
 	instanceOnly := c.flagInstanceOnly
 
-	// If target name is not specified, one will be chosen by the server
-	if len(args) < 2 {
-		return c.copyInstance(conf, args[0], "", keepVolatile, ephem, stateful, instanceOnly, mode, c.flagStorage, false)
-	}
-
-	// Normal copy with a pre-determined name
-	return c.copyInstance(conf, args[0], args[1], keepVolatile, ephem, stateful, instanceOnly, mode, c.flagStorage, false)
+	return c.copyOrMove(cmd, parsed[0], parsed[1], keepVolatile, ephem, stateful, instanceOnly, mode, c.flagStorage, false)
 }

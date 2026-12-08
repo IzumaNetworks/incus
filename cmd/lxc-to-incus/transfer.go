@@ -11,10 +11,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/rsync"
-	"github.com/lxc/incus/v6/shared/ws"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 // Send an rsync stream of a path over a websocket.
@@ -25,11 +25,11 @@ func rsyncSend(conn *websocket.Conn, path string, rsyncArgs string) error {
 	}
 
 	if dataSocket != nil {
-		defer func() { _ = dataSocket.Close() }()
+		defer logger.WarnOnError(dataSocket.Close, "Failed to close connection")
 	}
 
 	readDone, writeDone := ws.Mirror(conn, dataSocket)
-	<-writeDone
+	<-ws.MirrorDone(writeDone)
 	_ = dataSocket.Close()
 
 	output, err := io.ReadAll(stderr)
@@ -40,7 +40,7 @@ func rsyncSend(conn *websocket.Conn, path string, rsyncArgs string) error {
 	}
 
 	err = cmd.Wait()
-	<-readDone
+	<-ws.MirrorDone(readDone)
 
 	if err != nil {
 		return fmt.Errorf("Failed to rsync: %v\n%s", err, output)
@@ -80,13 +80,7 @@ func rsyncSendSetup(path string, rsyncArgs string) (*exec.Cmd, net.Conn, io.Read
 		"--compress-level=2",
 	}
 
-	if rsync.AtLeast("3.1.3") {
-		args = append(args, "--filter=-x security.selinux")
-	}
-
-	if rsync.AtLeast("3.1.0") {
-		args = append(args, "--ignore-missing-args")
-	}
+	args = append(args, "--filter=-x security.selinux", "--ignore-missing-args")
 
 	if rsyncArgs != "" {
 		args = append(args, strings.Split(rsyncArgs, " ")...)
@@ -108,7 +102,7 @@ func rsyncSendSetup(path string, rsyncArgs string) (*exec.Cmd, net.Conn, io.Read
 		return nil, nil, nil, err
 	}
 
-	conn, err := l.Accept()
+	conn, err := linux.AcceptSameUser(l)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -120,12 +114,12 @@ func rsyncSendSetup(path string, rsyncArgs string) (*exec.Cmd, net.Conn, io.Read
 	return cmd, conn, stderr, nil
 }
 
-func protoSendError(ws *websocket.Conn, err error) {
-	migration.ProtoSendControl(ws, err)
+func protoSendError(webSocket *websocket.Conn, err error) {
+	migration.ProtoSendControl(webSocket, err)
 
 	if err != nil {
 		closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-		_ = ws.WriteMessage(websocket.CloseMessage, closeMsg)
-		_ = ws.Close()
+		_ = webSocket.WriteMessage(websocket.CloseMessage, closeMsg)
+		_ = webSocket.Close()
 	}
 }

@@ -26,48 +26,49 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/mux"
+	"github.com/cowsql/go-cowsql/cluster/membership"
 	"github.com/kballard/go-shellquote"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/filter"
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	internalIO "github.com/lxc/incus/v6/internal/io"
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	projectutils "github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	"github.com/lxc/incus/v6/internal/server/task"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/archive"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/filter"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	internalIO "github.com/lxc/incus/v7/internal/io"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	projectutils "github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	"github.com/lxc/incus/v7/internal/server/task"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var imagesCmd = APIEndpoint{
 	Path: "images",
 
 	Get:  APIEndpointAction{Handler: imagesGet, AllowUntrusted: true},
-	Post: APIEndpointAction{Handler: imagesPost, AllowUntrusted: true},
+	Post: APIEndpointAction{Handler: imagesPost, AllowUntrusted: true, LargeRequest: true},
 }
 
 var imageCmd = APIEndpoint{
@@ -77,25 +78,27 @@ var imageCmd = APIEndpoint{
 	Get:    APIEndpointAction{Handler: imageGet, AllowUntrusted: true},
 	Patch:  APIEndpointAction{Handler: imagePatch, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
 	Put:    APIEndpointAction{Handler: imagePut, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
-}
 
-var imageExportCmd = APIEndpoint{
-	Path: "images/{fingerprint}/export",
-
-	Get:  APIEndpointAction{Handler: imageExport, AllowUntrusted: true},
-	Post: APIEndpointAction{Handler: imageExportPost, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
-}
-
-var imageSecretCmd = APIEndpoint{
-	Path: "images/{fingerprint}/secret",
-
-	Post: APIEndpointAction{Handler: imageSecret, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
-}
-
-var imageRefreshCmd = APIEndpoint{
-	Path: "images/{fingerprint}/refresh",
-
-	Post: APIEndpointAction{Handler: imageRefresh, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
+	// The export/secret/refresh sub-paths are handled as suffix actions rather
+	// than dedicated routes. Under http.ServeMux a route such as
+	// "images/{fingerprint}/export" would conflict with the multi-segment
+	// "images/aliases/{name...}" route, so the image endpoint is registered as
+	// a subtree and the suffix is matched at dispatch time.
+	SuffixActions: []APIEndpointSuffixAction{
+		{
+			Name: "/export",
+			Get:  APIEndpointAction{Handler: imageExport, AllowUntrusted: true},
+			Post: APIEndpointAction{Handler: imageExportPost, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
+		},
+		{
+			Name: "/secret",
+			Post: APIEndpointAction{Handler: imageSecret, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
+		},
+		{
+			Name: "/refresh",
+			Post: APIEndpointAction{Handler: imageRefresh, AccessHandler: allowPermission(auth.ObjectTypeImage, auth.EntitlementCanEdit, "fingerprint")},
+		},
+	},
 }
 
 var imageAliasesCmd = APIEndpoint{
@@ -106,7 +109,7 @@ var imageAliasesCmd = APIEndpoint{
 }
 
 var imageAliasCmd = APIEndpoint{
-	Path: "images/aliases/{name:.*}",
+	Path: "images/aliases/{name...}",
 
 	Delete: APIEndpointAction{Handler: imageAliasDelete, AccessHandler: allowPermission(auth.ObjectTypeImageAlias, auth.EntitlementCanEdit, "name")},
 	Get:    APIEndpointAction{Handler: imageAliasGet, AllowUntrusted: true},
@@ -131,8 +134,28 @@ var imagePublishLock sync.Mutex
 // stepping on each other's toes.
 var imageTaskMu sync.Mutex
 
+// errorRecordingWriter wraps an io.Writer and records the first write error.
+type errorRecordingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (w *errorRecordingWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if err != nil && w.err == nil {
+		w.err = err
+	}
+
+	return n, err
+}
+
 func compressFile(compress string, infile io.Reader, outfile io.Writer) error {
-	reproducible := []string{"gzip"}
+	// Compressors with reproducible output and the flags needed for it.
+	reproducible := map[string][]string{
+		"gzip": {"-n"},
+		"pigz": {"-n", "-m"},
+	}
+
 	var cmd *exec.Cmd
 
 	// Parse the command.
@@ -149,8 +172,8 @@ func compressFile(compress string, infile io.Reader, outfile io.Writer) error {
 			return err
 		}
 
-		defer func() { _ = tempfile.Close() }()
-		defer func() { _ = os.Remove(tempfile.Name()) }()
+		defer logger.WarnOnError(tempfile.Close, "Failed to close temporary file")
+		defer logger.WarnOnError(func() error { return os.Remove(tempfile.Name()) }, "Failed to remove temporary file")
 
 		// Prepare 'tar2sqfs' arguments
 		args := []string{"tar2sqfs"}
@@ -172,7 +195,7 @@ func compressFile(compress string, infile io.Reader, outfile io.Writer) error {
 			return err
 		}
 
-		_, err = io.Copy(outfile, tempfile)
+		_, err = util.SafeCopy(outfile, tempfile)
 		if err != nil {
 			return err
 		}
@@ -182,15 +205,39 @@ func compressFile(compress string, infile io.Reader, outfile io.Writer) error {
 			args = append(args, fields[1:]...)
 		}
 
-		if slices.Contains(reproducible, fields[0]) {
-			args = append(args, "-n")
+		// Prefer pigz over gzip when available.
+		if fields[0] == "gzip" {
+			_, err := exec.LookPath("pigz")
+			if err == nil {
+				fields[0] = "pigz"
+				args = append(args, "-p", strconv.Itoa(archive.CompressionThreads()))
+			}
 		}
+
+		flags, ok := reproducible[fields[0]]
+		if ok {
+			args = append(args, flags...)
+		}
+
+		// Record output write errors as a failing write closes the pipe and kills
+		// the compressor with SIGPIPE, masking the actual error (e.g. ENOSPC).
+		writer := &errorRecordingWriter{w: outfile}
+		stderr := bytes.Buffer{}
 
 		cmd := exec.Command(fields[0], args...)
 		cmd.Stdin = infile
-		cmd.Stdout = outfile
+		cmd.Stdout = writer
+		cmd.Stderr = &stderr
 		err := cmd.Run()
 		if err != nil {
+			if writer.err != nil {
+				return writer.err
+			}
+
+			if stderr.Len() > 0 {
+				return fmt.Errorf("%s: %w (%s)", fields[0], err, strings.TrimSpace(stderr.String()))
+			}
+
 			return err
 		}
 	}
@@ -212,6 +259,11 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 
 	if ctype == "" || name == "" {
 		return nil, errors.New("No source provided")
+	}
+
+	err := db.CheckTime(req.ExpiresAt)
+	if err != nil {
+		return nil, err
 	}
 
 	if imageType != "" && imageType != "unified" && imageType != "split" {
@@ -259,8 +311,8 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 		return nil, err
 	}
 
-	defer func() { _ = os.Remove(metaFile.Name()) }()
-	defer func() { _ = os.Remove(rootfsFile.Name()) }()
+	defer logger.WarnOnErrorExcept(func() error { return os.Remove(metaFile.Name()) }, []error{os.ErrNotExist}, "Failed to remove metadata file")
+	defer logger.WarnOnErrorExcept(func() error { return os.Remove(rootfsFile.Name()) }, []error{os.ErrNotExist}, "Failed to remove rootfs file")
 
 	// Calculate (close estimate of) total size of input to image
 	totalSize := int64(0)
@@ -278,7 +330,6 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 	}
 
 	// Track progress creating image.
-	metadata := make(map[string]any)
 	metaProgressWriter := &ioprogress.ProgressWriter{
 		Tracker: &ioprogress.ProgressTracker{
 			Handler: func(value, speed int64) {
@@ -292,6 +343,7 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 					processed = value
 				}
 
+				metadata := make(map[string]any)
 				operations.SetProgressMetadata(metadata, "create_image_from_container_pack", "Image pack", percent, processed, speed)
 				_ = op.UpdateMetadata(metadata)
 			},
@@ -312,6 +364,7 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 					processed = value
 				}
 
+				metadata := make(map[string]any)
 				operations.SetProgressMetadata(metadata, "create_image_from_container_pack", "Image pack", percent, processed, speed)
 				_ = op.UpdateMetadata(metadata)
 			},
@@ -325,6 +378,11 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 	var rootfsWriter io.Writer
 
 	if req.CompressionAlgorithm != "" {
+		err := validate.IsCompressionAlgorithm(req.CompressionAlgorithm)
+		if err != nil {
+			return nil, err
+		}
+
 		compress = req.CompressionAlgorithm
 	} else {
 		var p *api.Project
@@ -406,6 +464,7 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 	// Tracker instance for the export phase.
 	tracker := &ioprogress.ProgressTracker{
 		Handler: func(value, speed int64) {
+			metadata := make(map[string]any)
 			operations.SetProgressMetadata(metadata, "create_image_from_container_pack", "Exporting", value, 0, 0)
 			_ = op.UpdateMetadata(metadata)
 		},
@@ -461,23 +520,27 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 
 		info.Size += rootfsFi.Size()
 
-		metaData, err := os.ReadFile(metaFile.Name())
-		if err != nil {
-			return nil, err
+		// Stream the files through the hash, the rootfs can be large.
+		for _, name := range []string{metaFile.Name(), rootfsFile.Name()} {
+			f, err := os.Open(name)
+			if err != nil {
+				return nil, err
+			}
+
+			_, err = util.SafeCopy(hash256, f)
+			_ = f.Close()
+			if err != nil {
+				return nil, err
+			}
 		}
-
-		hash256.Write(metaData)
-
-		rootfsData, err := os.ReadFile(rootfsFile.Name())
-		if err != nil {
-			return nil, err
-		}
-
-		hash256.Write(rootfsData)
 	}
 
 	info.Fingerprint = fmt.Sprintf("%x", hash256.Sum(nil))
 	info.CreatedAt = time.Now().UTC()
+
+	// Only the check and record of the new image need serializing, not the export before it.
+	imagePublishLock.Lock()
+	defer imagePublishLock.Unlock()
 
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		_, _, err = tx.GetImage(ctx, info.Fingerprint, dbCluster.ImageFilter{Project: &projectName})
@@ -492,20 +555,20 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 		return &info, fmt.Errorf("The image already exists: %s", info.Fingerprint)
 	}
 
-	/* rename the file to the expected name so our caller can use it */
-	metaFinalName := internalUtil.VarPath("images", info.Fingerprint)
-	err = internalUtil.FileMove(metaFile.Name(), metaFinalName)
+	// Store the files under the fingerprint so our caller can use them.
+	rootfsPath := ""
+	if imageType == "split" {
+		rootfsPath = rootfsFile.Name()
+	}
+
+	storeRevert, err := imageStoreFiles(info.Fingerprint, metaFile.Name(), rootfsPath)
 	if err != nil {
 		return nil, err
 	}
 
-	if imageType == "split" {
-		rootfsFinalName := internalUtil.VarPath("images", info.Fingerprint+".rootfs")
-		err = internalUtil.FileMove(rootfsFile.Name(), rootfsFinalName)
-		if err != nil {
-			return nil, err
-		}
-	}
+	reverter := revert.New()
+	defer reverter.Fail()
+	reverter.Add(storeRevert)
 
 	info.Architecture, _ = osarch.ArchitectureName(c.Architecture())
 	info.Properties = meta.Properties
@@ -518,7 +581,23 @@ func imgPostInstanceInfo(ctx context.Context, s *state.State, r *http.Request, r
 		return nil, err
 	}
 
+	reverter.Success()
+
 	return &info, nil
+}
+
+// imageCheckExistingEditable refuses to rewrite an existing image the caller may not edit.
+func imageCheckExistingEditable(ctx context.Context, s *state.State, r *http.Request, created bool, projectName string, fingerprint string) error {
+	if created || r == nil {
+		return nil
+	}
+
+	imageProjectName, err := projectutils.ImageProject(ctx, s.DB.Cluster, projectName)
+	if err != nil {
+		return err
+	}
+
+	return s.Authorizer.CheckPermission(ctx, r, auth.ObjectImage(imageProjectName, fingerprint), auth.EntitlementCanEdit)
 }
 
 func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req api.ImagesPost, op *operations.Operation, project string, budget int64) (*api.Image, error) {
@@ -533,7 +612,7 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 		return nil, errors.New("must specify one of alias or fingerprint for init from image")
 	}
 
-	info, _, err := ImageDownload(ctx, r, s, op, &ImageDownloadArgs{
+	info, created, err := imageDownload(ctx, r, s, op, &imageDownloadArgs{
 		Server:            req.Source.Server,
 		Protocol:          req.Source.Protocol,
 		Certificate:       req.Source.Certificate,
@@ -555,6 +634,11 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 		return info, nil
 	}
 
+	err = imageCheckExistingEditable(ctx, s, r, created, project, info.Fingerprint)
+	if err != nil {
+		return nil, err
+	}
+
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var id int
 
@@ -571,7 +655,7 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 			req.Profiles = []string{api.ProjectDefaultName}
 		}
 
-		profileIds := make([]int64, len(req.Profiles))
+		profileIDs := make([]int64, len(req.Profiles))
 
 		for i, profile := range req.Profiles {
 			profileID, _, err := tx.GetProfile(ctx, project, profile)
@@ -581,12 +665,12 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 				return err
 			}
 
-			profileIds[i] = profileID
+			profileIDs[i] = profileID
 		}
 
 		// Update the DB record if needed
 		if req.Public || req.AutoUpdate || req.Filename != "" || len(req.Properties) > 0 || len(req.Profiles) > 0 {
-			err := tx.UpdateImage(ctx, id, req.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, project, profileIds)
+			err := tx.UpdateImage(ctx, id, req.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, project, profileIDs)
 			if err != nil {
 				return err
 			}
@@ -604,16 +688,32 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 func imgPostURLInfo(ctx context.Context, s *state.State, r *http.Request, req api.ImagesPost, op *operations.Operation, project string, budget int64) (*api.Image, error) {
 	var err error
 
+	// Check the request.
 	if req.Source.URL == "" {
 		return nil, errors.New("Missing URL")
 	}
 
+	// Validate that the initial image target is allowed.
+	// The imageDownload function will validate the ultimate file download location later.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := projectutils.AllowImageDownload(tx, project, req.Source.URL)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Get the image download headers from the provided URL.
+	// Provide some information about the current server to the target.
 	myhttp, err := localUtil.HTTPClient("", s.Proxy)
 	if err != nil {
 		return nil, err
 	}
 
-	// Resolve the image URL
 	head, err := http.NewRequest("HEAD", req.Source.URL, nil)
 	if err != nil {
 		return nil, err
@@ -638,19 +738,20 @@ func imgPostURLInfo(ctx context.Context, s *state.State, r *http.Request, req ap
 		return nil, err
 	}
 
+	// Get the image fingerprint and download URL.
 	hash := raw.Header.Get("Incus-Image-Hash")
 	if hash == "" {
 		return nil, errors.New("Missing Incus-Image-Hash header")
 	}
 
-	url := raw.Header.Get("Incus-Image-URL")
-	if url == "" {
+	imageURL := raw.Header.Get("Incus-Image-URL")
+	if imageURL == "" {
 		return nil, errors.New("Missing Incus-Image-URL header")
 	}
 
-	// Import the image
-	info, _, err := ImageDownload(ctx, r, s, op, &ImageDownloadArgs{
-		Server:      url,
+	// Download the image itself.
+	info, created, err := imageDownload(ctx, r, s, op, &imageDownloadArgs{
+		Server:      imageURL,
 		Protocol:    "direct",
 		Alias:       hash,
 		AutoUpdate:  req.AutoUpdate,
@@ -662,6 +763,12 @@ func imgPostURLInfo(ctx context.Context, s *state.State, r *http.Request, req ap
 		return nil, err
 	}
 
+	err = imageCheckExistingEditable(ctx, s, r, created, project, info.Fingerprint)
+	if err != nil {
+		return nil, err
+	}
+
+	// Apply user provided attributes and overrides.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var id int
 
@@ -689,10 +796,63 @@ func imgPostURLInfo(ctx context.Context, s *state.State, r *http.Request, req ap
 	return info, nil
 }
 
+// imageSameSize reports whether both paths are missing or are files of the same size.
+func imageSameSize(a string, b string) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA != nil || errB != nil {
+		return errors.Is(errA, fs.ErrNotExist) && errors.Is(errB, fs.ErrNotExist)
+	}
+
+	return fa.Size() == fb.Size()
+}
+
+// imageStoreFiles moves an image into the shared image store, never replacing a stored copy.
+// The returned hook removes the files again if they were newly stored.
+func imageStoreFiles(fingerprint string, metaPath string, rootfsPath string) (revert.Hook, error) {
+	imgPath := internalUtil.VarPath("images", fingerprint)
+	rootfsImgPath := imgPath + ".rootfs"
+
+	if util.PathExists(imgPath) || util.PathExists(rootfsImgPath) {
+		// Same fingerprint and sizes means the same split, so the stored copy is reused.
+		if !imageSameSize(imgPath, metaPath) || !imageSameSize(rootfsImgPath, rootfsPath) {
+			return nil, api.StatusErrorf(http.StatusConflict, "Image %q already exists in a different format", fingerprint)
+		}
+
+		_ = os.Remove(metaPath)
+		if rootfsPath != "" {
+			_ = os.Remove(rootfsPath)
+		}
+
+		return func() {}, nil
+	}
+
+	err := internalUtil.FileMove(metaPath, imgPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if rootfsPath != "" {
+		err = internalUtil.FileMove(rootfsPath, rootfsImgPath)
+		if err != nil {
+			_ = os.Remove(imgPath)
+			return nil, err
+		}
+	}
+
+	return func() {
+		_ = os.Remove(imgPath)
+		_ = os.Remove(rootfsImgPath)
+	}, nil
+}
+
 func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, builddir string, project string, post *os.File, metadata map[string]any) (*api.Image, error) {
 	info := api.Image{}
 	var imageMeta *api.ImageMetadata
 	l := logger.AddContext(logger.Ctx{"function": "getImgPostInfo"})
+
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	info.Public = util.IsTrue(r.Header.Get("X-Incus-public"))
 	propHeaders := r.Header[http.CanonicalHeaderKey("X-Incus-properties")]
@@ -713,7 +873,7 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 			return nil, err
 		}
 
-		defer func() { _ = os.Remove(imageTarf.Name()) }()
+		defer logger.WarnOnError(func() error { return os.Remove(imageTarf.Name()) }, "Failed to remove image tarball")
 
 		// Parse the POST data
 		_, err = post.Seek(0, io.SeekStart)
@@ -733,7 +893,7 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 			return nil, errors.New("Invalid multipart image")
 		}
 
-		size, err = io.Copy(io.MultiWriter(imageTarf, hash256), part)
+		size, err = util.SafeCopy(io.MultiWriter(imageTarf, hash256), part)
 		info.Size += size
 
 		_ = imageTarf.Close()
@@ -764,15 +924,21 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 			return nil, err
 		}
 
-		defer func() { _ = os.Remove(rootfsTarf.Name()) }()
+		defer logger.WarnOnError(func() error { return os.Remove(rootfsTarf.Name()) }, "Failed to remove rootfs tarball")
 
-		size, err = io.Copy(io.MultiWriter(rootfsTarf, hash256), part)
+		size, err = util.SafeCopy(io.MultiWriter(rootfsTarf, hash256), part)
 		info.Size += size
 
 		_ = rootfsTarf.Close()
 		if err != nil {
 			l.Error("Failed to copy the rootfs tarfile", logger.Ctx{"err": err})
 			return nil, err
+		}
+
+		// An empty part would only move the split of an existing image.
+		if size == 0 {
+			l.Error("Invalid multipart image")
+			return nil, errors.New("Invalid multipart image")
 		}
 
 		info.Filename = part.FileName()
@@ -790,34 +956,20 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 			return nil, err
 		}
 
-		imgfname := internalUtil.VarPath("images", info.Fingerprint)
-		err = internalUtil.FileMove(imageTarf.Name(), imgfname)
+		storeRevert, err := imageStoreFiles(info.Fingerprint, imageTarf.Name(), rootfsTarf.Name())
 		if err != nil {
-			l.Error("Failed to move the image tarfile", logger.Ctx{
-				"err":    err,
-				"source": imageTarf.Name(),
-				"dest":   imgfname,
-			})
+			l.Error("Failed to store the image", logger.Ctx{"err": err})
 			return nil, err
 		}
 
-		rootfsfname := internalUtil.VarPath("images", info.Fingerprint+".rootfs")
-		err = internalUtil.FileMove(rootfsTarf.Name(), rootfsfname)
-		if err != nil {
-			l.Error("Failed to move the rootfs tarfile", logger.Ctx{
-				"err":    err,
-				"source": rootfsTarf.Name(),
-				"dest":   imgfname,
-			})
-			return nil, err
-		}
+		reverter.Add(storeRevert)
 	} else {
 		_, err = post.Seek(0, io.SeekStart)
 		if err != nil {
 			return nil, err
 		}
 
-		size, err = io.Copy(hash256, post)
+		size, err = util.SafeCopy(hash256, post)
 		if err != nil {
 			l.Error("Failed to copy the tarfile", logger.Ctx{"err": err})
 			return nil, err
@@ -847,16 +999,13 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 
 		info.Type = imageType
 
-		imgfname := internalUtil.VarPath("images", info.Fingerprint)
-		err = internalUtil.FileMove(post.Name(), imgfname)
+		storeRevert, err := imageStoreFiles(info.Fingerprint, post.Name(), "")
 		if err != nil {
-			l.Error("Failed to move the tarfile", logger.Ctx{
-				"err":    err,
-				"source": post.Name(),
-				"dest":   imgfname,
-			})
+			l.Error("Failed to store the image", logger.Ctx{"err": err})
 			return nil, err
 		}
+
+		reverter.Add(storeRevert)
 	}
 
 	info.Architecture = imageMeta.Architecture
@@ -864,18 +1013,38 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 		info.CreatedAt = time.Unix(imageMeta.CreationDate, 0)
 	}
 
+	err = db.CheckTime(info.CreatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid creation date: %w", err)
+	}
+
 	expiresAt, ok := metadata["expires_at"]
 	if ok {
-		info.ExpiresAt = expiresAt.(time.Time)
+		expiry, ok := expiresAt.(time.Time)
+		if ok {
+			info.ExpiresAt = expiry
+		}
 	} else if imageMeta.ExpiryDate > 0 {
 		info.ExpiresAt = time.Unix(imageMeta.ExpiryDate, 0)
 	}
 
+	err = db.CheckTime(info.ExpiresAt)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid expiry date: %w", err)
+	}
+
 	properties, ok := metadata["properties"]
 	if ok {
-		info.Properties = properties.(map[string]string)
+		props, ok := properties.(map[string]string)
+		if ok {
+			info.Properties = props
+		}
 	} else {
 		info.Properties = imageMeta.Properties
+	}
+
+	if info.Properties == nil {
+		info.Properties = map[string]string{}
 	}
 
 	if len(propHeaders) > 0 {
@@ -891,7 +1060,13 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 		info.Aliases = []api.ImageAlias{}
 		aliasNames, _ := url.ParseQuery(aliasesHeaders)
 
-		for _, aliasName := range aliasNames["alias"] {
+		// Check if we're using the URL encoded syntax (multiple entries) or just a simple header (single entry).
+		aliases, ok := aliasNames["alias"]
+		if !ok {
+			aliases = []string{aliasesHeaders}
+		}
+
+		for _, aliasName := range aliases {
 			alias := api.ImageAlias{
 				Name: aliasName,
 			}
@@ -900,13 +1075,20 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 		}
 	}
 
-	var profileIds []int64
+	var profileIDs []int64
 	if len(profilesHeaders) > 0 {
-		p, _ := url.ParseQuery(profilesHeaders)
-		profileIds = make([]int64, len(p["profile"]))
+		profileNames, _ := url.ParseQuery(profilesHeaders)
+
+		// Check if we're using the URL encoded syntax (multiple entries) or just a simple header (single entry).
+		profiles, ok := profileNames["profile"]
+		if !ok {
+			profiles = []string{profilesHeaders}
+		}
+
+		profileIDs = make([]int64, len(profiles))
 
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			for i, val := range p["profile"] {
+			for i, val := range profiles {
 				profileID, _, err := tx.GetProfile(ctx, project, val)
 				if response.IsNotFoundError(err) {
 					return fmt.Errorf("Profile '%s' doesn't exist", val)
@@ -914,7 +1096,7 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 					return err
 				}
 
-				profileIds[i] = profileID
+				profileIDs[i] = profileID
 			}
 
 			return nil
@@ -938,30 +1120,35 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 	if exists {
 		// Do not create a database entry if the request is coming from the internal
 		// cluster communications for image synchronization
-		if isClusterNotification(r) {
-			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.AddImageToLocalNode(ctx, project, info.Fingerprint)
-			})
-			if err != nil {
-				return nil, err
-			}
-		} else {
+		if !isClusterNotification(r) {
 			return &info, errors.New("Image with same fingerprint already exists")
+		}
+
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return tx.AddImageToLocalNode(ctx, project, info.Fingerprint)
+		})
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		public, ok := metadata["public"]
 		if ok {
-			info.Public = public.(bool)
+			isPublic, ok := public.(bool)
+			if ok {
+				info.Public = isPublic
+			}
 		}
 
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 			// Create the database entry
-			return tx.CreateImage(ctx, project, info.Fingerprint, info.Filename, info.Size, info.Public, info.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, info.Type, profileIds)
+			return tx.CreateImage(ctx, project, info.Fingerprint, info.Filename, info.Size, info.Public, info.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, info.Type, profileIDs)
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
+
+	reverter.Success()
 
 	return &info, nil
 }
@@ -1007,7 +1194,7 @@ func imageCreateInPool(s *state.State, info *api.Image, storagePool string) erro
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: body
 //      name: image
 //      description: Image
@@ -1015,12 +1202,16 @@ func imageCreateInPool(s *state.State, info *api.Image, storagePool string) erro
 //      schema:
 //        $ref: "#/definitions/ImagesPost"
 //  responses:
-//    "200":
-//      $ref: "#/responses/EmptySyncResponse"
+//    "202":
+//      $ref: "#/responses/Operation"
 //    "400":
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -1040,59 +1231,46 @@ func imageCreateInPool(s *state.State, info *api.Image, storagePool string) erro
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image
-//	    description: Image
+//	    description: Image (or raw image file)
 //	    required: false
 //	    schema:
 //	      $ref: "#/definitions/ImagesPost"
-//	  - in: body
-//	    name: raw_image
-//	    description: Raw image file
-//	    required: false
 //	  - in: header
 //	    name: X-Incus-secret
 //	    description: Push secret for server to server communication
-//	    schema:
-//	      type: string
-//	    example: RANDOM-STRING
+//	    type: string
+//	    x-example: RANDOM-STRING
 //	  - in: header
 //	    name: X-Incus-fingerprint
 //	    description: Expected fingerprint when pushing a raw image
-//	    schema:
-//	      type: string
+//	    type: string
 //	  - in: header
 //	    name: X-Incus-aliases
 //	    description: List of aliases to assign
-//	    schema:
-//	      type: array
-//	      items:
-//	        type: string
+//	    type: array
+//	    items:
+//	      type: string
 //	  - in: header
 //	    name: X-Incus-properties
-//	    description: Descriptive properties
-//	    schema:
-//	      type: object
-//	      additionalProperties:
-//	        type: string
+//	    description: Descriptive properties (URL encoded)
+//	    type: string
 //	  - in: header
 //	    name: X-Incus-public
 //	    description: Whether the image is available to unauthenticated users
-//	    schema:
-//	      type: boolean
+//	    type: boolean
 //	  - in: header
 //	    name: X-Incus-filename
 //	    description: Original filename of the image
-//	    schema:
-//	      type: string
+//	    type: string
 //	  - in: header
 //	    name: X-Incus-profiles
 //	    description: List of profiles to use
-//	    schema:
-//	      type: array
-//	      items:
-//	        type: string
+//	    type: array
+//	    items:
+//	      type: string
 //	responses:
 //	  "202":
 //	    $ref: "#/responses/Operation"
@@ -1100,6 +1278,10 @@ func imageCreateInPool(s *state.State, info *api.Image, storagePool string) erro
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imagesPost(d *Daemon, r *http.Request) response.Response {
@@ -1107,8 +1289,14 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 
 	projectName := request.ProjectParam(r)
 
+	// Images may be inherited from the default project, check against the effective project.
+	imageProjectName, err := projectutils.ImageProject(r.Context(), s.DB.Cluster, projectName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	var userCanCreateImages bool
-	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateImages)
+	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(imageProjectName), auth.EntitlementCanCreateImages)
 	if err == nil {
 		userCanCreateImages = true
 	} else if !api.StatusErrorCheck(err, http.StatusForbidden) {
@@ -1123,18 +1311,18 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	var imageMetadata map[string]any
 	if !trusted && (secret == "" || fingerprint == "") {
 		return response.Forbidden(nil)
-	} else {
-		// We need to invalidate the secret whether the source is trusted or not.
-		op, err := imageValidSecret(s, r, projectName, fingerprint, secret)
-		if err != nil {
-			return response.SmartError(err)
-		}
+	}
 
-		if op != nil {
-			imageMetadata = op.Metadata
-		} else if !trusted {
-			return response.Forbidden(nil)
-		}
+	// We need to invalidate the secret whether the source is trusted or not.
+	validOp, err := imageValidSecret(s, r, projectName, fingerprint, secret, operationtype.ImageUploadToken)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	if validOp != nil {
+		imageMetadata = validOp.Metadata
+	} else if !trusted {
+		return response.Forbidden(nil)
 	}
 
 	// create a directory under which we keep everything while building
@@ -1172,7 +1360,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = io.Copy(internalIO.NewQuotaWriter(post, budget), r.Body)
+	_, err = util.SafeCopy(internalIO.NewQuotaWriter(post, budget), r.Body)
 	if err != nil {
 		logger.Errorf("Store image POST data to disk: %v", err)
 		cleanup(builddir, post)
@@ -1185,7 +1373,8 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
-	decoder := json.NewDecoder(post)
+	// The JSON form of the request is small, the spool is for tarballs.
+	decoder := json.NewDecoder(io.LimitReader(post, 1024*1024))
 	imageUpload := false
 
 	req := api.ImagesPost{}
@@ -1199,6 +1388,21 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		imageUpload = true
 	}
 
+	// A token only admits the raw upload it was issued for.
+	if !trusted && !imageUpload {
+		cleanup(builddir, post)
+		return response.Forbidden(nil)
+	}
+
+	// Aliases are a separate entitlement from images.
+	if trusted && (len(req.Aliases) > 0 || r.Header.Get("X-Incus-aliases") != "") {
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(imageProjectName), auth.EntitlementCanCreateImageAliases)
+		if err != nil {
+			cleanup(builddir, post)
+			return response.SmartError(err)
+		}
+	}
+
 	if !imageUpload && req.Source.Mode == "push" {
 		cleanup(builddir, post)
 
@@ -1209,7 +1413,7 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			"public":     req.Public,
 		}
 
-		return createTokenResponse(s, r, projectName, req.Source.Fingerprint, metadata)
+		return createTokenResponse(s, r, projectName, req.Source.Fingerprint, metadata, operationtype.ImageUploadToken)
 	}
 
 	if !imageUpload && !slices.Contains([]string{"container", "instance", "virtual-machine", "snapshot", "image", "url"}, req.Source.Type) {
@@ -1221,6 +1425,14 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 	if !imageUpload && slices.Contains([]string{"container", "instance", "virtual-machine", "snapshot"}, req.Source.Type) {
 		name := req.Source.Name
 		if name != "" {
+			// Check that the caller is allowed to view the source instance.
+			instName, _, _ := api.GetParentAndSnapshotName(name)
+			err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectInstance(projectName, instName), auth.EntitlementCanView)
+			if err != nil {
+				cleanup(builddir, post)
+				return response.SmartError(err)
+			}
+
 			_, err = post.Seek(0, io.SeekStart)
 			if err != nil {
 				return response.InternalError(err)
@@ -1252,17 +1464,16 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			/* Processing image upload */
 			info, err = getImgPostInfo(context.TODO(), s, r, builddir, projectName, post, imageMetadata)
 		} else {
-			if req.Source.Type == "image" {
+			switch req.Source.Type {
+			case "image":
 				/* Processing image copy from remote */
 				info, err = imgPostRemoteInfo(context.TODO(), s, r, req, op, projectName, budget)
-			} else if req.Source.Type == "url" {
+			case "url":
 				/* Processing image copy from URL */
 				info, err = imgPostURLInfo(context.TODO(), s, r, req, op, projectName, budget)
-			} else {
+			default:
 				/* Processing image creation from container */
-				imagePublishLock.Lock()
 				info, err = imgPostInstanceInfo(context.TODO(), s, r, req, op, builddir, budget)
-				imagePublishLock.Unlock()
 			}
 		}
 
@@ -1275,7 +1486,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			// Keep secret if available
 			secret, ok := op.Metadata()["secret"]
 			if ok {
-				metadata["secret"] = secret.(string)
+				secretStr, ok := secret.(string)
+				if ok {
+					metadata["secret"] = secretStr
+				}
 			}
 
 			_ = op.UpdateMetadata(metadata)
@@ -1299,8 +1513,8 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 				if ok {
 					req.Aliases = aliases
 				}
-			} else if len(info.Aliases) > 0 {
-				// Used to get aliases from HTTP headers on raw image imports.
+			} else if trusted && len(info.Aliases) > 0 {
+				// Used to get aliases from HTTP headers on raw image imports, a token only carries its own.
 				req.Aliases = info.Aliases
 			}
 		}
@@ -1388,7 +1602,7 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 		return nil, "unknown", err
 	}
 
-	defer func() { _ = r.Close() }()
+	defer logger.WarnOnError(r.Close, "Failed to close file")
 
 	// Decompress if needed
 	_, algo, unpacker, err := archive.DetectCompressionFile(r)
@@ -1420,17 +1634,17 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 			return nil, "unknown", err
 		}
 
-		defer func() { _ = stdout.Close() }()
+		defer logger.WarnOnError(stdout.Close, "Failed to close stdout pipe")
 
 		err = cmd.Start()
 		if err != nil {
 			return nil, "unknown", err
 		}
 
-		defer func() { _ = cmd.Wait() }()
+		defer logger.WarnOnError(cmd.Wait, "Failed to wait for command")
 
 		// Double close stdout, this is to avoid blocks in Wait()
-		defer func() { _ = stdout.Close() }()
+		defer logger.WarnOnError(stdout.Close, "Failed to close stdout pipe")
 
 		tr = tar.NewReader(stdout)
 	} else {
@@ -1452,7 +1666,12 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 		}
 
 		if hdr.Name == "metadata.yaml" || hdr.Name == "./metadata.yaml" {
-			err = yaml.NewDecoder(tr).Decode(&result)
+			loader, err := yaml.NewLoader(localUtil.MaxBytesReader(tr, 1024*1024))
+			if err != nil {
+				return nil, "unknown", err
+			}
+
+			err = loader.Load(&result)
 			if err != nil {
 				return nil, "unknown", err
 			}
@@ -1490,6 +1709,31 @@ func getImageMetadata(fname string) (*api.ImageMetadata, string, error) {
 	}
 
 	return &result, imageType, nil
+}
+
+// imageMatchClauses matches an image against the clauses, letting architecture filters match both the Incus architecture and the image-provided one.
+func imageMatchClauses(image *api.Image, clauses *filter.ClauseSet) (bool, error) {
+	set := *clauses
+	set.Clauses = slices.Clone(clauses.Clauses)
+
+	for i, clause := range set.Clauses {
+		if !filter.DotPrefixMatch(strings.TrimPrefix(clause.Field, "properties."), "architecture") {
+			continue
+		}
+
+		if !strings.EqualFold(clause.Value, image.Architecture) && !strings.EqualFold(clause.Value, image.Properties["architecture"]) {
+			continue
+		}
+
+		// Rewrite the value to that of the targeted field so either name matches.
+		if strings.HasPrefix(clause.Field, "properties.") {
+			set.Clauses[i].Value = image.Properties["architecture"]
+		} else {
+			set.Clauses[i].Value = image.Architecture
+		}
+	}
+
+	return filter.Match(*image, set)
 }
 
 func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectName string, public bool, clauses *filter.ClauseSet, hasPermission auth.PermissionChecker, allProjects bool) (any, error) {
@@ -1538,7 +1782,7 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 				resultString = append(resultString, api.NewURL().Path(version.APIVersion, "images", fingerprint).String())
 			} else {
 				if clauses != nil && len(clauses.Clauses) > 0 {
-					match, err := filter.Match(*image, *clauses)
+					match, err := imageMatchClauses(image, clauses)
 					if err != nil {
 						return nil, err
 					}
@@ -1578,12 +1822,12 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: all-projects
 //      description: Retrieve images from all projects
@@ -1612,13 +1856,17 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/images/06b86454720d36b20f94e31c6812e05ec51c1b568cf3a8abd273769d213394bb",
-//                "/1.0/images/084dd79dd1360fd25a2479eb46674c2a5ef3022a40fe03c91ab3603e3402b8e1"
-//              ]
+//            example:
+//              - /1.0/images/06b86454720d36b20f94e31c6812e05ec51c1b568cf3a8abd273769d213394bb
+//              - /1.0/images/084dd79dd1360fd25a2479eb46674c2a5ef3022a40fe03c91ab3603e3402b8e1
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -1636,12 +1884,12 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: all-projects
 //      description: Retrieve images from all projects
@@ -1670,8 +1918,14 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //            description: List of images
 //            items:
 //              $ref: "#/definitions/Image"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -1689,12 +1943,12 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: all-projects
 //      description: Retrieve images from all projects
@@ -1723,13 +1977,17 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/images/06b86454720d36b20f94e31c6812e05ec51c1b568cf3a8abd273769d213394bb",
-//                "/1.0/images/084dd79dd1360fd25a2479eb46674c2a5ef3022a40fe03c91ab3603e3402b8e1"
-//              ]
+//            example:
+//              - /1.0/images/06b86454720d36b20f94e31c6812e05ec51c1b568cf3a8abd273769d213394bb
+//              - /1.0/images/084dd79dd1360fd25a2479eb46674c2a5ef3022a40fe03c91ab3603e3402b8e1
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -1747,17 +2005,17 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: filter
 //	    description: Collection filter
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: all-projects
 //	    description: Retrieve images from all projects
 //	    type: boolean
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: API endpoints
@@ -1782,8 +2040,14 @@ func doImagesGet(ctx context.Context, tx *db.ClusterTx, recursion bool, projectN
 //	          description: List of images
 //	          items:
 //	            $ref: "#/definitions/Image"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imagesGet(d *Daemon, r *http.Request) response.Response {
@@ -1913,11 +2177,11 @@ func autoUpdateImages(ctx context.Context, s *state.State) error {
 		if len(nodes) > 1 {
 			var nodeIDs []int64
 
-			for _, node := range nodes {
+			for _, address := range nodes {
 				err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 					var err error
 
-					nodeInfo, err := tx.GetNodeByAddress(ctx, node)
+					nodeInfo, err := tx.GetNodeByAddress(ctx, address)
 					if err != nil {
 						return err
 					}
@@ -1957,15 +2221,15 @@ func autoUpdateImages(ctx context.Context, s *state.State) error {
 		var newImage *api.Image
 
 		for _, image := range images {
-			filter := dbCluster.ImageFilter{Project: &image.Project}
+			imageFilter := dbCluster.ImageFilter{Project: &image.Project}
 			if image.Public {
-				filter.Public = &image.Public
+				imageFilter.Public = &image.Public
 			}
 
 			var imageInfo *api.Image
 
 			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-				_, imageInfo, err = tx.GetImage(ctx, image.Fingerprint, filter)
+				_, imageInfo, err = tx.GetImage(ctx, image.Fingerprint, imageFilter)
 
 				return err
 			})
@@ -1981,7 +2245,7 @@ func autoUpdateImages(ctx context.Context, s *state.State) error {
 				if errors.Is(err, context.Canceled) {
 					return nil
 				}
-			} else {
+			} else if newInfo != nil {
 				deleteIDs = append(deleteIDs, image.ID)
 			}
 
@@ -1993,8 +2257,29 @@ func autoUpdateImages(ctx context.Context, s *state.State) error {
 		}
 
 		if newImage != nil {
+			// Look up all current references, the auto-update list misses projects holding the fingerprint without it.
+			var oldImages []dbCluster.Image
+			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+				oldImages, err = dbCluster.GetImages(ctx, tx.Tx(), dbCluster.ImageFilter{Fingerprint: &fingerprint})
+				return err
+			})
+			if err != nil {
+				logger.Error("Failed to get old image records", logger.Ctx{"err": err, "fingerprint": fingerprint})
+				continue
+			}
+
+			// The old image files can only go once every remaining reference is about to be deleted.
+			pruneOld := true
+			for _, oldImage := range oldImages {
+				if !slices.Contains(deleteIDs, oldImage.ID) {
+					pruneOld = false
+					break
+				}
+			}
+
 			if len(nodes) > 1 {
-				err := distributeImage(ctx, s, nodes, fingerprint, newImage)
+				err := distributeImage(ctx, s, nodes, fingerprint, newImage, pruneOld)
 				if err != nil {
 					logger.Error("Failed to distribute new image", logger.Ctx{"err": err, "fingerprint": newImage.Fingerprint})
 
@@ -2004,80 +2289,43 @@ func autoUpdateImages(ctx context.Context, s *state.State) error {
 				}
 			}
 
-			_ = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			// Remove the database entries for the image after distributing to cluster members.
+			err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 				for _, ID := range deleteIDs {
-					// Remove the database entry for the image after distributing to cluster members.
 					err := tx.DeleteImage(ctx, ID)
 					if err != nil {
-						logger.Error("Error deleting old image from database", logger.Ctx{"err": err, "fingerprint": fingerprint, "ID": ID})
+						return err
 					}
 				}
 
 				return nil
 			})
+			if err != nil {
+				logger.Error("Error deleting old image from database", logger.Ctx{"err": err, "fingerprint": fingerprint, "IDs": deleteIDs})
+				continue
+			}
 
+			err = imageDeleteUnreferenced(ctx, s, nil, fingerprint)
+			if err != nil {
+				logger.Error("Error deleting old image", logger.Ctx{"err": err, "fingerprint": fingerprint})
+			}
 		}
 	}
 
 	return nil
 }
 
-func distributeImage(ctx context.Context, s *state.State, nodes []string, oldFingerprint string, newImage *api.Image) error {
-	// Get config of all nodes (incl. own) and check for storage.images_volume.
-	// If the setting is missing, distribute the image to the node.
-	// If the option is set, only distribute the image once to nodes with this
-	// specific pool/volume.
-
-	// imageVolumes is a list containing of all image volumes specified by
-	// storage.images_volume. Since this option is node specific, the values
-	// may be different for each cluster member.
-	var imageVolumes []string
-
-	err := s.DB.Node.Transaction(ctx, func(ctx context.Context, tx *db.NodeTx) error {
-		config, err := node.ConfigLoad(ctx, tx)
-		if err != nil {
-			return err
-		}
-
-		vol := config.StorageImagesVolume()
-		if vol != "" {
-			fields := strings.Split(vol, "/")
-
-			var pool *api.StoragePool
-
-			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-				_, pool, _, err = tx.GetStoragePool(ctx, fields[0])
-
-				return err
-			})
-			if err != nil {
-				return fmt.Errorf("Failed to get storage pool info: %w", err)
-			}
-
-			// Add the volume to the list if the pool is backed by remote
-			// storage as only then the volumes are shared.
-			if slices.Contains(db.StorageRemoteDriverNames(), pool.Driver) {
-				imageVolumes = append(imageVolumes, vol)
-			}
-		}
-
-		return nil
-	})
-	// No need to return with an error as this is only an optimization in the
-	// distribution process. Instead, only log the error.
-	if err != nil {
-		logger.Error("Failed to load config", logger.Ctx{"err": err})
-	}
-
+func distributeImage(ctx context.Context, s *state.State, nodes []string, oldFingerprint string, newImage *api.Image, pruneOld bool) error {
 	// Skip own node
 	localClusterAddress := s.LocalConfig.ClusterAddress()
 
 	var poolIDs []int64
 	var poolNames []string
 
-	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		// Get the IDs of all storage pools on which a storage volume
 		// for the requested image currently exists.
+		var err error
 		poolIDs, err = tx.GetPoolsWithImage(ctx, newImage.Fingerprint)
 		if err != nil {
 			logger.Error("Error getting image storage pools", logger.Ctx{"err": err, "fingerprint": oldFingerprint})
@@ -2112,6 +2360,11 @@ func distributeImage(ctx context.Context, s *state.State, nodes []string, oldFin
 			return fmt.Errorf("Failed to retrieve information about cluster member with address %q: %w", nodeAddress, err)
 		}
 
+		// Skip offline members.
+		if nodeInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) {
+			continue
+		}
+
 		client, err := cluster.Connect(nodeAddress, s.Endpoints.NetworkCert(), s.ServerCert(), nil, true)
 		if err != nil {
 			return fmt.Errorf("Failed to connect to %q for image synchronization: %w", nodeAddress, err)
@@ -2119,82 +2372,53 @@ func distributeImage(ctx context.Context, s *state.State, nodes []string, oldFin
 
 		client = client.UseTarget(nodeInfo.Name)
 
-		resp, _, err := client.GetServer()
-		if err != nil {
-			logger.Error("Failed to retrieve information about cluster member", logger.Ctx{"err": err, "remote": nodeAddress})
-		} else {
-			vol := resp.Config["storage.images_volume"]
-			skipDistribution := false
+		createImage := func() error {
+			createArgs := &incus.ImageCreateArgs{}
+			imageMetaPath := internalUtil.VarPath("images", newImage.Fingerprint)
+			imageRootfsPath := internalUtil.VarPath("images", newImage.Fingerprint+".rootfs")
 
-			// If storage.images_volume is set on the cluster member, check if
-			// the image has already been downloaded to this volume. If so,
-			// skip distributing the image to this cluster member.
-			// If the option is unset, distribute the image.
-			if vol != "" {
-				if slices.Contains(imageVolumes, vol) {
-					skipDistribution = true
-				}
-
-				if skipDistribution {
-					continue
-				}
-
-				fields := strings.Split(vol, "/")
-
-				pool, _, err := client.GetStoragePool(fields[0])
-				if err != nil {
-					logger.Error("Failed to get storage pool info", logger.Ctx{"err": err, "pool": fields[0]})
-				} else {
-					if slices.Contains(db.StorageRemoteDriverNames(), pool.Driver) {
-						imageVolumes = append(imageVolumes, vol)
-					}
-				}
-			}
-		}
-
-		createArgs := &incus.ImageCreateArgs{}
-		imageMetaPath := internalUtil.VarPath("images", newImage.Fingerprint)
-		imageRootfsPath := internalUtil.VarPath("images", newImage.Fingerprint+".rootfs")
-
-		metaFile, err := os.Open(imageMetaPath)
-		if err != nil {
-			return err
-		}
-
-		defer func() { _ = metaFile.Close() }()
-
-		createArgs.MetaFile = metaFile
-		createArgs.MetaName = filepath.Base(imageMetaPath)
-		createArgs.Type = newImage.Type
-
-		if util.PathExists(imageRootfsPath) {
-			rootfsFile, err := os.Open(imageRootfsPath)
+			metaFile, err := os.Open(imageMetaPath)
 			if err != nil {
 				return err
 			}
 
-			defer func() { _ = rootfsFile.Close() }()
+			defer logger.WarnOnError(metaFile.Close, "Failed to close metadata file")
 
-			createArgs.RootfsFile = rootfsFile
-			createArgs.RootfsName = filepath.Base(imageRootfsPath)
+			createArgs.MetaFile = metaFile
+			createArgs.MetaName = filepath.Base(imageMetaPath)
+			createArgs.Type = newImage.Type
+
+			if util.PathExists(imageRootfsPath) {
+				rootfsFile, err := os.Open(imageRootfsPath)
+				if err != nil {
+					return err
+				}
+
+				defer logger.WarnOnError(rootfsFile.Close, "Failed to close rootfs file")
+
+				createArgs.RootfsFile = rootfsFile
+				createArgs.RootfsName = filepath.Base(imageRootfsPath)
+			}
+
+			image := api.ImagesPost{}
+			image.Filename = createArgs.MetaName
+
+			op, err := client.CreateImage(image, createArgs)
+			if err != nil {
+				return err
+			}
+
+			select {
+			case <-ctx.Done():
+				_ = op.Cancel()
+				return ctx.Err()
+			default:
+			}
+
+			return op.Wait()
 		}
 
-		image := api.ImagesPost{}
-		image.Filename = createArgs.MetaName
-
-		op, err := client.CreateImage(image, createArgs)
-		if err != nil {
-			return err
-		}
-
-		select {
-		case <-ctx.Done():
-			_ = op.Cancel()
-			return ctx.Err()
-		default:
-		}
-
-		err = op.Wait()
+		err = createImage()
 		if err != nil {
 			return err
 		}
@@ -2214,10 +2438,31 @@ func distributeImage(ctx context.Context, s *state.State, nodes []string, oldFin
 				logger.Error("Failed creating new image in storage pool", logger.Ctx{"err": err, "remote": nodeAddress, "pool": poolName, "fingerprint": newImage.Fingerprint})
 			}
 
+			// The old volume stays while another project still uses the image.
+			if !pruneOld {
+				continue
+			}
+
 			err = client.DeleteStoragePoolVolume(poolName, "image", oldFingerprint)
 			if err != nil {
 				logger.Error("Failed deleting old image from storage pool", logger.Ctx{"err": err, "remote": nodeAddress, "pool": poolName, "fingerprint": oldFingerprint})
 			}
+		}
+
+		if !pruneOld {
+			continue
+		}
+
+		// Remove the old image files from the member while its database records still exist.
+		op, err := client.UseProject(newImage.Project).DeleteImage(oldFingerprint)
+		if err != nil {
+			logger.Error("Failed requesting old image deletion from cluster member", logger.Ctx{"err": err, "remote": nodeAddress, "fingerprint": oldFingerprint})
+			continue
+		}
+
+		err = op.Wait()
+		if err != nil {
+			logger.Error("Failed deleting old image from cluster member", logger.Ctx{"err": err, "remote": nodeAddress, "fingerprint": oldFingerprint})
 		}
 	}
 
@@ -2321,6 +2566,23 @@ func autoUpdateImage(ctx context.Context, s *state.State, op *operations.Operati
 		}
 	}
 
+	// Hold the replacement to the project's disk budget, the image it replaces still counts.
+	var budget int64
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		budget, err = projectutils.GetImageSpaceBudget(tx, projectName)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if budget >= 0 {
+		budget += info.Size
+	}
+
 	// Update the image on each pool where it currently exists.
 	hash := fingerprint
 	var newInfo *api.Image
@@ -2332,7 +2594,7 @@ func autoUpdateImage(ctx context.Context, s *state.State, op *operations.Operati
 		default:
 		}
 
-		newInfo, _, err = ImageDownload(ctx, nil, s, op, &ImageDownloadArgs{
+		newInfo, _, err = imageDownload(ctx, nil, s, op, &imageDownloadArgs{
 			Server:      source.Server,
 			Protocol:    source.Protocol,
 			Certificate: source.Certificate,
@@ -2342,7 +2604,7 @@ func autoUpdateImage(ctx context.Context, s *state.State, op *operations.Operati
 			Public:      info.Public,
 			StoragePool: poolName,
 			ProjectName: projectName,
-			Budget:      -1,
+			Budget:      budget,
 		})
 		if err != nil {
 			logger.Error("Failed to update the image", logger.Ctx{"err": err, "fingerprint": fingerprint})
@@ -2405,21 +2667,6 @@ func autoUpdateImage(ctx context.Context, s *state.State, op *operations.Operati
 			logger.Error("Copying default profiles", logger.Ctx{"err": err, "fingerprint": hash})
 		}
 
-		// If we do have optimized pools, make sure we remove the volumes associated with the image.
-		if poolName != "" {
-			pool, err := storagePools.LoadByName(s, poolName)
-			if err != nil {
-				logger.Error("Error loading storage pool to delete image", logger.Ctx{"err": err, "pool": poolName, "fingerprint": fingerprint})
-				continue
-			}
-
-			err = pool.DeleteImage(fingerprint, op)
-			if err != nil {
-				logger.Error("Error deleting image from storage pool", logger.Ctx{"err": err, "pool": pool.Name(), "fingerprint": fingerprint})
-				continue
-			}
-		}
-
 		// Add the image to the authorizer.
 		err = s.Authorizer.AddImage(s.ShutdownCtx, projectName, info.Fingerprint)
 		if err != nil {
@@ -2438,24 +2685,6 @@ func autoUpdateImage(ctx context.Context, s *state.State, op *operations.Operati
 	if hash == fingerprint {
 		setRefreshResult(false)
 		return nil, nil
-	}
-
-	// Remove main image file.
-	fname := filepath.Join(s.OS.VarDir, "images", fingerprint)
-	if util.PathExists(fname) {
-		err = os.Remove(fname)
-		if err != nil {
-			logger.Error("Error deleting image file", logger.Ctx{"fingerprint": fingerprint, "file": fname, "err": err})
-		}
-	}
-
-	// Remove the rootfs file for the image.
-	fname = filepath.Join(s.OS.VarDir, "images", fingerprint) + ".rootfs"
-	if util.PathExists(fname) {
-		err = os.Remove(fname)
-		if err != nil {
-			logger.Error("Error deleting image rootfs file", logger.Ctx{"fingerprint": fingerprint, "file": fname, "err": err})
-		}
 	}
 
 	setRefreshResult(true)
@@ -2517,9 +2746,46 @@ func pruneExpiredImagesTask(d *Daemon) (task.Func, task.Schedule) {
 
 func pruneLeftoverImages(s *state.State) {
 	opRun := func(op *operations.Operation) error {
+		// Remove the image volumes of images deleted while this member was offline.
+		var allImages map[string][]string
+		var volumes []db.StorageVolumeArgs
+		err := s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+			allImages, err = tx.GetImages(ctx)
+			if err != nil {
+				return err
+			}
+
+			volumes, err = tx.GetStoragePoolVolumesWithType(ctx, db.StoragePoolVolumeTypeImage, true)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Unable to retrieve the list of image volumes: %w", err)
+		}
+
+		for _, vol := range volumes {
+			// Volumes on remote pools are handled by the member deleting the image.
+			_, found := allImages[vol.Name]
+			if found || vol.NodeID == -1 {
+				continue
+			}
+
+			pool, err := storagePools.LoadByName(s, vol.PoolName)
+			if err != nil {
+				return fmt.Errorf("Unable to load storage pool %q: %w", vol.PoolName, err)
+			}
+
+			err = pool.DeleteImage(vol.Name, op)
+			if err != nil {
+				return fmt.Errorf("Unable to remove leftover image volume %q: %w", vol.Name, err)
+			}
+
+			logger.Debug("Removed leftover image volume", logger.Ctx{"pool": vol.PoolName, "fingerprint": vol.Name})
+		}
+
 		// Check if dealing with shared image storage.
 		var storageImages string
-		err := s.DB.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
+		err = s.DB.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
 			nodeConfig, err := node.ConfigLoad(ctx, tx)
 			if err != nil {
 				return err
@@ -2574,7 +2840,7 @@ func pruneLeftoverImages(s *state.State) {
 
 		// Check and delete leftovers
 		for _, entry := range entries {
-			fp := strings.Split(entry.Name(), ".")[0]
+			fp, _, _ := strings.Cut(entry.Name(), ".")
 			if !slices.Contains(images, fp) {
 				err = os.RemoveAll(internalUtil.VarPath("images", entry.Name()))
 				if err != nil {
@@ -2677,100 +2943,134 @@ func pruneExpiredImages(ctx context.Context, s *state.State, op *operations.Oper
 		default:
 		}
 
-		dbImagesDeleted := 0
-		for _, dbImage := range dbImages {
-			// Get expiry days for image's project.
-			expiryDays := projectsImageRemoteCacheExpiryDays[dbImage.Project]
-
-			// Skip if no project expiry time set.
-			if expiryDays <= 0 {
-				continue
-			}
-
-			// Figure out the expiry of image.
-			timestamp := dbImage.UploadDate
-			if !dbImage.LastUseDate.Time.IsZero() {
-				timestamp = dbImage.LastUseDate.Time
-			}
-
-			imageExpiry := timestamp.Add(time.Duration(expiryDays) * time.Hour * 24)
-
-			// Skip if image is not expired.
-			if imageExpiry.After(time.Now()) {
-				continue
-			}
-
-			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-				// Remove the database entry for the image.
-				return tx.DeleteImage(ctx, dbImage.ID)
-			})
-			if err != nil {
-				return fmt.Errorf("Error deleting image %q in project %q from database: %w", fingerprint, dbImage.Project, err)
-			}
-
-			dbImagesDeleted++
-
-			logger.Info("Deleted expired cached image record", logger.Ctx{"fingerprint": fingerprint, "project": dbImage.Project, "expiry": imageExpiry})
-
-			s.Events.SendLifecycle(dbImage.Project, lifecycle.ImageDeleted.Event(fingerprint, dbImage.Project, op.Requestor(), nil))
+		err = pruneExpiredImage(ctx, s, op, fingerprint, dbImages, projectsImageRemoteCacheExpiryDays)
+		if err != nil {
+			return err
 		}
+	}
 
-		// Skip deleting the image files and image storage volumes on disk if image is not expired in all
-		// of its projects.
-		if dbImagesDeleted < len(dbImages) {
+	return nil
+}
+
+// pruneExpiredImage removes an expired image's database records and, once unused by all projects,
+// its storage volumes and files.
+func pruneExpiredImage(ctx context.Context, s *state.State, op *operations.Operation, fingerprint string, dbImages []dbCluster.Image, projectsImageRemoteCacheExpiryDays map[string]int64) error {
+	// Lock this operation to ensure that concurrent image operations don't conflict.
+	unlock, err := imageOperationLock(ctx, fingerprint)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	dbImagesDeleted := 0
+	for _, dbImage := range dbImages {
+		// Get expiry days for image's project.
+		expiryDays := projectsImageRemoteCacheExpiryDays[dbImage.Project]
+
+		// Skip if no project expiry time set.
+		if expiryDays <= 0 {
 			continue
 		}
 
-		var poolIDs []int64
-		var poolNames []string
+		// Figure out the expiry of image.
+		timestamp := dbImage.UploadDate
+		if !dbImage.LastUseDate.Time.IsZero() {
+			timestamp = dbImage.LastUseDate.Time
+		}
+
+		imageExpiry := timestamp.Add(time.Duration(expiryDays) * time.Hour * 24)
+
+		// Skip if image is not expired.
+		if imageExpiry.After(time.Now()) {
+			continue
+		}
 
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			// Get the IDs of all storage pools on which a storage volume for the image currently exists.
-			poolIDs, err = tx.GetPoolsWithImage(ctx, fingerprint)
-			if err != nil {
-				return err
-			}
-
-			// Translate the IDs to poolNames.
-			poolNames, err = tx.GetPoolNamesFromIDs(ctx, poolIDs)
-			if err != nil {
-				return err
-			}
-
-			return nil
+			// Remove the database entry for the image.
+			return tx.DeleteImage(ctx, dbImage.ID)
 		})
 		if err != nil {
-			continue
+			return fmt.Errorf("Error deleting image %q in project %q from database: %w", fingerprint, dbImage.Project, err)
 		}
 
-		for _, poolName := range poolNames {
-			pool, err := storagePools.LoadByName(s, poolName)
-			if err != nil {
-				return fmt.Errorf("Error loading storage pool %q to delete image volume %q: %w", poolName, fingerprint, err)
-			}
+		dbImagesDeleted++
 
-			err = pool.DeleteImage(fingerprint, op)
-			if err != nil {
-				return fmt.Errorf("Error deleting image volume %q from storage pool %q: %w", fingerprint, pool.Name(), err)
-			}
-		}
+		logger.Info("Deleted expired cached image record", logger.Ctx{"fingerprint": fingerprint, "project": dbImage.Project, "expiry": imageExpiry})
 
-		// Remove main image file.
-		fname := filepath.Join(s.OS.VarDir, "images", fingerprint)
-		err = os.Remove(fname)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("Error deleting image file %q: %w", fname, err)
-		}
-
-		// Remove the rootfs file for the image.
-		fname = filepath.Join(s.OS.VarDir, "images", fingerprint) + ".rootfs"
-		err = os.Remove(fname)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("Error deleting image file %q: %w", fname, err)
-		}
-
-		logger.Info("Deleted expired cached image files and volumes", logger.Ctx{"fingerprint": fingerprint})
+		s.Events.SendLifecycle(dbImage.Project, lifecycle.ImageDeleted.Event(fingerprint, dbImage.Project, op.Requestor(), nil))
 	}
+
+	// Skip deleting the image files and image storage volumes on disk if image is not expired in all
+	// of its projects.
+	if dbImagesDeleted < len(dbImages) {
+		return nil
+	}
+
+	var poolIDs []int64
+	var poolNames []string
+
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// Non-cached copies of the same image in other projects share the files and volumes.
+		remaining, err := dbCluster.GetImages(ctx, tx.Tx(), dbCluster.ImageFilter{Fingerprint: &fingerprint})
+		if err != nil {
+			return err
+		}
+
+		if len(remaining) > 0 {
+			poolIDs = nil
+			return nil
+		}
+
+		// Get the IDs of all storage pools on which a storage volume for the image currently exists.
+		poolIDs, err = tx.GetPoolsWithImage(ctx, fingerprint)
+		if err != nil {
+			return err
+		}
+
+		// Translate the IDs to poolNames.
+		poolNames, err = tx.GetPoolNamesFromIDs(ctx, poolIDs)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil
+	}
+
+	if poolIDs == nil {
+		return nil
+	}
+
+	for _, poolName := range poolNames {
+		pool, err := storagePools.LoadByName(s, poolName)
+		if err != nil {
+			return fmt.Errorf("Error loading storage pool %q to delete image volume %q: %w", poolName, fingerprint, err)
+		}
+
+		err = pool.DeleteImage(fingerprint, op)
+		if err != nil {
+			return fmt.Errorf("Error deleting image volume %q from storage pool %q: %w", fingerprint, pool.Name(), err)
+		}
+	}
+
+	// Remove main image file.
+	fname := filepath.Join(s.OS.VarDir, "images", fingerprint)
+	err = os.Remove(fname)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("Error deleting image file %q: %w", fname, err)
+	}
+
+	// Remove the rootfs file for the image.
+	fname = filepath.Join(s.OS.VarDir, "images", fingerprint) + ".rootfs"
+	err = os.Remove(fname)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("Error deleting image file %q: %w", fname, err)
+	}
+
+	logger.Info("Deleted expired cached image files and volumes", logger.Ctx{"fingerprint": fingerprint})
 
 	return nil
 }
@@ -2785,11 +3085,16 @@ func pruneExpiredImages(ctx context.Context, s *state.State, op *operations.Oper
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "202":
 //	    $ref: "#/responses/Operation"
@@ -2797,6 +3102,10 @@ func pruneExpiredImages(ctx context.Context, s *state.State, op *operations.Oper
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageDelete(d *Daemon, r *http.Request) response.Response {
@@ -2804,7 +3113,7 @@ func imageDelete(d *Daemon, r *http.Request) response.Response {
 
 	projectName := request.ProjectParam(r)
 
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2880,8 +3189,8 @@ func imageDelete(d *Daemon, r *http.Request) response.Response {
 				return nil
 			}
 
-			// Notify the other nodes about the removed image so they can remove it from disk too.
-			notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAll)
+			// Have the online members remove the image from disk, the others prune it on startup.
+			notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
 			if err != nil {
 				return err
 			}
@@ -2985,6 +3294,63 @@ func imageDelete(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
+// imageDeleteUnreferenced removes an image's volumes and files once no project refers to it anymore.
+func imageDeleteUnreferenced(ctx context.Context, s *state.State, op *operations.Operation, fingerprint string) error {
+	unlock, err := imageOperationLock(ctx, fingerprint)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	var referenced bool
+	var poolNames []string
+
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		remaining, err := dbCluster.GetImages(ctx, tx.Tx(), dbCluster.ImageFilter{Fingerprint: &fingerprint})
+		if err != nil {
+			return err
+		}
+
+		referenced = len(remaining) > 0
+		if referenced {
+			return nil
+		}
+
+		poolIDs, err := tx.GetPoolsWithImage(ctx, fingerprint)
+		if err != nil {
+			return err
+		}
+
+		poolNames, err = tx.GetPoolNamesFromIDs(ctx, poolIDs)
+
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	if referenced {
+		return nil
+	}
+
+	for _, poolName := range poolNames {
+		pool, err := storagePools.LoadByName(s, poolName)
+		if err != nil {
+			return fmt.Errorf("Error loading storage pool %q to delete image volume %q: %w", poolName, fingerprint, err)
+		}
+
+		err = pool.DeleteImage(fingerprint, op)
+		if err != nil {
+			return fmt.Errorf("Error deleting image volume %q from storage pool %q: %w", fingerprint, pool.Name(), err)
+		}
+	}
+
+	imageDeleteFromDisk(fingerprint)
+
+	return nil
+}
+
 // Helper to delete an image file from the local images directory.
 func imageDeleteFromDisk(fingerprint string) {
 	// Remove main image file.
@@ -3007,12 +3373,12 @@ func imageDeleteFromDisk(fingerprint string) {
 }
 
 func doImageGet(ctx context.Context, tx *db.ClusterTx, project, fingerprint string, public bool) (*api.Image, error) {
-	filter := dbCluster.ImageFilter{Project: &project}
+	imageFilter := dbCluster.ImageFilter{Project: &project}
 	if public {
-		filter.Public = &public
+		imageFilter.Public = &public
 	}
 
-	_, imgInfo, err := tx.GetImageByFingerprintPrefix(ctx, fingerprint, filter)
+	_, imgInfo, err := tx.GetImageByFingerprintPrefix(ctx, fingerprint, imageFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -3020,11 +3386,11 @@ func doImageGet(ctx context.Context, tx *db.ClusterTx, project, fingerprint stri
 	return imgInfo, nil
 }
 
-// imageValidSecret searches for an ImageToken operation running on any member in the default project that has an
+// imageValidSecret searches for a token operation of the given type running on any member in the default project that has an
 // images resource matching the specified fingerprint and the metadata secret field matches the specified secret.
 // If an operation is found it is returned and the operation is cancelled. Otherwise nil is returned if not found.
-func imageValidSecret(s *state.State, r *http.Request, projectName string, fingerprint string, secret string) (*api.Operation, error) {
-	ops, err := operationsGetByType(s, r, projectName, operationtype.ImageToken)
+func imageValidSecret(s *state.State, r *http.Request, projectName string, fingerprint string, secret string, opType operationtype.Type) (*api.Operation, error) {
+	ops, err := operationsGetByType(s, r, projectName, opType)
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting image token operations: %w", err)
 	}
@@ -3048,7 +3414,7 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 			continue
 		}
 
-		if opSecret == secret {
+		if util.CompareSecret(opSecret, secret) {
 			// Check if the operation is currently running (we allow access while expired).
 			if op.Status == api.Running.String() {
 				// Token is single-use, so cancel it now.
@@ -3075,16 +3441,21 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: fingerprint
+//      description: Fingerprint
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: secret
 //      description: Secret token to retrieve a private image
 //      type: string
-//      example: RANDOM-STRING
+//      x-example: RANDOM-STRING
 //  responses:
 //    "200":
 //      description: Image
@@ -3106,8 +3477,14 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 //            example: 200
 //          metadata:
 //            $ref: "#/definitions/Image"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -3121,11 +3498,16 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: Image
@@ -3147,15 +3529,21 @@ func imageValidSecret(s *state.State, r *http.Request, projectName string, finge
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Image"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3191,7 +3579,7 @@ func imageGet(d *Daemon, r *http.Request) response.Response {
 	public := d.checkTrustedClient(r) != nil || !userCanViewImage
 	secret := r.FormValue("secret")
 
-	op, err := imageValidSecret(s, r, projectName, info.Fingerprint, secret)
+	op, err := imageValidSecret(s, r, projectName, info.Fingerprint, secret, operationtype.ImageToken)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3216,11 +3604,16 @@ func imageGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image
 //	    description: Image configuration
@@ -3234,6 +3627,10 @@ func imageGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -3243,7 +3640,7 @@ func imagePut(d *Daemon, r *http.Request) response.Response {
 
 	// Get current value
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3275,6 +3672,11 @@ func imagePut(d *Daemon, r *http.Request) response.Response {
 
 	// Get ExpiresAt
 	if !req.ExpiresAt.IsZero() {
+		err = db.CheckTime(req.ExpiresAt)
+		if err != nil {
+			return response.BadRequest(err)
+		}
+
 		info.ExpiresAt = req.ExpiresAt
 	}
 
@@ -3283,7 +3685,7 @@ func imagePut(d *Daemon, r *http.Request) response.Response {
 		req.Profiles = []string{"default"}
 	}
 
-	profileIds := make([]int64, len(req.Profiles))
+	profileIDs := make([]int64, len(req.Profiles))
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		for i, profile := range req.Profiles {
@@ -3294,10 +3696,10 @@ func imagePut(d *Daemon, r *http.Request) response.Response {
 				return err
 			}
 
-			profileIds[i] = profileID
+			profileIDs[i] = profileID
 		}
 
-		return tx.UpdateImage(ctx, id, info.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, req.Properties, projectName, profileIds)
+		return tx.UpdateImage(ctx, id, info.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, req.Properties, projectName, profileIDs)
 	})
 	if err != nil {
 		if response.IsNotFoundError(err) {
@@ -3325,11 +3727,16 @@ func imagePut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image
 //	    description: Image configuration
@@ -3343,6 +3750,10 @@ func imagePut(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -3352,7 +3763,7 @@ func imagePatch(d *Daemon, r *http.Request) response.Response {
 
 	// Get current value
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3450,7 +3861,7 @@ func imagePatch(d *Daemon, r *http.Request) response.Response {
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image alias
 //	    description: Image alias
@@ -3458,12 +3869,16 @@ func imagePatch(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/ImageAliasesPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageAliasesPost(d *Daemon, r *http.Request) response.Response {
@@ -3540,7 +3955,7 @@ func imageAliasesPost(d *Daemon, r *http.Request) response.Response {
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -3565,13 +3980,17 @@ func imageAliasesPost(d *Daemon, r *http.Request) response.Response {
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/images/aliases/foo",
-//                "/1.0/images/aliases/bar1"
-//              ]
+//            example:
+//              - /1.0/images/aliases/foo
+//              - /1.0/images/aliases/bar1
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -3589,7 +4008,7 @@ func imageAliasesPost(d *Daemon, r *http.Request) response.Response {
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: API endpoints
@@ -3614,8 +4033,14 @@ func imageAliasesPost(d *Daemon, r *http.Request) response.Response {
 //	          description: List of image aliases
 //	          items:
 //	            $ref: "#/definitions/ImageAliasesEntry"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageAliasesGet(d *Daemon, r *http.Request) response.Response {
@@ -3683,11 +4108,16 @@ func imageAliasesGet(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: name
+//      description: Alias name
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: Image alias
@@ -3709,8 +4139,14 @@ func imageAliasesGet(d *Daemon, r *http.Request) response.Response {
 //            example: 200
 //          metadata:
 //            $ref: "#/definitions/ImageAliasesEntry"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -3724,11 +4160,16 @@ func imageAliasesGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Alias name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: Image alias
@@ -3750,13 +4191,19 @@ func imageAliasesGet(d *Daemon, r *http.Request) response.Response {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/ImageAliasesEntry"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageAliasGet(d *Daemon, r *http.Request) response.Response {
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3796,11 +4243,16 @@ func imageAliasGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Alias name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -3808,13 +4260,17 @@ func imageAliasGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageAliasDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3860,11 +4316,16 @@ func imageAliasDelete(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Alias name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image alias
 //	    description: Image alias configuration
@@ -3878,6 +4339,10 @@ func imageAliasDelete(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -3887,7 +4352,7 @@ func imageAliasPut(d *Daemon, r *http.Request) response.Response {
 
 	// Get current value
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -3951,11 +4416,16 @@ func imageAliasPut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Alias name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image alias
 //	    description: Image alias configuration
@@ -3969,6 +4439,10 @@ func imageAliasPut(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -3978,7 +4452,7 @@ func imageAliasPatch(d *Daemon, r *http.Request) response.Response {
 
 	// Get current value
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -4057,11 +4531,16 @@ func imageAliasPatch(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Alias name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image alias
 //	    description: Image alias rename request
@@ -4069,19 +4548,23 @@ func imageAliasPatch(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/ImageAliasesEntryPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageAliasPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -4145,21 +4628,32 @@ func imageAliasPost(d *Daemon, r *http.Request) response.Response {
 //    - application/octet-stream
 //    - multipart/form-data
 //  parameters:
+//    - in: path
+//      name: fingerprint
+//      description: Fingerprint
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: secret
 //      description: Secret token to retrieve a private image
 //      type: string
-//      example: RANDOM-STRING
+//      x-example: RANDOM-STRING
 //  responses:
 //    "200":
 //      description: Raw image data
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -4175,23 +4669,34 @@ func imageAliasPost(d *Daemon, r *http.Request) response.Response {
 //	  - application/octet-stream
 //	  - multipart/form-data
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: Raw image data
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageExport(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -4236,7 +4741,7 @@ func imageExport(d *Daemon, r *http.Request) response.Response {
 			return response.NotFound(fmt.Errorf("Image %q not found", fingerprint))
 		}
 	} else {
-		op, err := imageValidSecret(s, r, projectName, imgInfo.Fingerprint, secret)
+		op, err := imageValidSecret(s, r, projectName, imgInfo.Fingerprint, secret, operationtype.ImageToken)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -4278,6 +4783,10 @@ func imageExport(d *Daemon, r *http.Request) response.Response {
 
 	imagePath := internalUtil.VarPath("images", imgInfo.Fingerprint)
 	rootfsPath := imagePath + ".rootfs"
+
+	if !util.PathExists(imagePath) {
+		return response.NotFound(fmt.Errorf("Image %q file is missing on this cluster member", imgInfo.Fingerprint))
+	}
 
 	_, ext, _, err := archive.DetectCompression(imagePath)
 	if err != nil {
@@ -4335,11 +4844,16 @@ func imageExport(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: image
 //	    description: Image push request
@@ -4349,22 +4863,29 @@ func imageExport(d *Daemon, r *http.Request) response.Response {
 //	responses:
 //	  "202":
 //	    $ref: "#/responses/Operation"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageExportPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
+	var imgInfo *api.Image
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Check if the image exists
-		_, _, err = tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &projectName})
+		_, imgInfo, err = tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &projectName})
 
 		return err
 	})
@@ -4376,18 +4897,27 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 
 	err = json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
-		response.SmartError(err)
+		return response.SmartError(err)
+	}
+
+	// Check if the project allows using the target server.
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return projectutils.AllowImageDownload(tx, projectName, req.Target)
+	})
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Connect to the target and push the image
 	args := &incus.ConnectionArgs{
-		TLSServerCert: req.Certificate,
-		UserAgent:     version.UserAgent,
-		Proxy:         s.Proxy,
-		CachePath:     s.OS.CacheDir,
-		CacheExpiry:   time.Hour,
-		SkipGetEvents: true,
-		SkipGetServer: true,
+		TLSServerCert:   req.Certificate,
+		UserAgent:       version.UserAgent,
+		Proxy:           s.Proxy,
+		CachePath:       s.OS.CacheDir,
+		CacheExpiry:     time.Hour,
+		SkipGetEvents:   true,
+		SkipGetServer:   true,
+		MaxResponseSize: imageServerMaxResponseSize,
 	}
 
 	// Setup client
@@ -4399,7 +4929,7 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 	var imageCreateOp incus.Operation
 
 	run := func(op *operations.Operation) error {
-		createArgs := &incus.ImageCreateArgs{}
+		createArgs := &incus.ImageCreateArgs{Type: imgInfo.Type}
 		imageMetaPath := internalUtil.VarPath("images", fingerprint)
 		imageRootfsPath := internalUtil.VarPath("images", fingerprint+".rootfs")
 
@@ -4408,7 +4938,7 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		defer func() { _ = metaFile.Close() }()
+		defer logger.WarnOnError(metaFile.Close, "Failed to close metadata file")
 
 		createArgs.MetaFile = metaFile
 		createArgs.MetaName = filepath.Base(imageMetaPath)
@@ -4419,7 +4949,7 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 				return err
 			}
 
-			defer func() { _ = rootfsFile.Close() }()
+			defer logger.WarnOnError(rootfsFile.Close, "Failed to close rootfs file")
 
 			createArgs.RootfsFile = rootfsFile
 			createArgs.RootfsName = filepath.Base(imageRootfsPath)
@@ -4452,7 +4982,10 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 
 		val, ok := opAPI.Metadata["secret"]
 		if ok {
-			secret = val.(string)
+			secretStr, ok := val.(string)
+			if ok {
+				secret = secretStr
+			}
 		}
 
 		opWaitAPI, _, err := remote.GetOperationWaitSecret(opAPI.ID, secret, -1)
@@ -4489,23 +5022,34 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "202":
 //	    $ref: "#/responses/Operation"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageSecret(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -4521,7 +5065,7 @@ func imageSecret(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	return createTokenResponse(s, r, projectName, imgInfo.Fingerprint, nil)
+	return createTokenResponse(s, r, projectName, imgInfo.Fingerprint, nil, operationtype.ImageToken)
 }
 
 func imageImportFromNode(imagesDir string, client incus.InstanceServer, fingerprint string) error {
@@ -4531,25 +5075,25 @@ func imageImportFromNode(imagesDir string, client incus.InstanceServer, fingerpr
 		return fmt.Errorf("failed to create temporary directory for download: %w", err)
 	}
 
-	defer func() { _ = os.RemoveAll(buildDir) }()
+	defer logger.WarnOnError(func() error { return os.RemoveAll(buildDir) }, "Failed to remove build directory")
 
 	metaFile, err := os.CreateTemp(buildDir, "incus_tar_")
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = metaFile.Close() }()
+	defer logger.WarnOnError(metaFile.Close, "Failed to close metadata file")
 
 	rootfsFile, err := os.CreateTemp(buildDir, "incus_tar_")
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = rootfsFile.Close() }()
+	defer logger.WarnOnError(rootfsFile.Close, "Failed to close rootfs file")
 
 	getReq := incus.ImageFileRequest{
-		MetaFile:   io.WriteSeeker(metaFile),
-		RootfsFile: io.WriteSeeker(rootfsFile),
+		MetaFile:   io.ReadWriteSeeker(metaFile),
+		RootfsFile: io.ReadWriteSeeker(rootfsFile),
 	}
 
 	getResp, err := client.GetImageFile(fingerprint, getReq)
@@ -4584,12 +5128,12 @@ func imageImportFromNode(imagesDir string, client incus.InstanceServer, fingerpr
 
 		err := internalUtil.FileMove(metaFile.Name(), metaPath)
 		if err != nil {
-			return nil
+			return err
 		}
 
 		err = internalUtil.FileMove(rootfsFile.Name(), rootfsPath)
 		if err != nil {
-			return nil
+			return err
 		}
 	}
 
@@ -4608,23 +5152,34 @@ func imageImportFromNode(imagesDir string, client incus.InstanceServer, fingerpr
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: fingerprint
+//	    description: Fingerprint
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "202":
 //	    $ref: "#/responses/Operation"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func imageRefresh(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	fingerprint, err := url.PathUnescape(mux.Vars(r)["fingerprint"])
+	fingerprint, err := pathVar(r, "fingerprint")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -4660,8 +5215,18 @@ func imageRefresh(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if newImage != nil {
+			// The old image files can only go once no other project refers to the old fingerprint.
+			var referenced bool
+			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				referenced, err = tx.ImageIsReferencedByOtherProjects(ctx, projectName, fingerprint)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+
 			if len(nodes) > 1 {
-				err := distributeImage(context.TODO(), s, nodes, fingerprint, newImage)
+				err := distributeImage(context.TODO(), s, nodes, fingerprint, newImage, !referenced)
 				if err != nil {
 					return fmt.Errorf("Failed to distribute new image %q: %w", newImage.Fingerprint, err)
 				}
@@ -4673,10 +5238,16 @@ func imageRefresh(d *Daemon, r *http.Request) response.Response {
 			})
 			if err != nil {
 				logger.Error("Error deleting old image from database", logger.Ctx{"err": err, "fingerprint": fingerprint, "ID": imageID})
+				return err
+			}
+
+			err = imageDeleteUnreferenced(context.TODO(), s, op, fingerprint)
+			if err != nil {
+				return err
 			}
 		}
 
-		return err
+		return nil
 	}
 
 	op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.ImageRefresh, nil, nil, run, nil, nil, r)
@@ -4695,7 +5266,7 @@ func autoSyncImagesTask(s *state.State) (task.Func, task.Schedule) {
 
 		leader, err := s.Cluster.LeaderAddress()
 		if err != nil {
-			if errors.Is(err, cluster.ErrNodeIsNotClustered) {
+			if errors.Is(err, membership.ErrNodeIsNotClustered) {
 				return // No error if not clustered.
 			}
 
@@ -4758,14 +5329,14 @@ func autoSyncImages(ctx context.Context, s *state.State) error {
 	}
 
 	for fingerprint, projects := range imageProjectInfo {
-		ch := make(chan error)
+		ch := make(chan struct{})
 		go func(projectName string, fingerprint string) {
 			err := imageSyncBetweenNodes(ctx, s, nil, projectName, fingerprint)
 			if err != nil {
 				logger.Error("Failed to synchronize images", logger.Ctx{"err": err, "project": projectName, "fingerprint": fingerprint})
 			}
 
-			ch <- nil
+			close(ch)
 		}(projects[0], fingerprint)
 
 		select {
@@ -4824,16 +5395,6 @@ func imageSyncBetweenNodes(ctx context.Context, s *state.State, r *http.Request,
 		return nil
 	}
 
-	// Pick a random node from that slice as the source.
-	syncNodeAddress := syncNodeAddresses[rand.Intn(len(syncNodeAddresses))]
-
-	source, err := cluster.Connect(syncNodeAddress, s.Endpoints.NetworkCert(), s.ServerCert(), r, true)
-	if err != nil {
-		return fmt.Errorf("Failed to connect to source node for image synchronization: %w", err)
-	}
-
-	source = source.UseProject(project)
-
 	var image *api.Image
 
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
@@ -4862,16 +5423,38 @@ func imageSyncBetweenNodes(ctx context.Context, s *state.State, r *http.Request,
 
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 			// Get a list of nodes that do not have the image.
-			addresses, err = tx.GetNodesWithoutImage(ctx, fingerprint)
+			candidates, err := tx.GetNodesWithoutImage(ctx, fingerprint)
+			if err != nil {
+				return err
+			}
 
-			return err
+			// Skip offline members.
+			members, err := tx.GetNodes(ctx)
+			if err != nil {
+				return err
+			}
+
+			offlineThreshold := s.GlobalConfig.OfflineThreshold()
+
+			addresses = nil
+			for _, member := range members {
+				if member.IsOffline(offlineThreshold) {
+					continue
+				}
+
+				if slices.Contains(candidates, member.Address) {
+					addresses = append(addresses, member.Address)
+				}
+			}
+
+			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("Failed to get nodes for the image synchronization: %w", err)
 		}
 
-		if len(addresses) <= 0 {
-			logger.Info("All members have image", logger.Ctx{"fingerprint": fingerprint, "project": project})
+		if len(addresses) == 0 {
+			logger.Info("All online members have image", logger.Ctx{"fingerprint": fingerprint, "project": project})
 			return nil
 		}
 
@@ -4902,10 +5485,28 @@ func imageSyncBetweenNodes(ctx context.Context, s *state.State, r *http.Request,
 	return nil
 }
 
-func createTokenResponse(s *state.State, r *http.Request, projectName string, fingerprint string, metadata jmap.Map) response.Response {
+// imageTokenExpiry is how long an image token stays valid.
+const imageTokenExpiry = time.Hour
+
+// imageTokenMax bounds the pending image tokens per project.
+const imageTokenMax = 64
+
+func createTokenResponse(s *state.State, r *http.Request, projectName string, fingerprint string, metadata jmap.Map, opType operationtype.Type) response.Response {
 	secret, err := internalUtil.RandomHexString(32)
 	if err != nil {
 		return response.InternalError(err)
+	}
+
+	// Bound how many tokens a project can hold open.
+	count := 0
+	for _, op := range operations.Clone() {
+		if op.Project() == projectName && (op.Type() == operationtype.ImageToken || op.Type() == operationtype.ImageUploadToken) {
+			count++
+		}
+	}
+
+	if count >= imageTokenMax {
+		return response.Unavailable(errors.New("Too many pending image tokens"))
 	}
 
 	meta := jmap.Map{}
@@ -4913,11 +5514,12 @@ func createTokenResponse(s *state.State, r *http.Request, projectName string, fi
 	maps.Copy(meta, metadata)
 
 	meta["secret"] = secret
+	meta["expiresAt"] = time.Now().Add(imageTokenExpiry)
 
 	resources := map[string][]api.URL{}
 	resources["images"] = []api.URL{*api.NewURL().Path(version.APIVersion, "images", fingerprint)}
 
-	op, err := operations.OperationCreate(s, projectName, operations.OperationClassToken, operationtype.ImageToken, resources, meta, nil, nil, nil, r)
+	op, err := operations.OperationCreate(s, projectName, operations.OperationClassToken, opType, resources, meta, nil, nil, nil, r)
 	if err != nil {
 		return response.InternalError(err)
 	}

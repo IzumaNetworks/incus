@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 type devIncusDialer struct {
@@ -71,7 +71,7 @@ func devIncusMonitorStream() {
 
 		message["timestamp"] = nil
 
-		msg, err := yaml.Marshal(&message)
+		msg, err := yaml.Dump(&message, yaml.WithV2Defaults())
 		if err != nil {
 			return
 		}
@@ -105,7 +105,7 @@ func devIncusMonitorWebsocket(c http.Client) {
 
 		message["timestamp"] = nil
 
-		msg, err := yaml.Marshal(&message)
+		msg, err := yaml.Dump(&message, yaml.WithV2Defaults())
 		if err != nil {
 			return
 		}
@@ -201,6 +201,40 @@ func main() {
 			}
 
 			devIncusState(ready)
+			os.Exit(0)
+		}
+
+		if os.Args[1] == "image-export" {
+			url := fmt.Sprintf("http://meshuggah-rocks/1.0/images/%s/export?project=%s", os.Args[2], os.Args[3])
+
+			raw, err := c.Get(url)
+			if err != nil {
+				fmt.Println(err)
+				os.Exit(1)
+			}
+
+			defer func() { _ = raw.Body.Close() }()
+
+			fmt.Printf("status=%d\n", raw.StatusCode)
+			os.Exit(0)
+		}
+
+		if os.Args[1] == "meta-data" {
+			raw, err := c.Get("http://meshuggah-rocks/1.0/meta-data")
+			if err != nil {
+				fmt.Println(err)
+				os.Exit(1)
+			}
+
+			defer func() { _ = raw.Body.Close() }()
+
+			body, err := io.ReadAll(raw.Body)
+			if err != nil {
+				fmt.Println(err)
+				os.Exit(1)
+			}
+
+			fmt.Printf("%s", body)
 			os.Exit(0)
 		}
 

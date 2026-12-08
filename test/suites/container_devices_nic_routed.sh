@@ -2,11 +2,6 @@ test_container_devices_nic_routed() {
     ensure_import_testimage
     ensure_has_localhost_remote "${INCUS_ADDR}"
 
-    if ! incus info | grep 'network_veth_router: "true"'; then
-        echo "==> SKIP: No veth router support"
-        return
-    fi
-
     ctName="nt$$"
     ipRand=$(shuf -i 0-9 -n 1)
 
@@ -121,7 +116,7 @@ test_container_devices_nic_routed() {
     # Check IP is assigned and doesn't have a broadcast address set.
     incus exec "${ctName}" -- ip a | grep "inet 192.0.2.1${ipRand}/32 scope global eth0"
 
-    # Check neighbour proxy entries added to parent interface.
+    # Check neighbor proxy entries added to parent interface.
     ip neigh show proxy dev "${ctName}" | grep "192.0.2.1${ipRand}"
     ip neigh show proxy dev "${ctName}" | grep "2001:db8::1${ipRand}"
 
@@ -138,9 +133,22 @@ test_container_devices_nic_routed() {
         false
     fi
 
+    # Check the host side uses the fixed MAC, the same on all hosts.
+    grep -Fx "ee:ee:ee:ee:ee:ee" "/sys/class/net/${ctHost}/address"
+    incus exec "${ctName}" -- ping -c1 -W5 169.254.0.1
+    incus exec "${ctName}" -- ip neigh show 169.254.0.1 | grep -F "ee:ee:ee:ee:ee:ee"
+
     incus stop "${ctName}" --force
 
-    # Check neighbour proxy entries removed from parent interface.
+    # Check the instance can't use the host-side MAC, also when generated.
+    ! incus config device set "${ctName}" eth0 hwaddr=ee:ee:ee:ee:ee:ee || false
+    incus config set network.hwaddr_pattern=ee:ee:ee:ee:ee:ee
+    incus init testimage "${ctName}mac"
+    incus config device add "${ctName}mac" eth0 nic nictype=routed parent="${ctName}" ipv4.address="192.0.2.2${ipRand}" 2>&1 | grep -F "reserved for the host side"
+    incus delete -f "${ctName}mac"
+    incus config unset network.hwaddr_pattern
+
+    # Check neighbor proxy entries removed from parent interface.
     ! ip neigh show proxy dev "${ctName}" | grep "192.0.2.1${ipRand}" || false
     ! ip neigh show proxy dev "${ctName}" | grep "2001:db8::1${ipRand}" || false
 
@@ -266,6 +274,31 @@ test_container_devices_nic_routed() {
         echo "leftover NICS detected"
         false
     fi
+
+    incus config device remove "${ctName}" eth0
+    incus start "${ctName}"
+
+    # Test attached and connected keys.
+    incus config device add "${ctName}" eth0 nic network="${ctName}" name=eth0
+    incus exec "${ctName}" ip link set eth0 up
+    [ "$(incus file pull "${ctName}/sys/class/net/eth0/operstate" -)" = "up" ]
+    incus config device set "${ctName}" eth0 connected=false
+    incus exec "${ctName}" ip link set eth0 up
+    [ "$(incus file pull "${ctName}/sys/class/net/eth0/operstate" -)" = "down" ]
+    incus config device set "${ctName}" eth0 attached=false
+    ! incus file pull "${ctName}/sys/class/net/eth0/operstate" - || false
+    incus config device set "${ctName}" eth0 connected=true
+    ! incus file pull "${ctName}/sys/class/net/eth0/operstate" - || false
+    incus config device set "${ctName}" eth0 attached=true
+    incus exec "${ctName}" ip link set eth0 up
+    [ "$(incus file pull "${ctName}/sys/class/net/eth0/operstate" -)" = "up" ]
+    incus config device set "${ctName}" eth0 connected=false
+    incus exec "${ctName}" ip link set eth0 up
+    [ "$(incus file pull "${ctName}/sys/class/net/eth0/operstate" -)" = "down" ]
+    # Check that it survives a reboot.
+    incus restart "${ctName}"
+    incus exec "${ctName}" ip link set eth0 up
+    [ "$(incus file pull "${ctName}/sys/class/net/eth0/operstate" -)" = "down" ]
 
     # Cleanup routed checks
     incus delete "${ctName}" -f

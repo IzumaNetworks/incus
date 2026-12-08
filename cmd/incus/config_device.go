@@ -7,10 +7,13 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdConfigDevice struct {
@@ -19,47 +22,59 @@ type cmdConfigDevice struct {
 	profile *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDevice) Command() *cobra.Command {
+type configDeviceRowData struct {
+	name      string
+	devType   string
+	inherited bool
+}
+
+func (c *cmdConfigDevice) formatUsage(usage u.Usage) u.Usage {
+	if c.profile != nil {
+		return append(u.Usage{u.Profile.Remote()}, usage...)
+	}
+
+	return append(u.Usage{u.Instance.Remote()}, usage...)
+}
+
+func (c *cmdConfigDevice) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("device")
+	cmd.Use = cli.U("device")
 	cmd.Short = i18n.G("Manage devices")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Manage devices`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage devices`))
 
 	// Add
 	configDeviceAddCmd := cmdConfigDeviceAdd{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-	cmd.AddCommand(configDeviceAddCmd.Command())
+	cmd.AddCommand(configDeviceAddCmd.command())
 
 	// Get
 	configDeviceGetCmd := cmdConfigDeviceGet{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-	cmd.AddCommand(configDeviceGetCmd.Command())
+	cmd.AddCommand(configDeviceGetCmd.command())
 
 	// List
-	configDeviceListCmd := cmdConfigDeviceList{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-	cmd.AddCommand(configDeviceListCmd.Command())
+	configDeviceListCmd := cmdConfigDeviceList{global: c.global, config: c.config, profile: c.profile, configDevice: c, lister: &listable[configDeviceRowData]{global: c.global}}
+	cmd.AddCommand(configDeviceListCmd.command())
 
 	// Override
 	if c.config != nil {
-		configDeviceOverrideCmd := cmdConfigDeviceOverride{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-		cmd.AddCommand(configDeviceOverrideCmd.Command())
+		configDeviceOverrideCmd := cmdConfigDeviceOverride{global: c.global, config: c.config}
+		cmd.AddCommand(configDeviceOverrideCmd.command())
 	}
 
 	// Remove
 	configDeviceRemoveCmd := cmdConfigDeviceRemove{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-	cmd.AddCommand(configDeviceRemoveCmd.Command())
+	cmd.AddCommand(configDeviceRemoveCmd.command())
 
 	// Set
 	configDeviceSetCmd := cmdConfigDeviceSet{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-	cmd.AddCommand(configDeviceSetCmd.Command())
+	cmd.AddCommand(configDeviceSetCmd.command())
 
 	// Show
 	configDeviceShowCmd := cmdConfigDeviceShow{global: c.global, config: c.config, profile: c.profile, configDevice: c}
-	cmd.AddCommand(configDeviceShowCmd.Command())
+	cmd.AddCommand(configDeviceShowCmd.command())
 
 	// Unset
 	configDeviceUnsetCmd := cmdConfigDeviceUnset{global: c.global, config: c.config, profile: c.profile, configDevice: c, configDeviceSet: &configDeviceSetCmd}
-	cmd.AddCommand(configDeviceUnsetCmd.Command())
+	cmd.AddCommand(configDeviceUnsetCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -75,32 +90,33 @@ type cmdConfigDeviceAdd struct {
 	profile      *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceAdd) Command() *cobra.Command {
+var cmdConfigDeviceAddUsage = u.Usage{u.NewName(u.Device), u.Type, u.LegacyKV.List(0)}
+
+func (c *cmdConfigDeviceAdd) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Aliases = []string{"create"}
+	cmd.Use = cli.U("add", c.configDevice.formatUsage(cmdConfigDeviceAddUsage)...)
 	cmd.Short = i18n.G("Add instance devices")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Add instance devices`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Add instance devices`))
 	if c.config != nil {
-		cmd.Use = usage("add", i18n.G("[<remote>:]<instance> <device> <type> [key=value...]"))
 		cmd.Example = cli.FormatSection("", i18n.G(
 			`incus config device add [<remote>:]instance1 <device-name> disk source=/share/c1 path=/opt
     Will mount the host's /share/c1 onto /opt in the instance.
 
 incus config device add [<remote>:]instance1 <device-name> disk pool=some-pool source=some-volume path=/opt
-    Will mount the some-volume volume on some-pool onto /opt in the instance.`))
+    Will mount the some-volume volume on some-pool onto /opt in the instance.`,
+		))
 	} else if c.profile != nil {
-		cmd.Use = usage("add", i18n.G("[<remote>:]<profile> <device> <type> [key=value...]"))
 		cmd.Example = cli.FormatSection("", i18n.G(
 			`incus profile device add [<remote>:]profile1 <device-name> disk source=/share/c1 path=/opt
     Will mount the host's /share/c1 onto /opt in the instance.
 
 incus profile device add [<remote>:]profile1 <device-name> disk pool=some-pool source=some-volume path=/opt
-    Will mount the some-volume volume on some-pool onto /opt in the instance.`))
+    Will mount the some-volume volume on some-pool onto /opt in the instance.`,
+		))
 	}
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -117,45 +133,26 @@ incus profile device add [<remote>:]profile1 <device-name> disk pool=some-pool s
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceAdd) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdConfigDeviceAdd) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceAddUsage), cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
-	}
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
 
 	// Add the device
-	devname := args[1]
-	device := map[string]string{}
-	device["type"] = args[2]
-	if len(args) > 3 {
-		for _, prop := range args[3:] {
-			results := strings.SplitN(prop, "=", 2)
-			if len(results) != 2 {
-				return fmt.Errorf(i18n.G("No value found in %q"), prop)
-			}
-
-			k := results[0]
-			v := results[1]
-			device[k] = v
-		}
+	devName := parsed[1].String
+	device, err := kvToMap(parsed[3])
+	if err != nil {
+		return err
 	}
 
+	device["type"] = parsed[2].String
+
 	if c.profile != nil {
-		profile, etag, err := resource.server.GetProfile(resource.name)
+		profile, etag, err := d.GetProfile(objectName)
 		if err != nil {
 			return err
 		}
@@ -164,31 +161,31 @@ func (c *cmdConfigDeviceAdd) Run(cmd *cobra.Command, args []string) error {
 			profile.Devices = make(map[string]map[string]string)
 		}
 
-		_, ok := profile.Devices[devname]
+		_, ok := profile.Devices[devName]
 		if ok {
 			return errors.New(i18n.G("The device already exists"))
 		}
 
-		profile.Devices[devname] = device
+		profile.Devices[devName] = device
 
-		err = resource.server.UpdateProfile(resource.name, profile.Writable(), etag)
+		err = d.UpdateProfile(objectName, profile.Writable(), etag)
 		if err != nil {
 			return err
 		}
 	} else {
-		inst, etag, err := resource.server.GetInstance(resource.name)
+		inst, etag, err := d.GetInstance(objectName)
 		if err != nil {
 			return err
 		}
 
-		_, ok := inst.Devices[devname]
+		_, ok := inst.Devices[devName]
 		if ok {
 			return errors.New(i18n.G("The device already exists"))
 		}
 
-		inst.Devices[devname] = device
+		inst.Devices[devName] = device
 
-		op, err := resource.server.UpdateInstance(resource.name, inst.Writable(), etag)
+		op, err := d.UpdateInstance(objectName, inst.Writable(), etag)
 		if err != nil {
 			return err
 		}
@@ -200,7 +197,7 @@ func (c *cmdConfigDeviceAdd) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Device %s added to %s")+"\n", devname, resource.name)
+		fmt.Printf(i18n.G("Device %s added to %s")+"\n", devName, objectName)
 	}
 
 	return nil
@@ -214,20 +211,17 @@ type cmdConfigDeviceGet struct {
 	profile      *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceGet) Command() *cobra.Command {
+var cmdConfigDeviceGetUsage = u.Usage{u.Device, u.Key}
+
+func (c *cmdConfigDeviceGet) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	if c.config != nil {
-		cmd.Use = usage("get", i18n.G("[<remote>:]<instance> <device> <key>"))
-	} else if c.profile != nil {
-		cmd.Use = usage("get", i18n.G("[<remote>:]<profile> <device> <key>"))
-	}
-
+	cmd.Use = cli.U("get", c.configDevice.formatUsage(cmdConfigDeviceGetUsage)...)
 	cmd.Short = i18n.G("Get values for device configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Get values for device configuration keys`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Get values for device configuration keys`,
+	))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -252,51 +246,38 @@ func (c *cmdConfigDeviceGet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceGet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdConfigDeviceGet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceGetUsage), cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
-	}
-
-	// Get the config key
-	devname := args[1]
-	key := args[2]
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
+	devName := parsed[1].String
+	key := parsed[2].String
 
 	if c.profile != nil {
-		profile, _, err := resource.server.GetProfile(resource.name)
+		profile, _, err := d.GetProfile(objectName)
 		if err != nil {
 			return err
 		}
 
-		dev, ok := profile.Devices[devname]
+		dev, ok := profile.Devices[devName]
 		if !ok {
 			return errors.New(i18n.G("Device doesn't exist"))
 		}
 
 		fmt.Println(dev[key])
 	} else {
-		inst, _, err := resource.server.GetInstance(resource.name)
+		inst, _, err := d.GetInstance(objectName)
 		if err != nil {
 			return err
 		}
 
-		dev, ok := inst.Devices[devname]
+		dev, ok := inst.Devices[devName]
 		if !ok {
-			_, ok = inst.ExpandedDevices[devname]
+			_, ok = inst.ExpandedDevices[devName]
 			if !ok {
 				return errors.New(i18n.G("Device doesn't exist"))
 			}
@@ -316,22 +297,42 @@ type cmdConfigDeviceList struct {
 	config       *cmdConfig
 	configDevice *cmdConfigDevice
 	profile      *cmdProfile
+	lister       *listable[configDeviceRowData]
+
+	flagExpanded bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceList) Command() *cobra.Command {
+var cmdConfigDeviceListUsage = u.Usage{}
+
+var expandedToggle = columnToggle{
+	column:    'i',
+	condition: i18n.G("with --expanded"),
+}
+
+func (c *cmdConfigDeviceList) command() *cobra.Command {
 	cmd := &cobra.Command{}
+	cmd.Use = cli.U("list", c.configDevice.formatUsage(cmdConfigDeviceListUsage)...)
 	cmd.Aliases = []string{"ls"}
-	cmd.Short = i18n.G("List instance devices")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List instance devices`))
-	if c.config != nil {
-		cmd.Use = usage("list", i18n.G("[<remote>:]<instance>"))
-	} else if c.profile != nil {
-		cmd.Use = usage("list", i18n.G("[<remote>:]<profile>"))
+
+	columns := map[rune]listColumn[configDeviceRowData]{
+		'n': {i18n.G("NAME"), i18n.G("Name"), func(r configDeviceRowData) string { return r.name }},
+		't': {i18n.G("TYPE"), i18n.G("Type"), func(r configDeviceRowData) string { return r.devType }},
 	}
 
-	cmd.RunE = c.Run
+	var toggles []columnToggle
+	if c.profile == nil {
+		cmd.Short = i18n.G("List instance devices")
+		cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List instance devices"))
+		columns['i'] = listColumn[configDeviceRowData]{i18n.G("INHERITED"), i18n.G("Whether the device is inherited"), func(r configDeviceRowData) string { return yesNo(r.inherited) }}
+		cli.AddBoolFlag(cmd.Flags(), &c.flagExpanded, "expanded|e", i18n.G("Access the expanded configuration"))
+		toggles = append(toggles, expandedToggle)
+	} else {
+		cmd.Short = i18n.G("List profile devices")
+		cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List profile devices"))
+	}
+
+	c.lister.init(cmd, "nt", columns, toggles...)
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -348,70 +349,70 @@ func (c *cmdConfigDeviceList) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdConfigDeviceList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceListUsage), cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
+	err = c.lister.toggle(expandedToggle, c.flagExpanded)
+	if err != nil {
+		return err
 	}
 
 	// List the devices
-	var devices []string
+	var devices []configDeviceRowData
+	var rawDevices api.DevicesMap
 	if c.profile != nil {
-		profile, _, err := resource.server.GetProfile(resource.name)
+		profile, _, err := d.GetProfile(objectName)
 		if err != nil {
 			return err
 		}
 
-		for k := range profile.Devices {
-			devices = append(devices, k)
+		rawDevices = profile.Devices
+		for k, dev := range rawDevices {
+			devices = append(devices, configDeviceRowData{name: k, devType: dev["type"]})
 		}
 	} else {
-		inst, _, err := resource.server.GetInstance(resource.name)
+		inst, _, err := d.GetInstance(objectName)
 		if err != nil {
 			return err
 		}
 
-		for k := range inst.Devices {
-			devices = append(devices, k)
+		rawDevices = inst.Devices
+		if c.flagExpanded {
+			rawDevices = inst.ExpandedDevices
+		}
+
+		for k, dev := range rawDevices {
+			_, ok := inst.Devices[k]
+			devices = append(devices, configDeviceRowData{name: k, devType: dev["type"], inherited: !ok})
 		}
 	}
 
-	fmt.Printf("%s\n", strings.Join(devices, "\n"))
-
-	return nil
+	return c.lister.run(devices, rawDevices)
 }
 
 // Override.
 type cmdConfigDeviceOverride struct {
-	global       *cmdGlobal
-	config       *cmdConfig
-	configDevice *cmdConfigDevice
-	profile      *cmdProfile
+	global *cmdGlobal
+	config *cmdConfig
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceOverride) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("override", i18n.G("[<remote>:]<instance> <device> [key=value...]"))
-	cmd.Short = i18n.G("Copy profile inherited devices and override configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Copy profile inherited devices and override configuration keys`))
+var cmdConfigDeviceOverrideUsage = u.Usage{u.Instance.Remote(), u.Device, u.LegacyKV.List(0)}
 
-	cmd.RunE = c.Run
+func (c *cmdConfigDeviceOverride) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("override", cmdConfigDeviceOverrideUsage...)
+	cmd.Short = i18n.G("Copy profile inherited devices and override configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Copy profile inherited devices and override configuration keys`,
+	))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -424,59 +425,41 @@ func (c *cmdConfigDeviceOverride) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceOverride) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdConfigDeviceOverride) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdConfigDeviceOverrideUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
-	}
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
+	devName := parsed[1].String
 
 	// Override the device
-	inst, etag, err := resource.server.GetInstance(resource.name)
+	inst, etag, err := d.GetInstance(objectName)
 	if err != nil {
 		return err
 	}
 
-	devname := args[1]
-	_, ok := inst.Devices[devname]
+	_, ok := inst.Devices[devName]
 	if ok {
 		return errors.New(i18n.G("The device already exists"))
 	}
 
-	device, ok := inst.ExpandedDevices[devname]
+	device, ok := inst.ExpandedDevices[devName]
 	if !ok {
 		return errors.New(i18n.G("The profile device doesn't exist"))
 	}
 
-	if len(args) > 2 {
-		for _, prop := range args[2:] {
-			results := strings.SplitN(prop, "=", 2)
-			if len(results) != 2 {
-				return fmt.Errorf(i18n.G("No value found in %q"), prop)
-			}
-
-			k := results[0]
-			v := results[1]
-			device[k] = v
-		}
+	keys, err := kvToMap(parsed[2])
+	if err != nil {
+		return err
 	}
 
-	inst.Devices[devname] = device
+	maps.Copy(device, keys)
+	inst.Devices[devName] = device
 
-	op, err := resource.server.UpdateInstance(resource.name, inst.Writable(), etag)
+	op, err := d.UpdateInstance(objectName, inst.Writable(), etag)
 	if err != nil {
 		return err
 	}
@@ -487,7 +470,7 @@ func (c *cmdConfigDeviceOverride) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Device %s overridden for %s")+"\n", devname, resource.name)
+		fmt.Printf(i18n.G("Device %s overridden for %s")+"\n", devName, objectName)
 	}
 
 	return nil
@@ -501,21 +484,16 @@ type cmdConfigDeviceRemove struct {
 	profile      *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceRemove) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	if c.config != nil {
-		cmd.Use = usage("remove", i18n.G("[<remote>:]<instance> <name>..."))
-	} else if c.profile != nil {
-		cmd.Use = usage("remove", i18n.G("[<remote>:]<profile> <name>..."))
-	}
+var cmdConfigDeviceRemoveUsage = u.Usage{u.Device.List(1)}
 
+func (c *cmdConfigDeviceRemove) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("remove", c.configDevice.formatUsage(cmdConfigDeviceRemoveUsage)...)
 	cmd.Aliases = []string{"delete", "rm"}
 	cmd.Short = i18n.G("Remove instance devices")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Remove instance devices`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Remove instance devices`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -538,67 +516,68 @@ func (c *cmdConfigDeviceRemove) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceRemove) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdConfigDeviceRemove) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceRemoveUsage), cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
-	}
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
 
 	// Remove the device
 	if c.profile != nil {
-		profile, etag, err := resource.server.GetProfile(resource.name)
+		profile, etag, err := d.GetProfile(objectName)
 		if err != nil {
 			return err
 		}
 
-		for _, devname := range args[1:] {
-			_, ok := profile.Devices[devname]
-			if !ok {
-				return errors.New(i18n.G("Device doesn't exist"))
+		var errs []error
+		for _, p := range parsed[1].List {
+			devName := p.String
+			_, ok := profile.Devices[devName]
+			if ok {
+				delete(profile.Devices, devName)
+			} else {
+				errs = append(errs, fmt.Errorf(i18n.G("Device “%s” doesn't exist"), devName))
 			}
-
-			delete(profile.Devices, devname)
 		}
 
-		err = resource.server.UpdateProfile(resource.name, profile.Writable(), etag)
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
+
+		err = d.UpdateProfile(objectName, profile.Writable(), etag)
 		if err != nil {
 			return err
 		}
 	} else {
-		inst, etag, err := resource.server.GetInstance(resource.name)
+		inst, etag, err := d.GetInstance(objectName)
 		if err != nil {
 			return err
 		}
 
-		for _, devname := range args[1:] {
-			_, ok := inst.Devices[devname]
-			if !ok {
-				_, ok := inst.ExpandedDevices[devname]
+		var errs []error
+		for _, p := range parsed[1].List {
+			devName := p.String
+			_, ok := inst.Devices[devName]
+			if ok {
+				delete(inst.Devices, devName)
+			} else {
+				_, ok := inst.ExpandedDevices[devName]
 				if !ok {
-					return errors.New(i18n.G("Device doesn't exist"))
+					errs = append(errs, fmt.Errorf(i18n.G("Device “%s” doesn't exist"), devName))
 				}
 
-				return errors.New(i18n.G("Device from profile(s) cannot be removed from individual instance. Override device or modify profile instead"))
+				errs = append(errs, fmt.Errorf(i18n.G("Device from profile(s) cannot be removed from individual instance. Override device “%s” or modify profile instead"), devName))
 			}
-
-			delete(inst.Devices, devname)
 		}
 
-		op, err := resource.server.UpdateInstance(resource.name, inst.Writable(), etag)
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
+
+		op, err := d.UpdateInstance(objectName, inst.Writable(), etag)
 		if err != nil {
 			return err
 		}
@@ -610,7 +589,7 @@ func (c *cmdConfigDeviceRemove) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Device %s removed from %s")+"\n", strings.Join(args[1:], ", "), resource.name)
+		fmt.Printf(i18n.G("Device %s removed from %s")+"\n", strings.Join(parsed[1].StringList, ", "), objectName)
 	}
 
 	return nil
@@ -624,27 +603,19 @@ type cmdConfigDeviceSet struct {
 	profile      *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceSet) Command() *cobra.Command {
+var cmdConfigDeviceSetUsage = u.Usage{u.Device, u.LegacyKV.List(1)}
+
+func (c *cmdConfigDeviceSet) command() *cobra.Command {
 	cmd := &cobra.Command{}
+	cmd.Use = cli.U("set", c.configDevice.formatUsage(cmdConfigDeviceSetUsage)...)
 	cmd.Short = i18n.G("Set device configuration keys")
 	if c.config != nil {
-		cmd.Use = usage("set", i18n.G("[<remote>:]<instance> <device> <key>=<value>..."))
-		cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-			`Set device configuration keys
-
-For backward compatibility, a single configuration key may still be set with:
-    incus config device set [<remote>:]<instance> <device> <key> <value>`))
+		cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Set device configuration keys"))
 	} else if c.profile != nil {
-		cmd.Use = usage("set", i18n.G("[<remote>:]<profile> <device> <key>=<value>..."))
-		cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-			`Set device configuration keys
-
-For backward compatibility, a single configuration key may still be set with:
-    incus profile device set [<remote>:]<profile> <device> <key> <value>`))
+		cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Set device configuration keys"))
 	}
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -669,62 +640,43 @@ For backward compatibility, a single configuration key may still be set with:
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceSet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
-	if err != nil {
-		return err
-	}
-
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
-	}
-
-	// Set the device config key
-	devname := args[1]
-
-	keys, err := getConfig(args[2:]...)
+// set runs the post-parsing command logic.
+func (c *cmdConfigDeviceSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
+	devName := parsed[1].String
+	keys, err := kvToMap(parsed[2])
 	if err != nil {
 		return err
 	}
 
 	if c.profile != nil {
-		profile, etag, err := resource.server.GetProfile(resource.name)
+		profile, etag, err := d.GetProfile(objectName)
 		if err != nil {
 			return err
 		}
 
-		dev, ok := profile.Devices[devname]
+		dev, ok := profile.Devices[devName]
 		if !ok {
 			return errors.New(i18n.G("Device doesn't exist"))
 		}
 
 		maps.Copy(dev, keys)
+		profile.Devices[devName] = dev
 
-		profile.Devices[devname] = dev
-
-		err = resource.server.UpdateProfile(resource.name, profile.Writable(), etag)
+		err = d.UpdateProfile(objectName, profile.Writable(), etag)
 		if err != nil {
 			return err
 		}
 	} else {
-		inst, etag, err := resource.server.GetInstance(resource.name)
+		inst, etag, err := d.GetInstance(objectName)
 		if err != nil {
 			return err
 		}
 
-		dev, ok := inst.Devices[devname]
+		dev, ok := inst.Devices[devName]
 		if !ok {
-			_, ok = inst.ExpandedDevices[devname]
+			_, ok = inst.ExpandedDevices[devName]
 			if !ok {
 				return errors.New(i18n.G("Device doesn't exist"))
 			}
@@ -733,10 +685,9 @@ func (c *cmdConfigDeviceSet) Run(cmd *cobra.Command, args []string) error {
 		}
 
 		maps.Copy(dev, keys)
+		inst.Devices[devName] = dev
 
-		inst.Devices[devname] = dev
-
-		op, err := resource.server.UpdateInstance(resource.name, inst.Writable(), etag)
+		op, err := d.UpdateInstance(objectName, inst.Writable(), etag)
 		if err != nil {
 			return err
 		}
@@ -750,6 +701,15 @@ func (c *cmdConfigDeviceSet) Run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+func (c *cmdConfigDeviceSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceSetUsage), cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
+}
+
 // Show.
 type cmdConfigDeviceShow struct {
 	global       *cmdGlobal
@@ -758,20 +718,15 @@ type cmdConfigDeviceShow struct {
 	profile      *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceShow) Command() *cobra.Command {
+var cmdConfigDeviceShowUsage = u.Usage{}
+
+func (c *cmdConfigDeviceShow) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	if c.config != nil {
-		cmd.Use = usage("show", i18n.G("[<remote>:]<instance>"))
-	} else if c.profile != nil {
-		cmd.Use = usage("show", i18n.G("[<remote>:]<profile>"))
-	}
-
+	cmd.Use = cli.U("show", c.configDevice.formatUsage(cmdConfigDeviceShowUsage)...)
 	cmd.Short = i18n.G("Show full device configuration")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show full device configuration`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Show full device configuration`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -788,37 +743,26 @@ func (c *cmdConfigDeviceShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdConfigDeviceShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceShowUsage), cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing name"))
-	}
+	d := parsed[0].RemoteServer
+	objectName := parsed[0].RemoteObject.String
 
 	// Show the devices
 	var devices map[string]map[string]string
 	if c.profile != nil {
-		profile, _, err := resource.server.GetProfile(resource.name)
+		profile, _, err := d.GetProfile(objectName)
 		if err != nil {
 			return err
 		}
 
 		devices = profile.Devices
 	} else {
-		inst, _, err := resource.server.GetInstance(resource.name)
+		inst, _, err := d.GetInstance(objectName)
 		if err != nil {
 			return err
 		}
@@ -826,7 +770,7 @@ func (c *cmdConfigDeviceShow) Run(cmd *cobra.Command, args []string) error {
 		devices = inst.Devices
 	}
 
-	data, err := yaml.Marshal(&devices)
+	data, err := yaml.Dump(&devices, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -845,20 +789,15 @@ type cmdConfigDeviceUnset struct {
 	profile         *cmdProfile
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConfigDeviceUnset) Command() *cobra.Command {
+var cmdConfigDeviceUnsetUsage = u.Usage{u.Device, u.Key.List(1)}
+
+func (c *cmdConfigDeviceUnset) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	if c.config != nil {
-		cmd.Use = usage("unset", i18n.G("[<remote>:]<instance> <device> <key>"))
-	} else if c.profile != nil {
-		cmd.Use = usage("unset", i18n.G("[<remote>:]<profile> <device> <key>"))
-	}
-
+	cmd.Use = cli.U("unset", c.configDevice.formatUsage(cmdConfigDeviceUnsetUsage)...)
 	cmd.Short = i18n.G("Unset device configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Unset device configuration keys`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Unset device configuration keys`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -883,14 +822,11 @@ func (c *cmdConfigDeviceUnset) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdConfigDeviceUnset) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
+func (c *cmdConfigDeviceUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(c.configDevice.formatUsage(cmdConfigDeviceUnsetUsage), cmd, args)
+	if err != nil {
 		return err
 	}
 
-	args = append(args, "")
-	return c.configDeviceSet.Run(cmd, args)
+	return unsetKey(c.configDeviceSet, cmd, parsed)
 }

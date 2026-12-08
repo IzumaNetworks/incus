@@ -11,12 +11,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/project"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/project"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const staticAllocationDeviceSeparator = "."
@@ -85,7 +85,15 @@ func Kill(name string, reload bool) error {
 	// Import saved subprocess details
 	p, err := subprocess.ImportProcess(pidPath)
 	if err != nil {
-		return fmt.Errorf("Could not read pid file: %s", err)
+		// An unusable file (such as after a power loss) can't identify a process, so treat it as stale.
+		logger.Warn("Removing unusable dnsmasq pid file", logger.Ctx{"network": name, "err": err})
+
+		err = os.Remove(pidPath)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("Unable to remove dnsmasq pid file: %w", err)
+		}
+
+		return nil
 	}
 
 	if reload {
@@ -102,20 +110,15 @@ func Kill(name string, reload bool) error {
 		return fmt.Errorf("Unable to kill dnsmasq: %s", err)
 	}
 
+	// Remove the pid file so a stale PID is never signalled later.
+	err = os.Remove(pidPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("Unable to remove dnsmasq pid file: %w", err)
+	}
+
 	time.Sleep(100 * time.Millisecond) // Give OS time to release sockets.
 
 	return nil
-}
-
-// GetVersion returns the version of dnsmasq.
-func GetVersion() (*version.DottedVersion, error) {
-	output, err := subprocess.RunCommandCLocale("dnsmasq", "--version")
-	if err != nil {
-		return nil, fmt.Errorf("Failed to check dnsmasq version: %w", err)
-	}
-
-	lines := strings.Split(string(output), " ")
-	return version.Parse(lines[2])
 }
 
 // DHCPStaticAllocationPath returns the path to the DHCP static allocation file.
@@ -134,12 +137,12 @@ func DHCPStaticAllocation(network string, deviceStaticFileName string) (net.Hard
 		return nil, IPv4, IPv6, err
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnError(file.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		fields := strings.SplitN(scanner.Text(), ",", -1)
-		for _, field := range fields {
+		fields := strings.SplitSeq(scanner.Text(), ",")
+		for field := range fields {
 			// Check if field is IPv4 or IPv6 address.
 			if strings.Count(field, ".") == 3 {
 				IP := net.ParseIP(field)
@@ -220,7 +223,7 @@ func DHCPAllAllocations(network string) (map[[4]byte]DHCPAllocation, map[[16]byt
 		return nil, nil, err
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnError(file.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {

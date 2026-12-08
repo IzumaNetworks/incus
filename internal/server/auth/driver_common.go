@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/lxc/incus/v6/internal/server/auth/common"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/auth/common"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type commonAuthorizer struct {
@@ -35,6 +35,7 @@ type requestDetails struct {
 
 	forwardedUsername string
 	forwardedProtocol string
+	forwardedClaims   map[string]any
 }
 
 func (r *requestDetails) isInternalOrUnix() bool {
@@ -65,12 +66,25 @@ func (r *requestDetails) authenticationProtocol() string {
 	return r.Protocol
 }
 
+func (r *requestDetails) claims() map[string]any {
+	if r.Protocol == "cluster" {
+		return r.forwardedClaims
+	}
+
+	return r.Claims
+}
+
 func (r *requestDetails) actualDetails() *common.RequestDetails {
 	return &common.RequestDetails{
 		Username:             r.username(),
 		Protocol:             r.authenticationProtocol(),
 		IsAllProjectsRequest: r.IsAllProjectsRequest,
 		ProjectName:          r.ProjectName,
+		Claims:               r.claims(),
+		URL:                  r.URL,
+		Path:                 r.Path,
+		Query:                r.Query,
+		Method:               r.Method,
 	}
 }
 
@@ -119,6 +133,24 @@ func (c *commonAuthorizer) requestDetails(r *http.Request) (*requestDetails, err
 		}
 	}
 
+	var claims map[string]any
+	val = r.Context().Value(request.CtxClaims)
+	if val != nil {
+		claims, ok = val.(map[string]any)
+		if !ok {
+			return nil, errors.New("Request context claims have incorrect type")
+		}
+	}
+
+	var forwardedClaims map[string]any
+	val = r.Context().Value(request.CtxForwardedClaims)
+	if val != nil {
+		forwardedClaims, ok = val.(map[string]any)
+		if !ok {
+			return nil, errors.New("Request context forwarded claims have incorrect type")
+		}
+	}
+
 	values, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to parse request query parameters: %w", err)
@@ -130,13 +162,20 @@ func (c *commonAuthorizer) requestDetails(r *http.Request) (*requestDetails, err
 			Protocol:             protocol,
 			IsAllProjectsRequest: util.IsTrue(values.Get("all-projects")),
 			ProjectName:          request.ProjectParam(r),
+			Claims:               claims,
+			URL:                  r.URL.RequestURI(),
+			Path:                 r.URL.Path,
+			Query:                r.URL.Query(),
+			Method:               r.Method,
 		},
 
 		forwardedUsername: forwardedUsername,
 		forwardedProtocol: forwardedProtocol,
+		forwardedClaims:   forwardedClaims,
 	}, nil
 }
 
+// Driver returns the name of the authorization driver.
 func (c *commonAuthorizer) Driver() string {
 	return c.driverName
 }
@@ -226,6 +265,11 @@ func (c *commonAuthorizer) RenameInstance(ctx context.Context, projectName strin
 	return nil
 }
 
+// SetInstanceSecurityTags is a no-op.
+func (c *commonAuthorizer) SetInstanceSecurityTags(ctx context.Context, projectName string, instanceName string, tags []string) error {
+	return nil
+}
+
 // AddNetwork is a no-op.
 func (c *commonAuthorizer) AddNetwork(ctx context.Context, projectName string, networkName string) error {
 	return nil
@@ -238,6 +282,16 @@ func (c *commonAuthorizer) DeleteNetwork(ctx context.Context, projectName string
 
 // RenameNetwork is a no-op.
 func (c *commonAuthorizer) RenameNetwork(ctx context.Context, projectName string, oldNetworkName string, newNetworkName string) error {
+	return nil
+}
+
+// AddNetworkShare is a no-op.
+func (c *commonAuthorizer) AddNetworkShare(ctx context.Context, projectName string, networkName string) error {
+	return nil
+}
+
+// DeleteNetworkShare is a no-op.
+func (c *commonAuthorizer) DeleteNetworkShare(ctx context.Context, projectName string, networkName string) error {
 	return nil
 }
 

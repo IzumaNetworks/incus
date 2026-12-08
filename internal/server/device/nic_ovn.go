@@ -15,39 +15,41 @@ import (
 
 	"github.com/mdlayher/netx/eui64"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	pcidev "github.com/lxc/incus/v6/internal/server/device/pci"
-	"github.com/lxc/incus/v6/internal/server/dnsmasq/dhcpalloc"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/network/acl"
-	addressset "github.com/lxc/incus/v6/internal/server/network/address-set"
-	"github.com/lxc/incus/v6/internal/server/network/ovn"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
+	"github.com/lxc/incus/v7/internal/server/dnsmasq/dhcpalloc"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/network/acl"
+	addressset "github.com/lxc/incus/v7/internal/server/network/address-set"
+	"github.com/lxc/incus/v7/internal/server/network/ovn"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // ovnNet defines an interface for accessing instance specific functions on OVN network.
 type ovnNet interface {
 	network.Network
 
+	UplinkName() string
 	InstanceDevicePortValidateExternalRoutes(deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
-	InstanceDevicePortAdd(instanceUUID string, deviceName string, deviceConfig deviceConfig.Device) error
+	InstanceDevicePortAdd(instanceUUID string, deviceName string, devConfig deviceConfig.Device) error
 	InstanceDevicePortStart(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (ovn.OVNSwitchPort, []net.IP, error)
 	InstanceDevicePortStop(ovsExternalOVNPort ovn.OVNSwitchPort, opts *network.OVNInstanceNICStopOpts) error
-	InstanceDevicePortRemove(instanceUUID string, deviceName string, deviceConfig deviceConfig.Device) error
+	InstanceDevicePortRemove(instanceUUID string, devName string, devConfig deviceConfig.Device, hasDuplicate bool) error
 	InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]net.IP, error)
 }
 
@@ -78,11 +80,11 @@ func (d *nicOVN) UpdatableFields(oldDevice Type) []string {
 		return []string{}
 	}
 
-	return []string{"security.acls"}
+	return []string{"security.acls", "security.mac_filtering", "security.ipv4_filtering", "security.ipv6_filtering", "limits.ingress", "limits.egress", "limits.max", "limits.ingress.bucket", "limits.egress.bucket", "limits.max.bucket", "limits.priority", "connected", "ipv4.address.external", "ipv6.address.external", "boot.priority"}
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
+func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -139,7 +141,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  managed: no
-		//  shortdesc: An IPv4 address to assign to the instance through DHCP, `none` can be used to disable IP allocation
+		//  shortdesc: An IPv4 address to assign to the instance through DHCP, `none` can be used to disable IP allocation (or a CIDR value to statically configure the address inside an OCI container)
 		"ipv4.address",
 
 		// gendoc:generate(entity=devices, group=nic_ovn, key=ipv6.address)
@@ -147,8 +149,24 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  managed: no
-		//  shortdesc: An IPv6 address to assign to the instance through DHCP, `none` can be used to disable IP allocation
+		//  shortdesc: An IPv6 address to assign to the instance through DHCP, `none` can be used to disable IP allocation (or a CIDR value to statically configure the address inside an OCI container)
 		"ipv6.address",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=ipv4.gateway)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: IPv4 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)
+		"ipv4.gateway",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=ipv6.gateway)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: IPv6 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)
+		"ipv6.gateway",
 
 		// gendoc:generate(entity=devices, group=nic_ovn, key=ipv4.address.external)
 		//
@@ -201,9 +219,10 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		// gendoc:generate(entity=devices, group=nic_ovn, key=boot.priority)
 		//
 		// ---
-		//  type: integer
+		//  type: string
+		//  default: `skip`
 		//  managed: no
-		//  shortdesc: Boot priority for VMs (higher value boots first)
+		//  shortdesc: Boot priority for VMs (higher value boots first), `skip` to skip
 		"boot.priority",
 
 		// gendoc:generate(entity=devices, group=nic_ovn, key=security.acls)
@@ -259,6 +278,33 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		//  shortdesc: Have OVN send unknown network traffic to this network interface (required for some nesting cases)
 		"security.promiscuous",
 
+		// gendoc:generate(entity=devices, group=nic_ovn, key=security.mac_filtering)
+		//
+		// ---
+		//  type: bool
+		//  default: false
+		//  managed: no
+		//  shortdesc: Prevent the instance from spoofing another instance's MAC address
+		"security.mac_filtering",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=security.ipv4_filtering)
+		//
+		// ---
+		//  type: bool
+		//  default: false
+		//  managed: no
+		//  shortdesc: Prevent the instance from spoofing another instance's IPv4 address (enables `security.mac_filtering`)
+		"security.ipv4_filtering",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=security.ipv6_filtering)
+		//
+		// ---
+		//  type: bool
+		//  default: false
+		//  managed: no
+		//  shortdesc: Prevent the instance from spoofing another instance's IPv6 address (enables `security.mac_filtering`)
+		"security.ipv6_filtering",
+
 		// gendoc:generate(entity=devices, group=nic_ovn, key=acceleration)
 		//
 		// ---
@@ -283,10 +329,94 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		//  managed: no
 		//  shortdesc: The VLAN ID to use when nesting (see also `nested`)
 		"vlan",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.ingress)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)
+		"limits.ingress",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.egress)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)
+		"limits.egress",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.max)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s for both incoming and outgoing traffic. (same as setting both limits.ingress and limits.egress / mutually exclusive with limits.ingress and limits.egress)
+		"limits.max",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.ingress.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that incoming traffic may send in excess of `limits.ingress` (mutually exclusive with `limits.max.bucket`)
+		"limits.ingress.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.egress.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that outgoing traffic may send in excess of `limits.egress` (mutually exclusive with `limits.max.bucket`)
+		"limits.egress.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.max.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket` / mutually exclusive with them)
+		"limits.max.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=limits.priority)
+		//
+		// ---
+		//  default: 100
+		//  type: integer
+		//  managed: no
+		//  shortdesc: The priority for outgoing traffic, to be used by the kernel queuing discipline to prioritize network packets
+		"limits.priority",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=attached)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is plugged in or not
+		"attached",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=connected)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is connected to the host network (requires `acceleration` set to `none`)
+		"connected",
+
+		// gendoc:generate(entity=devices, group=nic_ovn, key=io.bus)
+		//
+		// ---
+		//  type: string
+		//  default: `virtio`
+		//  managed: no
+		//  shortdesc: Override the bus for the device (can be `virtio` or `usb`, requires `acceleration` set to `none`) (VM only)
+		"io.bus",
 	}
 
 	// The NIC's network may be a non-default project, so lookup project and get network's project name.
-	networkProjectName, _, err := project.NetworkProject(d.state.DB.Cluster, instConf.Project().Name)
+	networkProjectName, _, err := project.NetworkProjectForName(d.state.DB.Cluster, instConf.Project().Name, d.config["network"])
 	if err != nil {
 		return fmt.Errorf("Failed loading network project name: %w", err)
 	}
@@ -320,43 +450,49 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 	d.network = ovnNet // Stored loaded network for use by other functions.
 	netConfig := d.network.Config()
 
-	if d.config["ipv4.address"] != "" && d.config["ipv4.address"] != "none" {
-		ip, subnet, err := net.ParseCIDR(netConfig["ipv4.address"])
+	if !util.IsNoneOrEmpty(d.config["ipv4.address"]) {
+		ipAddr, subnet, err := net.ParseCIDR(netConfig["ipv4.address"])
 		if err != nil {
 			return fmt.Errorf("Invalid network ipv4.address: %w", err)
 		}
 
+		// The address can be in CIDR form for OCI static configuration; validate the IP part.
+		deviceIP := net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+
 		// Check the static IP supplied is valid for the linked network. It should be part of the
 		// network's subnet, but not necessarily part of the dynamic allocation ranges.
-		if !dhcpalloc.DHCPValidIP(subnet, nil, net.ParseIP(d.config["ipv4.address"])) {
+		if !dhcpalloc.DHCPValidIP(subnet, nil, deviceIP) {
 			return fmt.Errorf("Device IP address %q not within network %q subnet", d.config["ipv4.address"], d.config["network"])
 		}
 
 		// IP should not be the same as the parent managed network address.
-		if ip.Equal(net.ParseIP(d.config["ipv4.address"])) {
+		if ipAddr.Equal(deviceIP) {
 			return fmt.Errorf("IP address %q is assigned to parent managed network device %q", d.config["ipv4.address"], d.config["parent"])
 		}
 	}
 
-	if d.config["ipv6.address"] != "" && d.config["ipv6.address"] != "none" {
+	if !util.IsNoneOrEmpty(d.config["ipv6.address"]) {
 		// Static IPv6 is allowed only if static IPv4 is set as well.
 		if d.config["ipv4.address"] == "" {
 			return fmt.Errorf("Cannot specify %q when %q is not set", "ipv6.address", "ipv4.address")
 		}
 
-		ip, subnet, err := net.ParseCIDR(netConfig["ipv6.address"])
+		ipAddr, subnet, err := net.ParseCIDR(netConfig["ipv6.address"])
 		if err != nil {
 			return fmt.Errorf("Invalid network ipv6.address: %w", err)
 		}
 
+		// The address can be in CIDR form for OCI static configuration; validate the IP part.
+		deviceIP := net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
+
 		// Check the static IP supplied is valid for the linked network. It should be part of the
 		// network's subnet, but not necessarily part of the dynamic allocation ranges.
-		if !dhcpalloc.DHCPValidIP(subnet, nil, net.ParseIP(d.config["ipv6.address"])) {
+		if !dhcpalloc.DHCPValidIP(subnet, nil, deviceIP) {
 			return fmt.Errorf("Device IP address %q not within network %q subnet", d.config["ipv6.address"], d.config["network"])
 		}
 
 		// IP should not be the same as the parent managed network address.
-		if ip.Equal(net.ParseIP(d.config["ipv6.address"])) {
+		if ipAddr.Equal(deviceIP) {
 			return fmt.Errorf("IP address %q is assigned to parent managed network device %q", d.config["ipv6.address"], d.config["parent"])
 		}
 	}
@@ -417,11 +553,19 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 	}
 
 	rules := nicValidationRules(requiredFields, optionalFields, instConf)
+	rules["security.mac_filtering"] = validate.Optional(validate.IsBool)
+	rules["security.ipv4_filtering"] = validate.Optional(validate.IsBool)
+	rules["security.ipv6_filtering"] = validate.Optional(validate.IsBool)
 
 	// Override ipv4.address and ipv6.address to allow none value.
+	// A CIDR value is allowed for static address configuration inside OCI containers.
 	rules["ipv4.address"] = validate.Optional(func(value string) error {
 		if value == "none" {
 			return nil
+		}
+
+		if strings.Contains(value, "/") {
+			return validate.IsNetworkAddressCIDRV4(value, true)
 		}
 
 		return validate.IsNetworkAddressV4(value)
@@ -432,8 +576,15 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 			return nil
 		}
 
+		if strings.Contains(value, "/") {
+			return validate.IsNetworkAddressCIDRV6(value, true)
+		}
+
 		return validate.IsNetworkAddressV6(value)
 	})
+
+	rules["ipv4.gateway"] = networkValidGatewayV4
+	rules["ipv6.gateway"] = networkValidGatewayV6
 
 	// Validate the external address against the list of network forwards.
 	isNetworkForward := func(value string) error {
@@ -489,6 +640,84 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 		}
 	}
 
+	// Port security restricts the destination MAC, which defeats the purpose of promiscuous mode.
+	if util.IsTrue(d.config["security.promiscuous"]) && (util.IsTrue(d.config["security.mac_filtering"]) || util.IsTrue(d.config["security.ipv4_filtering"]) || util.IsTrue(d.config["security.ipv6_filtering"])) {
+		return errors.New("security.promiscuous is mutually exclusive with security.mac_filtering, security.ipv4_filtering and security.ipv6_filtering")
+	}
+
+	// Avoid setting both ingress/egress and max to avoid confusion or implicit behavior.
+	if d.config["limits.max"] != "" && (d.config["limits.ingress"] != "" || d.config["limits.egress"] != "") {
+		return errors.New("limits.max is mutually exclusive with limits.ingress and limits.egress")
+	}
+
+	if d.config["limits.max.bucket"] != "" && (d.config["limits.ingress.bucket"] != "" || d.config["limits.egress.bucket"] != "") {
+		return errors.New("limits.max.bucket is mutually exclusive with limits.ingress.bucket and limits.egress.bucket")
+	}
+
+	err = nicValidateBurstLimits(d.config, false)
+	if err != nil {
+		return err
+	}
+
+	if d.config["limits.priority"] != "" {
+		priority, err := strconv.Atoi(d.config["limits.priority"])
+		if err != nil {
+			return errors.New("limits.priority must be an integer")
+		}
+
+		if priority < 0 || priority > 32767 {
+			return errors.New("limits.priority must be between 0 an 32767, inclusive")
+		}
+	}
+
+	if d.config["limits.max"] != "" {
+		limitsMax, err := units.ParseBitSizeString(d.config["limits.max"])
+		if err != nil {
+			return errors.New("limits.max must be an integer")
+		}
+
+		limitsMax /= 1000 // Convert to kbps
+		if limitsMax < 1 || limitsMax > 4294967295 {
+			return errors.New("limits.max must be between 1 an 4294967295 bps, inclusive")
+		}
+	}
+
+	if d.config["limits.ingress"] != "" {
+		ingress, err := units.ParseBitSizeString(d.config["limits.ingress"])
+		if err != nil {
+			return errors.New("limits.ingress must be an integer")
+		}
+
+		ingress /= 1000 // Convert to kbps
+		if ingress < 1 || ingress > 4294967295 {
+			return errors.New("limits.ingress must be between 1 an 4294967295 bps, inclusive")
+		}
+	}
+
+	if d.config["limits.egress"] != "" {
+		egress, err := units.ParseBitSizeString(d.config["limits.egress"])
+		if err != nil {
+			return errors.New("limits.egress must be an integer")
+		}
+
+		egress /= 1000 // Convert to kbps
+		if egress < 1 || egress > 4294967295 {
+			return errors.New("limits.egress must be between 1 an 4294967295 bps, inclusive")
+		}
+	}
+
+	if !d.isVirtualNIC() {
+		// The connected option can only be handled properly if acceleration is set to none.
+		if d.config["connected"] != "" {
+			return errors.New("The \"connected\" option requires setting acceleration=none for OVN NICs")
+		}
+
+		// The bus can only be set if we actually have control over the guest device.
+		if d.config["io.bus"] != "" {
+			return errors.New("The \"io.bus\" option requires setting acceleration=none for OVN NICs")
+		}
+	}
+
 	return nil
 }
 
@@ -497,18 +726,15 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader) error {
 // Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
 func (d *nicOVN) checkAddressConflict() error {
 	ourNICIPs := make(map[string]net.IP, 2)
-	ourNICIPs["ipv4.address"] = net.ParseIP(d.config["ipv4.address"])
-	ourNICIPs["ipv6.address"] = net.ParseIP(d.config["ipv6.address"])
+	ourNICIPs["ipv4.address"] = net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+	ourNICIPs["ipv6.address"] = net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
 
 	// Shortcut when no IP needs to be assigned.
 	if ourNICIPs["ipv4.address"] == nil && ourNICIPs["ipv6.address"] == nil {
 		return nil
 	}
 
-	ourNICMAC, _ := net.ParseMAC(d.config["hwaddr"])
-	if ourNICMAC == nil {
-		ourNICMAC, _ = net.ParseMAC(d.volatileGet()["hwaddr"])
-	}
+	ourNICMAC, _ := net.ParseMAC(d.configOrVolatile("hwaddr"))
 
 	// Check if any instance devices use this network.
 	return network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
@@ -517,6 +743,14 @@ func (d *nicOVN) checkAddressConflict() error {
 		sameLogicalInstance := instance.IsSameLogicalInstance(d.inst, &inst)
 		if sameLogicalInstance && d.Name() == nicName {
 			return nil
+		}
+
+		// Our own instance may be mid-update, so check its pending devices rather than the database record.
+		if sameLogicalInstance {
+			nicConfig = d.inst.ExpandedDevices()[nicName]
+			if !network.DeviceUsesNetwork(d.network.Name(), d.network.Type(), nicConfig) {
+				return nil
+			}
 		}
 
 		// Check there isn't another instance with the same DNS name connected to managed network.
@@ -546,7 +780,7 @@ func (d *nicOVN) checkAddressConflict() error {
 			}
 
 			// Parse IPs to avoid being tripped up by presentation differences.
-			devNICIP := net.ParseIP(nicConfig[key])
+			devNICIP := net.ParseIP(nicAddressIP(nicConfig[key]))
 
 			if ourNICIPs[key] != nil && devNICIP != nil && ourNICIPs[key].Equal(devNICIP) {
 				return api.StatusErrorf(http.StatusConflict, "IP address %q already defined on another NIC", devNICIP.String())
@@ -557,9 +791,46 @@ func (d *nicOVN) checkAddressConflict() error {
 	})
 }
 
+// portSharedWithOtherRecord checks if another record of the same logical instance, such as a temporary migration copy, uses this NIC's port.
+func (d *nicOVN) portSharedWithOtherRecord() (bool, error) {
+	instUUID := d.inst.LocalConfig()["volatile.uuid"]
+	if instUUID == "" {
+		return false, nil
+	}
+
+	shared := false
+	err := network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, _ map[string]string) error {
+		if nicName != d.name || inst.Config["volatile.uuid"] != instUUID {
+			return nil
+		}
+
+		if inst.Project == d.inst.Project().Name && inst.Name == d.inst.Name() {
+			return nil
+		}
+
+		shared = true
+
+		return db.ErrInstanceListStop
+	})
+	if err != nil && !errors.Is(err, db.ErrInstanceListStop) {
+		return false, err
+	}
+
+	return shared, nil
+}
+
 // Add is run when a device is added to a non-snapshot instance whether or not the instance is running.
 func (d *nicOVN) Add() error {
-	return d.network.InstanceDevicePortAdd(d.inst.LocalConfig()["volatile.uuid"], d.name, d.config)
+	shared, err := d.portSharedWithOtherRecord()
+	if err != nil {
+		return err
+	}
+
+	if shared {
+		return nil
+	}
+
+	return d.network.InstanceDevicePortAdd(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config))
 }
 
 // PreStartCheck checks the managed parent network is available (if relevant).
@@ -585,7 +856,7 @@ func (d *nicOVN) validateEnvironment() error {
 
 	integrationBridge := d.state.GlobalConfig.NetworkOVNIntegrationBridge()
 
-	if !util.PathExists(fmt.Sprintf("/sys/class/net/%s", integrationBridge)) {
+	if !network.InterfaceExists(integrationBridge) {
 		return fmt.Errorf("OVS integration bridge device %q doesn't exist", integrationBridge)
 	}
 
@@ -607,7 +878,17 @@ func (d *nicOVN) init(inst instance.Instance, s *state.State, name string, conf 
 
 // Start is run when the device is added to a running instance or instance is starting up.
 func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
+	// Ignore detached NICs.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil, nil
+	}
+
 	err := d.validateEnvironment()
+	if err != nil {
+		return nil, err
+	}
+
+	err = nicCheckOCIStaticNetwork(d.inst, d.config)
 	if err != nil {
 		return nil, err
 	}
@@ -615,11 +896,14 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 	reverter := revert.New()
 	defer reverter.Fail()
 
+	// Configure the OVN port with the plain address; CIDR addresses are set inside the OCI container.
+	portConfig := nicNormalizedAddressConfig(d.config)
+
 	saveData := make(map[string]string)
 	saveData["host_name"] = d.config["host_name"]
 
 	// Load uplink network config.
-	uplinkNetworkName := d.network.Config()["network"]
+	uplinkNetworkName := d.network.UplinkName()
 	var uplink *api.Network
 	var uplinkConfig map[string]string
 
@@ -646,7 +930,8 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 	if d.config["nested"] != "" {
 		delete(saveData, "host_name") // Nested NICs don't have a host side interface.
 	} else {
-		if d.config["acceleration"] == "sriov" {
+		switch d.config["acceleration"] {
+		case "sriov":
 			vswitch, err := d.state.OVS()
 			if err != nil {
 				return nil, fmt.Errorf("Failed to connect to OVS: %w", err)
@@ -680,7 +965,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 			}
 
 			// Claim the SR-IOV virtual function (VF) on the parent (PF) and get the PCI information.
-			vfPCIDev, pciIOMMUGroup, err = networkSRIOVSetupVF(d.deviceCommon, vfParent, vfDev, vfID, saveData)
+			vfPCIDev, pciIOMMUGroup, err = networkSRIOVSetupVF(d.deviceCommon, vfParent, vfDev, vfID, saveData, "vfio-pci")
 			if err != nil {
 				network.SRIOVVirtualFunctionMutex.Unlock()
 				return nil, fmt.Errorf("Failed setting up VF: %w", err)
@@ -694,7 +979,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 
 			// Setup the guest network interface.
 			if d.inst.Type() == instancetype.Container {
-				err := networkSRIOVSetupContainerVFNIC(saveData["host_name"], d.config)
+				err := networkSRIOVSetupContainerVFNIC(saveData["host_name"], d.inst.MACPattern(), d.config)
 				if err != nil {
 					return nil, fmt.Errorf("Failed setting up container VF NIC: %w", err)
 				}
@@ -702,7 +987,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 
 			integrationBridgeNICName = vfRepresentor
 			peerName = vfDev
-		} else if d.config["acceleration"] == "vdpa" {
+		case "vdpa":
 			vswitch, err := d.state.OVS()
 			if err != nil {
 				return nil, fmt.Errorf("Failed to connect to OVS: %w", err)
@@ -741,7 +1026,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 			}
 
 			// Claim the SR-IOV virtual function (VF) on the parent (PF) and get the PCI information.
-			vfPCIDev, pciIOMMUGroup, err = networkSRIOVSetupVF(d.deviceCommon, vfParent, vfDev, vfID, saveData)
+			vfPCIDev, pciIOMMUGroup, err = networkSRIOVSetupVF(d.deviceCommon, vfParent, vfDev, vfID, saveData, "vfio-pci")
 			if err != nil {
 				network.SRIOVVirtualFunctionMutex.Unlock()
 				return nil, err
@@ -767,32 +1052,28 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 
 			integrationBridgeNICName = vfRepresentor
 			peerName = vfDev
-		} else {
+		default:
 			// Create veth pair and configure the peer end with custom hwaddr and mtu if supplied.
 			if d.inst.Type() == instancetype.Container {
-				if saveData["host_name"] == "" {
-					saveData["host_name"], err = d.generateHostName("veth", d.config["hwaddr"])
-					if err != nil {
-						return nil, err
-					}
+				err = d.generateAndPersistHostName(saveData, "veth")
+				if err != nil {
+					return nil, err
 				}
 
 				integrationBridgeNICName = saveData["host_name"]
-				peerName, mtu, err = networkCreateVethPair(saveData["host_name"], d.config)
+				peerName, mtu, err = networkCreateVethPair(saveData["host_name"], nil, d.config)
 				if err != nil {
 					return nil, err
 				}
 			} else if d.inst.Type() == instancetype.VM {
-				if saveData["host_name"] == "" {
-					saveData["host_name"], err = d.generateHostName("tap", d.config["hwaddr"])
-					if err != nil {
-						return nil, err
-					}
+				err = d.generateAndPersistHostName(saveData, "tap")
+				if err != nil {
+					return nil, err
 				}
 
 				integrationBridgeNICName = saveData["host_name"]
 				peerName = saveData["host_name"] // VMs use the host_name to link to the TAP FD.
-				mtu, err = networkCreateTap(saveData["host_name"], d.config)
+				mtu, err = networkCreateTap(saveData["host_name"], nil, d.config)
 				if err != nil {
 					return nil, err
 				}
@@ -822,7 +1103,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 		InstanceUUID: d.inst.LocalConfig()["volatile.uuid"],
 		DNSName:      d.inst.Name(),
 		DeviceName:   d.name,
-		DeviceConfig: d.config,
+		DeviceConfig: portConfig,
 		UplinkConfig: uplinkConfig,
 		LastStateIPs: lastStateIPs, // Pass in volatile last state IPs for use with sticky DHCPv4 hint.
 	}, nil)
@@ -848,7 +1129,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 		_ = d.network.InstanceDevicePortStop("", &network.OVNInstanceNICStopOpts{
 			InstanceUUID: d.inst.LocalConfig()["volatile.uuid"],
 			DeviceName:   d.name,
-			DeviceConfig: d.config,
+			DeviceConfig: portConfig,
 		})
 	})
 
@@ -901,43 +1182,57 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 			{Key: "link", Value: peerName},
 		}
 
+		if d.isVirtualNIC() {
+			runConf.NetworkInterface = append(runConf.NetworkInterface, deviceConfig.RunConfigItem{Key: "connected", Value: d.config["connected"]})
+		}
+
 		instType := d.inst.Type()
-		if instType == instancetype.VM {
-			if d.config["acceleration"] == "sriov" {
+		switch instType {
+		case instancetype.VM:
+			runConf.NetworkInterface = append(runConf.NetworkInterface,
+				[]deviceConfig.RunConfigItem{
+					{Key: "devName", Value: d.name},
+					{Key: "mtu", Value: fmt.Sprintf("%d", mtu)},
+				}...)
+			switch d.config["acceleration"] {
+			case "sriov":
 				runConf.NetworkInterface = append(runConf.NetworkInterface,
 					[]deviceConfig.RunConfigItem{
-						{Key: "devName", Value: d.name},
 						{Key: "pciSlotName", Value: vfPCIDev.SlotName},
 						{Key: "pciIOMMUGroup", Value: fmt.Sprintf("%d", pciIOMMUGroup)},
-						{Key: "mtu", Value: fmt.Sprintf("%d", mtu)},
 					}...)
-			} else if d.config["acceleration"] == "vdpa" {
+			case "vdpa":
 				if vDPADevice == nil {
 					return nil, errors.New("vDPA device is nil")
 				}
 
 				runConf.NetworkInterface = append(runConf.NetworkInterface,
 					[]deviceConfig.RunConfigItem{
-						{Key: "devName", Value: d.name},
 						{Key: "pciSlotName", Value: vfPCIDev.SlotName},
 						{Key: "pciIOMMUGroup", Value: fmt.Sprintf("%d", pciIOMMUGroup)},
 						{Key: "maxVQP", Value: fmt.Sprintf("%d", vDPADevice.MaxVQs/2)},
 						{Key: "vDPADevName", Value: vDPADevice.Name},
 						{Key: "vhostVDPAPath", Value: vDPADevice.VhostVDPA.Path},
-						{Key: "mtu", Value: fmt.Sprintf("%d", mtu)},
 					}...)
-			} else {
+			default:
 				runConf.NetworkInterface = append(runConf.NetworkInterface,
 					[]deviceConfig.RunConfigItem{
-						{Key: "devName", Value: d.name},
 						{Key: "hwaddr", Value: d.config["hwaddr"]},
-						{Key: "mtu", Value: fmt.Sprintf("%d", mtu)},
 					}...)
 			}
-		} else if instType == instancetype.Container {
-			runConf.NetworkInterface = append(runConf.NetworkInterface,
+
+		case instancetype.Container:
+			runConf.NetworkInterface = append(
+				runConf.NetworkInterface,
 				deviceConfig.RunConfigItem{Key: "hwaddr", Value: d.config["hwaddr"]},
 			)
+
+			// Apply any static address and gateway configuration for OCI containers.
+			runConf.NetworkInterface = append(runConf.NetworkInterface, nicOCIStaticNetworkConfig(d.inst, d.config)...)
+		}
+
+		if d.config["io.bus"] == "usb" {
+			runConf.UseUSBBus = true
 		}
 	}
 
@@ -979,8 +1274,17 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		}
 	}
 
-	// Apply any changes needed when assigned ACLs change.
-	if d.config["security.acls"] != oldConfig["security.acls"] {
+	// Apply any changes needed when assigned ACLs, filtering, external NAT addresses or nic limit changes.
+	if d.config["security.acls"] != oldConfig["security.acls"] ||
+		d.config["security.mac_filtering"] != oldConfig["security.mac_filtering"] ||
+		d.config["security.ipv4_filtering"] != oldConfig["security.ipv4_filtering"] ||
+		d.config["security.ipv6_filtering"] != oldConfig["security.ipv6_filtering"] ||
+		d.config["ipv4.address.external"] != oldConfig["ipv4.address.external"] ||
+		d.config["ipv6.address.external"] != oldConfig["ipv6.address.external"] ||
+		d.config["limits.ingress"] != oldConfig["limits.ingress"] ||
+		d.config["limits.egress"] != oldConfig["limits.egress"] ||
+		d.config["limits.max"] != oldConfig["limits.max"] ||
+		d.config["limits.priority"] != oldConfig["limits.priority"] {
 		// Work out which ACLs have been removed and remove logical port from those groups.
 		oldACLs := util.SplitNTrimSpace(oldConfig["security.acls"], ",", -1, true)
 		newACLs := util.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)
@@ -1000,7 +1304,7 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		// Setup the logical port with new ACLs if running.
 		if isRunning {
 			// Load uplink network config.
-			uplinkNetworkName := d.network.Config()["network"]
+			uplinkNetworkName := d.network.UplinkName()
 			var uplink *api.Network
 			var uplinkConfig map[string]string
 
@@ -1019,13 +1323,27 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 				uplinkConfig = uplink.Config
 			}
 
+			// Work out which external addresses have been removed or changed.
+			removedExternalIPs := []net.IP{}
+			for _, key := range []string{"ipv4.address.external", "ipv6.address.external"} {
+				if oldConfig[key] == "" || oldConfig[key] == d.config[key] {
+					continue
+				}
+
+				extIP := net.ParseIP(oldConfig[key])
+				if extIP != nil {
+					removedExternalIPs = append(removedExternalIPs, extIP)
+				}
+			}
+
 			// Update OVN logical switch port for instance.
 			_, _, err := d.network.InstanceDevicePortStart(&network.OVNInstanceNICSetupOpts{
-				InstanceUUID: d.inst.LocalConfig()["volatile.uuid"],
-				DNSName:      d.inst.Name(),
-				DeviceName:   d.name,
-				DeviceConfig: d.config,
-				UplinkConfig: uplinkConfig,
+				InstanceUUID:             d.inst.LocalConfig()["volatile.uuid"],
+				DNSName:                  d.inst.Name(),
+				DeviceName:               d.name,
+				DeviceConfig:             nicNormalizedAddressConfig(d.config),
+				UplinkConfig:             uplinkConfig,
+				RemovedExternalAddresses: removedExternalIPs,
 			}, removedACLs)
 			if err != nil {
 				return fmt.Errorf("Failed updating OVN port: %w", err)
@@ -1054,6 +1372,10 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 	err = bgpAddPrefix(&d.deviceCommon, d.network, d.config)
 	if err != nil {
 		return err
+	}
+
+	if isRunning && d.isVirtualNIC() {
+		return d.setNICLink()
 	}
 
 	return nil
@@ -1106,7 +1428,7 @@ func (d *nicOVN) Stop() (*deviceConfig.RunConfig, error) {
 	}
 
 	var ovsExternalOVNPort string
-	if d.config["nested"] == "" {
+	if d.config["nested"] == "" && vswitch != nil {
 		ovsExternalOVNPort, err = vswitch.GetInterfaceAssociatedOVNSwitchPort(context.TODO(), d.config["host_name"])
 		if err != nil {
 			d.logger.Warn("Could not find OVN Switch port associated to OVS interface", logger.Ctx{"interface": d.config["host_name"]})
@@ -1125,7 +1447,7 @@ func (d *nicOVN) Stop() (*deviceConfig.RunConfig, error) {
 	// Do this early on during the stop process to prevent any future error from leaving the OVS port present
 	// as if the instance is being migrated, this can cause port conflicts in OVN if the instance comes up on
 	// another host later.
-	if integrationBridgeNICName != "" {
+	if integrationBridgeNICName != "" && vswitch != nil {
 		integrationBridge := d.state.GlobalConfig.NetworkOVNIntegrationBridge()
 
 		// Detach host-side end of veth pair from OVS integration bridge.
@@ -1136,15 +1458,21 @@ func (d *nicOVN) Stop() (*deviceConfig.RunConfig, error) {
 		}
 	}
 
-	instanceUUID := d.inst.LocalConfig()["volatile.uuid"]
-	err = d.network.InstanceDevicePortStop(ovn.OVNSwitchPort(ovsExternalOVNPort), &network.OVNInstanceNICStopOpts{
-		InstanceUUID: instanceUUID,
-		DeviceName:   d.name,
-		DeviceConfig: d.config,
-	})
-	if err != nil {
-		// Don't fail here as we still want the postStop hook to run to clean up the local veth pair.
-		d.logger.Error("Failed to remove OVN device port", logger.Ctx{"err": err})
+	// The network is nil when the device config failed validation (e.g. network still pending).
+	// Don't fail here either, so that the postStop hook still runs to clean up the local veth pair.
+	if d.network != nil {
+		instanceUUID := d.inst.LocalConfig()["volatile.uuid"]
+		err = d.network.InstanceDevicePortStop(ovn.OVNSwitchPort(ovsExternalOVNPort), &network.OVNInstanceNICStopOpts{
+			InstanceUUID: instanceUUID,
+			DeviceName:   d.name,
+			DeviceConfig: nicNormalizedAddressConfig(d.config),
+		})
+		if err != nil {
+			// Don't fail here as we still want the postStop hook to run to clean up the local veth pair.
+			d.logger.Error("Failed to remove OVN device port", logger.Ctx{"err": err})
+		}
+	} else {
+		d.logger.Error("Skipping OVN device port removal, network could not be loaded", logger.Ctx{"network": d.config["network"]})
 	}
 
 	// Remove BGP announcements.
@@ -1160,17 +1488,24 @@ func (d *nicOVN) Stop() (*deviceConfig.RunConfig, error) {
 func (d *nicOVN) postStop() error {
 	defer func() {
 		_ = d.volatileSet(map[string]string{
-			"host_name":                "",
-			"last_state.hwaddr":        "",
-			"last_state.mtu":           "",
-			"last_state.created":       "",
-			"last_state.vdpa.name":     "",
-			"last_state.vf.parent":     "",
-			"last_state.vf.id":         "",
-			"last_state.vf.hwaddr":     "",
-			"last_state.vf.vlan":       "",
-			"last_state.vf.spoofcheck": "",
-			"last_state.pci.driver":    "",
+			"host_name":                       "",
+			"last_state.hwaddr":               "",
+			"last_state.mtu":                  "",
+			"last_state.created":              "",
+			"last_state.vdpa.name":            "",
+			"last_state.vf.parent":            "",
+			"last_state.vf.id":                "",
+			"last_state.vf.hwaddr":            "",
+			"last_state.vf.vlan":              "",
+			"last_state.vf.spoofcheck":        "",
+			"last_state.pci.driver":           "",
+			"last_state.representor":          "",
+			"last_state.representor.mtu":      "",
+			"last_state.representor.pvid":     "",
+			"last_state.representor.tagged":   "",
+			"last_state.representor.untagged": "",
+			"last_state.representor.up":       "",
+			"last_state.migratable":           "",
 		})
 	}()
 
@@ -1225,7 +1560,7 @@ func (d *nicOVN) postStop() error {
 		if err != nil {
 			return fmt.Errorf("Failed to bring down the host interface %q: %w", d.config["host_name"], err)
 		}
-	} else if d.config["host_name"] != "" && util.PathExists(fmt.Sprintf("/sys/class/net/%s", d.config["host_name"])) {
+	} else if d.config["host_name"] != "" && network.InterfaceExists(d.config["host_name"]) {
 		// Removing host-side end of veth pair will delete the peer end too.
 		err := network.InterfaceRemove(d.config["host_name"])
 		if err != nil {
@@ -1237,7 +1572,21 @@ func (d *nicOVN) postStop() error {
 }
 
 // Remove is run when the device is removed from the instance or the instance is deleted.
-func (d *nicOVN) Remove() error {
+func (d *nicOVN) Remove(cleanupDependencies bool) error {
+	// The network is nil when the device config failed validation (e.g. network still pending).
+	if d.network == nil {
+		return fmt.Errorf("Failed removing OVN port for NIC %q: network %q could not be loaded", d.name, d.config["network"])
+	}
+
+	shared, err := d.portSharedWithOtherRecord()
+	if err != nil {
+		return err
+	}
+
+	if shared {
+		return nil
+	}
+
 	// Check for port groups that will become unused (and need deleting) as this NIC is deleted.
 	securityACLs := util.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)
 	if len(securityACLs) > 0 {
@@ -1247,7 +1596,7 @@ func (d *nicOVN) Remove() error {
 		}
 	}
 
-	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, d.config)
+	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), d.checkAddressConflict() != nil)
 }
 
 // State gets the state of an OVN NIC by querying the OVN Northbound logical switch port record.
@@ -1299,21 +1648,21 @@ func (d *nicOVN) State() (*api.InstanceStateNetwork, error) {
 			d.logger.Warn("Failed getting OVN port device IPs", logger.Ctx{"err": err})
 		}
 	} else {
-		if d.config["ipv4.address"] != "" && d.config["ipv4.address"] != "none" {
+		if !util.IsNoneOrEmpty(d.config["ipv4.address"]) {
 			// Static DHCPv4 allocation present, that is likely to be the NIC's IPv4. So assume that.
 			addresses = append(addresses, api.InstanceStateNetworkAddress{
 				Family:  "inet",
-				Address: d.config["ipv4.address"],
+				Address: nicAddressIP(d.config["ipv4.address"]),
 				Netmask: v4mask,
 				Scope:   "global",
 			})
 		}
 
-		if d.config["ipv6.address"] != "" && d.config["ipv6.address"] != "none" {
+		if !util.IsNoneOrEmpty(d.config["ipv6.address"]) {
 			// Static DHCPv6 allocation present, that is likely to be the NIC's IPv6. So assume that.
 			addresses = append(addresses, api.InstanceStateNetworkAddress{
 				Family:  "inet6",
-				Address: d.config["ipv6.address"],
+				Address: nicAddressIP(d.config["ipv6.address"]),
 				Netmask: v6mask,
 				Scope:   "global",
 			})
@@ -1322,11 +1671,11 @@ func (d *nicOVN) State() (*api.InstanceStateNetwork, error) {
 			// the bridge, the NIC is likely to use its MAC and SLAAC to configure its address.
 			hwAddr, err := net.ParseMAC(d.config["hwaddr"])
 			if err == nil {
-				ip, err := eui64.ParseMAC(v6subnet.IP, hwAddr)
+				eui64IP, err := eui64.ParseMAC(v6subnet.IP, hwAddr)
 				if err == nil {
 					addresses = append(addresses, api.InstanceStateNetworkAddress{
 						Family:  "inet6",
-						Address: ip.String(),
+						Address: eui64IP.String(),
 						Netmask: v6mask,
 						Scope:   "global",
 					})
@@ -1335,40 +1684,46 @@ func (d *nicOVN) State() (*api.InstanceStateNetwork, error) {
 		}
 	}
 
-	// Get MTU of host interface that connects to OVN integration bridge if exists.
-	iface, err := net.InterfaceByName(d.config["host_name"])
-	if err != nil {
-		d.logger.Warn("Failed getting host interface state for MTU", logger.Ctx{"host_name": d.config["host_name"], "err": err})
-	}
-
-	mtu := -1
-	if iface != nil {
-		mtu = iface.MTU
-	}
-
-	// Retrieve the host counters, as we report the values from the instance's point of view,
-	// those counters need to be reversed below.
-	hostCounters, err := resources.GetNetworkCounters(d.config["host_name"])
-	if err != nil {
-		return nil, fmt.Errorf("Failed getting network interface counters: %w", err)
-	}
-
-	network := api.InstanceStateNetwork{
+	n := api.InstanceStateNetwork{
 		Addresses: addresses,
-		Counters: api.InstanceStateNetworkCounters{
+		Hwaddr:    d.config["hwaddr"],
+		State:     "up",
+		Type:      "broadcast",
+	}
+
+	// When not on a nested NIC, fetch some details from the host.
+	if d.config["nested"] == "" {
+		// Get MTU of host interface that connects to OVN integration bridge if exists.
+		// The host interface is gone while the instance stops or migrates, which isn't worth reporting.
+		iface, err := net.InterfaceByName(d.config["host_name"])
+		if err != nil && network.InterfaceExists(d.config["host_name"]) {
+			d.logger.Warn("Failed getting host interface state for MTU", logger.Ctx{"host_name": d.config["host_name"], "err": err})
+		}
+
+		mtu := -1
+		if iface != nil {
+			mtu = iface.MTU
+		}
+
+		// Retrieve the host counters, as we report the values from the instance's point of view,
+		// those counters need to be reversed below.
+		hostCounters, err := resources.GetNetworkCounters(d.config["host_name"])
+		if err != nil {
+			return nil, fmt.Errorf("Failed getting network interface counters: %w", err)
+		}
+
+		n.Counters = api.InstanceStateNetworkCounters{
 			BytesReceived:   hostCounters.BytesSent,
 			BytesSent:       hostCounters.BytesReceived,
 			PacketsReceived: hostCounters.PacketsSent,
 			PacketsSent:     hostCounters.PacketsReceived,
-		},
-		Hwaddr:   d.config["hwaddr"],
-		HostName: d.config["host_name"],
-		Mtu:      mtu,
-		State:    "up",
-		Type:     "broadcast",
+		}
+
+		n.HostName = d.config["host_name"]
+		n.Mtu = mtu
 	}
 
-	return &network, nil
+	return &n, nil
 }
 
 // Register sets up anything needed on startup.
@@ -1379,7 +1734,7 @@ func (d *nicOVN) Register() error {
 	}
 
 	// The NIC's network may be a non-default project, so lookup project and get network's project name.
-	networkProjectName, _, err := project.NetworkProject(d.state.DB.Cluster, d.inst.Project().Name)
+	networkProjectName, _, err := project.NetworkProjectForName(d.state.DB.Cluster, d.inst.Project().Name, d.config["network"])
 	if err != nil {
 		return fmt.Errorf("Failed loading network project name: %w", err)
 	}
@@ -1447,4 +1802,9 @@ func (d *nicOVN) setupHostNIC(hostName string, ovnPortName ovn.OVNSwitchPort) (r
 	reverter.Success()
 
 	return cleanup, err
+}
+
+// isVirtualNIC determines whether the device is non-accelerated.
+func (d *nicOVN) isVirtualNIC() bool {
+	return slices.Contains([]string{"", "none"}, d.config["acceleration"])
 }

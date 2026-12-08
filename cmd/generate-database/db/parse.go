@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/tools/go/packages"
 
-	"github.com/lxc/incus/v6/cmd/generate-database/lex"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/cmd/generate-database/lex"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // FiltersFromStmt parses all filtering statement defined for the given entity. It
@@ -497,7 +497,7 @@ func parseField(f *types.Var, structTag string, kind string, pkgName string) (*F
 
 	typeObj.Code = TypeColumn
 	if config.Get("marshal") == "" {
-		if strings.HasPrefix(typeName, "[]") {
+		if strings.HasPrefix(typeName, "[]") && typeName != "[]uint8" {
 			typeObj.Code = TypeSlice
 		} else if strings.HasPrefix(typeName, "map[") {
 			typeObj.Code = TypeMap
@@ -564,6 +564,8 @@ func parseType(x types.Type, pkgName string) string {
 		return t.Obj().Pkg().Name() + "." + t.Obj().Name()
 	case nil:
 		return ""
+	case *types.Alias:
+		return parseType(t.Underlying(), pkgName)
 	default:
 		return ""
 	}
@@ -578,6 +580,7 @@ func validateFieldConfig(config url.Values) error {
 			"join",
 			"leftjoin",
 			"joinon",
+			"joinas",
 			"omit":
 
 			_, err := exactlyOneValue(tag, values)

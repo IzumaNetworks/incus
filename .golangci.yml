@@ -16,6 +16,8 @@ linters:
         - (*github.com/mdlayher/vsock.Listener).Close
         - os.Remove
         - (*compress/gzip.Writer).Close
+        - (*github.com/fatih/color.Color).Printf
+        - (*github.com/fatih/color.Color).Println
     revive:
       rules:
         - name: exported
@@ -52,6 +54,17 @@ linters:
         - name: empty-lines
         - name: duplicated-imports
         - name: error-return
+    staticcheck:
+      checks:
+        - all
+        - -SA4023 # Hangs and produces false positives as of staticcheck 2026.1 rc.
+        - -ST1000
+        - -ST1003
+        - -ST1005 # Error strings should not be capitalized.
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
   exclusions:
     generated: lax
     rules:
@@ -59,12 +72,25 @@ linters:
           - revive
         source: '^//generate-database:mapper '
       - linters:
-          - staticcheck
-        text: "ST1005:"
+          - revive
+        text: "avoid package names that conflict with Go standard library package names"
+        path: "^internal/io/"
+      - linters:
+          - revive
+          - godot
+        path: "^test/mini-oidc/storage/"
       - linters:
           - godot
         text: "Comment should end in a period"
         source: '^// Example:'
+      - path: internal/util/
+        text: "avoid meaningless package names"
+      - path: internal/server/util/
+        text: "avoid meaningless package names"
+      - path: shared/uefi/guid.go
+        linters:
+          - revive
+        text: '^(var-naming|exported):'
     paths:
       - third_party$
       - builtin$

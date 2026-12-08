@@ -3,6 +3,7 @@ package incus
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,7 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"golang.org/x/oauth2"
 
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // ErrOIDCExpired is returned when the token is expired and we can't retry the request ourselves.
@@ -28,13 +29,19 @@ var ErrOIDCExpired = errors.New("OIDC token expired, please re-try the request")
 
 // setupOIDCClient initializes the OIDC (OpenID Connect) client with given tokens if it hasn't been set up already.
 // It also assigns the protocol's http client to the oidcClient's httpClient.
-func (r *ProtocolIncus) setupOIDCClient(token *oidc.Tokens[*oidc.IDTokenClaims]) {
+func (r *ProtocolIncus) setupOIDCClient(token *oidc.Tokens[*oidc.IDTokenClaims], skipAuthenticate bool) {
 	if r.oidcClient != nil {
 		return
 	}
 
 	r.oidcClient = newOIDCClient(token)
+	r.oidcClient.skipAuthenticate = skipAuthenticate
 	r.oidcClient.httpClient = r.http
+
+	// Route requests to the server through its own transport and everything else (the provider) through the default one.
+	r.oidcClient.oidcTransport.base = r.http.Transport
+	r.oidcClient.oidcTransport.serverHost = r.httpBaseURL.Host
+	r.http.Transport = r.oidcClient.oidcTransport
 }
 
 // GetOIDCTokens returns the current OIDC tokens (if any) from the OIDC client.
@@ -48,17 +55,42 @@ func (r *ProtocolIncus) GetOIDCTokens() *oidc.Tokens[*oidc.IDTokenClaims] {
 	return r.oidcClient.tokens
 }
 
-// oidcTransport is a custom HTTP transport that injects the audience field into requests directed at the device authorization endpoint.
+// oidcTransport is a custom HTTP transport that sends requests to the Incus server through the server-specific transport
+// and requests to the OIDC provider through the default transport, adjusting the form parameters of the device authorization
+// and token endpoint requests.
 type oidcTransport struct {
+	base                        http.RoundTripper
+	serverHost                  string
 	deviceAuthorizationEndpoint string
+	tokenEndpoint               string
 	audience                    string
+	codeVerifier                string
+}
+
+// Transport returns the underlying *http.Transport used for the Incus server.
+func (o *oidcTransport) Transport() *http.Transport {
+	switch t := o.base.(type) {
+	case *http.Transport:
+		return t
+	case HTTPTransporter:
+		return t.Transport()
+	default:
+		return nil
+	}
 }
 
 // RoundTrip is a method of oidcTransport that modifies the request, adds the audience parameter if appropriate, and sends it along.
 func (o *oidcTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	// Don't modify the request if it's not to the device authorization endpoint, or there are no
-	// URL parameters which need to be set.
-	if r.URL.String() != o.deviceAuthorizationEndpoint || len(o.audience) == 0 {
+	// Requests to the Incus server use the server-specific transport.
+	if o.base != nil && r.URL.Host == o.serverHost {
+		return o.base.RoundTrip(r)
+	}
+
+	isDeviceAuthorization := r.URL.String() == o.deviceAuthorizationEndpoint
+	isToken := r.URL.String() == o.tokenEndpoint
+
+	// Don't modify requests to other endpoints.
+	if !isDeviceAuthorization && !isToken {
 		return http.DefaultTransport.RoundTrip(r)
 	}
 
@@ -67,8 +99,19 @@ func (o *oidcTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	if o.audience != "" {
+	if isDeviceAuthorization && o.audience != "" {
 		r.Form.Add("audience", o.audience)
+	}
+
+	if isToken && o.codeVerifier != "" {
+		r.Form.Set("code_verifier", o.codeVerifier)
+	}
+
+	// Drop empty parameters as some providers reject an empty client_secret.
+	for key, values := range r.Form {
+		if strings.Join(values, "") == "" {
+			delete(r.Form, key)
+		}
 	}
 
 	// Update the body with the new URL parameters.
@@ -82,9 +125,10 @@ func (o *oidcTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 var errRefreshAccessToken = errors.New("Failed refreshing access token")
 
 type oidcClient struct {
-	httpClient    *http.Client
-	oidcTransport *oidcTransport
-	tokens        *oidc.Tokens[*oidc.IDTokenClaims]
+	httpClient       *http.Client
+	oidcTransport    *oidcTransport
+	tokens           *oidc.Tokens[*oidc.IDTokenClaims]
+	skipAuthenticate bool
 }
 
 // oidcClient is a structure encapsulating an HTTP client, OIDC transport, and a token for OpenID Connect (OIDC) operations.
@@ -111,6 +155,17 @@ func (o *oidcClient) getAccessToken() string {
 	}
 
 	return o.tokens.AccessToken
+}
+
+// setAuthHeaders sets the authentication headers, including the ID token when the access token is opaque.
+func (o *oidcClient) setAuthHeaders(header http.Header) {
+	token := o.getAccessToken()
+	header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
+
+	// Opaque access tokens can't be verified by the server, so send the ID token alongside.
+	if o.tokens.IDToken != "" && strings.Count(token, ".") != 2 {
+		header.Set("X-Incus-OIDC-idtoken", o.tokens.IDToken)
+	}
 }
 
 // do function executes an HTTP request using the oidcClient's http client, and manages authorization by refreshing or authenticating as needed.
@@ -141,6 +196,10 @@ func (o *oidcClient) do(req *http.Request) (*http.Response, error) {
 	// Refresh the token.
 	err = o.refresh(issuer, clientID, scopes)
 	if err != nil {
+		if o.skipAuthenticate {
+			return nil, fmt.Errorf("Authentication not found or expired: %w", err)
+		}
+
 		err = o.authenticate(issuer, clientID, audience, scopes)
 		if err != nil {
 			return nil, err
@@ -152,8 +211,8 @@ func (o *oidcClient) do(req *http.Request) (*http.Response, error) {
 		return resp, ErrOIDCExpired
 	}
 
-	// Set the new access token in the header.
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", o.tokens.AccessToken))
+	// Set the new tokens in the header.
+	o.setAuthHeaders(req.Header)
 
 	// Reset the request body.
 	if req.GetBody != nil {
@@ -199,14 +258,18 @@ func (o *oidcClient) dial(dialer websocket.Dialer, uri string, req *http.Request
 
 	err = o.refresh(issuer, clientID, scopes)
 	if err != nil {
+		if o.skipAuthenticate {
+			return nil, resp, fmt.Errorf("Authentication not found or expired: %w", err)
+		}
+
 		err = o.authenticate(issuer, clientID, audience, scopes)
 		if err != nil {
 			return nil, resp, err
 		}
 	}
 
-	// Set the new access token in the header.
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", o.tokens.AccessToken))
+	// Set the new tokens in the header.
+	o.setAuthHeaders(req.Header)
 
 	return dialer.Dial(uri, req.Header)
 }
@@ -255,6 +318,8 @@ func (o *oidcClient) refresh(issuer string, clientID string, scopes string) erro
 		return errRefreshAccessToken
 	}
 
+	o.oidcTransport.tokenEndpoint = provider.OAuthConfig().Endpoint.TokenURL
+
 	oauthTokens, err := rp.RefreshTokens[*oidc.IDTokenClaims](context.TODO(), provider, o.tokens.RefreshToken, "", "")
 	if err != nil {
 		return errRefreshAccessToken
@@ -263,6 +328,10 @@ func (o *oidcClient) refresh(issuer string, clientID string, scopes string) erro
 	o.tokens.AccessToken = oauthTokens.AccessToken
 	o.tokens.TokenType = oauthTokens.TokenType
 	o.tokens.Expiry = oauthTokens.Expiry
+
+	if oauthTokens.IDToken != "" {
+		o.tokens.IDToken = oauthTokens.IDToken
+	}
 
 	if oauthTokens.RefreshToken != "" {
 		o.tokens.RefreshToken = oauthTokens.RefreshToken
@@ -275,14 +344,7 @@ func (o *oidcClient) refresh(issuer string, clientID string, scopes string) erro
 // It presents a user code for the end user to input in the device that has web access and waits for them to complete the authentication,
 // subsequently updating the client's tokens upon successful authentication.
 func (o *oidcClient) authenticate(issuer string, clientID string, audience string, scopes string) error {
-	// Store the old transport and restore it in the end.
-	oldTransport := o.httpClient.Transport
 	o.oidcTransport.audience = audience
-	o.httpClient.Transport = o.oidcTransport
-
-	defer func() {
-		o.httpClient.Transport = oldTransport
-	}()
 
 	provider, err := o.getProvider(issuer, clientID, scopes)
 	if err != nil {
@@ -290,13 +352,40 @@ func (o *oidcClient) authenticate(issuer string, clientID string, audience strin
 	}
 
 	o.oidcTransport.deviceAuthorizationEndpoint = provider.GetDeviceAuthorizationEndpoint()
+	if o.oidcTransport.deviceAuthorizationEndpoint == "" {
+		return errors.New("OIDC provider doesn't advertise a device authorization endpoint")
+	}
 
-	resp, err := rp.DeviceAuthorization(context.TODO(), strings.Split(scopes, ","), provider, nil)
+	o.oidcTransport.tokenEndpoint = provider.OAuthConfig().Endpoint.TokenURL
+
+	var authFn httphelper.FormAuthorization
+
+	if provider.IsPKCE() {
+		codeVerifierBytes := make([]byte, 32)
+		_, err = rand.Read(codeVerifierBytes)
+		if err != nil {
+			return err
+		}
+
+		o.oidcTransport.codeVerifier = base64.RawURLEncoding.EncodeToString(codeVerifierBytes)
+
+		authFn = func(form url.Values) {
+			form.Set("code_challenge", oidc.NewSHACodeChallenge(o.oidcTransport.codeVerifier))
+			form.Set("code_challenge_method", "S256")
+		}
+	}
+
+	resp, err := rp.DeviceAuthorization(context.TODO(), strings.Split(scopes, ","), provider, authFn)
 	if err != nil {
 		return err
 	}
 
-	u, _ := url.Parse(resp.VerificationURIComplete)
+	verificationURI := resp.VerificationURIComplete
+	if verificationURI == "" {
+		verificationURI = resp.VerificationURI
+	}
+
+	u, _ := url.Parse(verificationURI)
 
 	fmt.Printf("URL: %s\n", u.String())
 	fmt.Printf("Code: %s\n\n", resp.UserCode)

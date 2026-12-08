@@ -6,20 +6,21 @@ import (
 	"slices"
 	"sync"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/device"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/device"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // instanceDriver describes one instance driver.
@@ -32,7 +33,7 @@ type instanceDriver struct {
 
 	// load and create build an instance of this driver from its database record.
 	load   func(s *state.State, args db.InstanceArgs, p api.Project) (instance.Instance, error)
-	create func(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (instance.Instance, revert.Hook, error)
+	create func(s *state.State, args db.InstanceArgs, p api.Project, partialDeviceValidation bool, op *operations.Operation) (instance.Instance, revert.Hook, error)
 
 	// vsock is true when the driver's guests reach the daemon through the vsock listener.
 	vsock bool
@@ -137,7 +138,7 @@ func load(s *state.State, args db.InstanceArgs, p api.Project) (instance.Instanc
 }
 
 // validDevices validate instance device configs.
-func validDevices(state *state.State, p api.Project, instanceType instancetype.Type, localDevices deviceConfig.Devices, expandedDevices deviceConfig.Devices) error {
+func validDevices(s *state.State, p api.Project, instanceType instancetype.Type, localDevices deviceConfig.Devices, expandedDevices deviceConfig.Devices) error {
 	instConf := &common{
 		dbType:          instanceType,
 		localDevices:    localDevices.Clone(),
@@ -149,18 +150,18 @@ func validDevices(state *state.State, p api.Project, instanceType instancetype.T
 
 	checkDevices := func(devices deviceConfig.Devices, expanded bool) error {
 		// Check each device individually using the device package.
-		for deviceName, deviceConfig := range devices {
+		for deviceName, devConf := range devices {
 			if expanded && slices.Contains(checkedDevices, deviceName) {
 				continue // Don't check the device twice if present in both local and expanded.
 			}
 
-			// Enforce a maximum name length of 64 characters.
-			// This is a safe maximum allowing use for sockets and other filesystem use.
-			if len(deviceName) > 64 {
-				return errors.New("The maximum device name length is 64 characters")
+			// Validate the device name.
+			err := validate.IsDeviceName(deviceName)
+			if err != nil {
+				return fmt.Errorf("Invalid device name %q: %w", deviceName, err)
 			}
 
-			err := device.Validate(instConf, state, deviceName, deviceConfig)
+			err = device.Validate(instConf, s, deviceName, devConf, false)
 			if err != nil {
 				if expanded && errors.Is(err, device.ErrUnsupportedDevType) {
 					// Skip unsupported devices in expanded config.
@@ -200,16 +201,34 @@ func validDevices(state *state.State, p api.Project, instanceType instancetype.T
 		}
 	}
 
+	// Reject device names that would take over the volatile keys of another device.
+	names := []string{}
+	for _, devices := range []deviceConfig.Devices{localDevices, expandedDevices} {
+		for name := range devices {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+
+	for _, name := range names {
+		for _, other := range names {
+			if internalInstance.DeviceVolatileKeyConflict(name, other) {
+				return fmt.Errorf("Device name %q conflicts with the volatile keys of device %q", name, other)
+			}
+		}
+	}
+
 	return nil
 }
 
-func create(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (instance.Instance, revert.Hook, error) {
+func create(s *state.State, args db.InstanceArgs, p api.Project, partialDeviceValidation bool, op *operations.Operation) (instance.Instance, revert.Hook, error) {
 	name, err := DriverName(args.Type, args.Config)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	return instanceDrivers[name].create(s, args, p, op)
+	return instanceDrivers[name].create(s, args, p, partialDeviceValidation, op)
 }
 
 // DriverStatuses returns a map of DriverStatus structs for all instance drivers, keyed by driver name.

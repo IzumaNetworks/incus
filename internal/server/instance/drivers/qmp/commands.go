@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 // ChardevChangeInfo contains information required to change the backend of a chardev.
@@ -137,6 +139,23 @@ type MigrationStatus struct {
 	DirtyLimitRingFullTime         int64   `json:"dirty-limit-ring-full-time"`
 }
 
+// BlockExport contains information about the exported block.
+type BlockExport struct {
+	NodeName string `json:"node-name"`
+	Type     string `json:"type"`
+}
+
+// BlockDirtyInfo contains dirty bitmap information.
+type BlockDirtyInfo struct {
+	Name         string `json:"name"`
+	Count        int    `json:"count"`
+	Granularity  int    `json:"granularity"`
+	Recording    bool   `json:"recording"`
+	Busy         bool   `json:"busy"`
+	Persistent   bool   `json:"persistent"`
+	Inconsistent bool   `json:"inconsistent"`
+}
+
 // QueryCPUs returns a list of CPUs.
 func (m *Monitor) QueryCPUs() ([]CPU, error) {
 	// Prepare the response.
@@ -232,6 +251,35 @@ func (m *Monitor) MachineDefinition() (string, error) {
 	return strings.TrimSuffix(resp.Return, "-machine"), nil
 }
 
+// MemoryConfiguration returns the current QEMU machine memory configuration (current, max, slots).
+func (m *Monitor) MemoryConfiguration() (int64, int64, int64, error) {
+	// Prepare the request.
+	var req struct {
+		Path     string `json:"path"`
+		Property string `json:"property"`
+	}
+
+	req.Path = "/machine"
+	req.Property = "memory"
+
+	// Prepare the response.
+	var resp struct {
+		Return struct {
+			Size    int64 `json:"size"`
+			Slots   int64 `json:"slots"`
+			MaxSize int64 `json:"max-size"`
+		} `json:"return"`
+	}
+
+	// Query the machine.
+	err := m.Run("qom-get", req, &resp)
+	if err != nil {
+		return -1, -1, -1, err
+	}
+
+	return resp.Return.Size, resp.Return.MaxSize, resp.Return.Slots, nil
+}
+
 // SendFile adds a new file descriptor to the QMP fd table associated to name.
 func (m *Monitor) SendFile(name string, file *os.File) error {
 	// Check if disconnected.
@@ -254,6 +302,10 @@ func (m *Monitor) SendFile(name string, file *os.File) error {
 	// Query the status.
 	_, err = m.qmp.runWithFile(reqJSON, file, id)
 	if err != nil {
+		if errors.Is(err, ErrMonitorTimeout) {
+			return err
+		}
+
 		// Confirm the daemon didn't die.
 		errPing := m.ping()
 		if errPing != nil {
@@ -310,6 +362,10 @@ func (m *Monitor) SendFileWithFDSet(name string, file *os.File, readonly bool) (
 
 	ret, err := m.qmp.runWithFile(reqJSON, file, id)
 	if err != nil {
+		if errors.Is(err, ErrMonitorTimeout) {
+			return nil, err
+		}
+
 		// Confirm the daemon didn't die.
 		errPing := m.ping()
 		if errPing != nil {
@@ -410,33 +466,12 @@ func (m *Monitor) MigrateSetParameters(parameters map[string]any) error {
 
 // Migrate starts a migration stream.
 func (m *Monitor) Migrate(name string) error {
-	// Query the status.
+	return m.Run("migrate", migrateChannels(migrateFDAddress(name)), nil)
+}
 
-	type migrateArgsChannel struct {
-		ChannelType string            `json:"channel-type"`
-		Address     map[string]string `json:"addr"`
-	}
-
-	type migrateArgs struct {
-		Channels []migrateArgsChannel `json:"channels"`
-	}
-
-	args := migrateArgs{}
-	args.Channels = []migrateArgsChannel{{
-		ChannelType: "main",
-		Address: map[string]string{
-			"transport": "socket",
-			"type":      "fd",
-			"str":       name,
-		},
-	}}
-
-	err := m.Run("migrate", args, nil)
-	if err != nil {
-		return err
-	}
-
-	return nil
+// MigrateUnix starts a migration to the given unix socket path, QEMU connects once per channel.
+func (m *Monitor) MigrateUnix(path string) error {
+	return m.Run("migrate", migrateChannels(migrateUnixAddress(path)), nil)
 }
 
 // QueryMigrate gets the current migration status.
@@ -456,7 +491,12 @@ func (m *Monitor) QueryMigrate() (*MigrationStatus, error) {
 // MigrateWait waits until migration job reaches the specified status.
 // Returns nil if the migraton job reaches the specified status or an error if the migration job is in the failed
 // status.
-func (m *Monitor) MigrateWait(state string) error {
+func (m *Monitor) MigrateWait(ctx context.Context, state string) error {
+	// Listen for status change events (sent when the "events" migration capability is set),
+	// falling back to polling when they're not available.
+	chEvent, cancel := m.listenForEvent(EventMigration)
+	defer cancel()
+
 	// Wait until it completes or fails.
 	for {
 		// Prepare the response.
@@ -466,8 +506,9 @@ func (m *Monitor) MigrateWait(state string) error {
 			} `json:"return"`
 		}
 
+		// Monitor timeouts are expected during switchover (QEMU main loop busy), keep polling.
 		err := m.Run("query-migrate", nil, &resp)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrMonitorTimeout) {
 			return err
 		}
 
@@ -479,8 +520,28 @@ func (m *Monitor) MigrateWait(state string) error {
 			return nil
 		}
 
-		time.Sleep(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case data := <-chEvent:
+			status, ok := data["status"].(string)
+			if ok {
+				if status == "failed" {
+					return errors.New("Migrate call failed")
+				}
+
+				if status == state {
+					return nil
+				}
+			}
+		case <-time.After(1 * time.Second):
+		}
 	}
+}
+
+// MigrateCancel cancels an ongoing migration.
+func (m *Monitor) MigrateCancel() error {
+	return m.Run("migrate_cancel", nil, nil)
 }
 
 // MigrateContinue continues a migration stream.
@@ -499,34 +560,55 @@ func (m *Monitor) MigrateContinue(fromState string) error {
 	return nil
 }
 
-// MigrateIncoming starts the receiver of a migration stream.
-func (m *Monitor) MigrateIncoming(ctx context.Context, name string) error {
+// migrateChannels builds the channel list used by the migrate commands.
+func migrateChannels(addr map[string]any) any {
 	type migrateArgsChannel struct {
-		ChannelType string            `json:"channel-type"`
-		Address     map[string]string `json:"addr"`
+		ChannelType string         `json:"channel-type"`
+		Address     map[string]any `json:"addr"`
 	}
 
 	type migrateArgs struct {
 		Channels []migrateArgsChannel `json:"channels"`
 	}
 
-	args := migrateArgs{}
-	args.Channels = []migrateArgsChannel{{
-		ChannelType: "main",
-		Address: map[string]string{
-			"transport": "socket",
-			"type":      "fd",
-			"str":       name,
-		},
-	}}
+	return migrateArgs{Channels: []migrateArgsChannel{{ChannelType: "main", Address: addr}}}
+}
 
-	// Query the status.
-	err := m.Run("migrate-incoming", args, nil)
-	if err != nil {
-		return err
+// migrateFDAddress returns the channel address for a file descriptor previously sent through SendFile.
+func migrateFDAddress(name string) map[string]any {
+	return map[string]any{
+		"transport": "socket",
+		"type":      "fd",
+		"str":       name,
 	}
+}
 
-	// Wait until it completes or fails.
+// migrateUnixAddress returns the channel address for a unix socket path, multifd channels all use the same socket.
+func migrateUnixAddress(path string) map[string]any {
+	return map[string]any{
+		"transport": "socket",
+		"type":      "unix",
+		"path":      path,
+	}
+}
+
+// MigrateIncoming starts the receiver of a migration stream on the given file descriptor.
+func (m *Monitor) MigrateIncoming(name string) error {
+	return m.Run("migrate-incoming", migrateChannels(migrateFDAddress(name)), nil)
+}
+
+// MigrateIncomingUnix starts the receiver of a migration stream listening on the given unix socket path.
+func (m *Monitor) MigrateIncomingUnix(path string) error {
+	return m.Run("migrate-incoming", migrateChannels(migrateUnixAddress(path)), nil)
+}
+
+// MigrateIncomingWait waits for the incoming migration to complete or fail.
+func (m *Monitor) MigrateIncomingWait(ctx context.Context) error {
+	// Listen for status change events (sent when the "events" migration capability is set),
+	// falling back to polling when they're not available.
+	chEvent, cancel := m.listenForEvent(EventMigration)
+	defer cancel()
+
 	for {
 		// Prepare the response.
 		var resp struct {
@@ -535,8 +617,9 @@ func (m *Monitor) MigrateIncoming(ctx context.Context, name string) error {
 			} `json:"return"`
 		}
 
+		// Monitor timeouts are expected during switchover (QEMU main loop busy), keep polling.
 		err := m.Run("query-migrate", nil, &resp)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrMonitorTimeout) {
 			return err
 		}
 
@@ -556,7 +639,23 @@ func (m *Monitor) MigrateIncoming(ctx context.Context, name string) error {
 			return err
 		}
 
-		time.Sleep(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			// Query the job one last time before giving up.
+			continue
+		case data := <-chEvent:
+			status, ok := data["status"].(string)
+			if ok {
+				if status == "failed" {
+					return errors.New("Migrate incoming call failed")
+				}
+
+				if status == "completed" {
+					return nil
+				}
+			}
+		case <-time.After(1 * time.Second):
+		}
 	}
 }
 
@@ -603,6 +702,27 @@ func (m *Monitor) GetCPUs() ([]int, error) {
 	}
 
 	return pids, nil
+}
+
+// GetIOThreads returns the IDs of the iothread objects.
+func (m *Monitor) GetIOThreads() ([]string, error) {
+	var resp struct {
+		Return []struct {
+			ID string `json:"id"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-iothreads", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(resp.Return))
+	for _, thread := range resp.Return {
+		ids = append(ids, thread.ID)
+	}
+
+	return ids, nil
 }
 
 // GetMemorySizeBytes returns the current size of the base memory in bytes.
@@ -867,7 +987,7 @@ func (m *Monitor) RemoveDevice(deviceID string) error {
 }
 
 // AddNIC adds a NIC device.
-func (m *Monitor) AddNIC(netDev map[string]any, device map[string]any) error {
+func (m *Monitor) AddNIC(netDev map[string]any, device map[string]any, connected bool) error {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -892,6 +1012,19 @@ func (m *Monitor) AddNIC(netDev map[string]any, device map[string]any) error {
 	err := m.AddDevice(device)
 	if err != nil {
 		return fmt.Errorf("Failed adding NIC device: %w", err)
+	}
+
+	id, ok := device["id"].(string)
+	if !ok {
+		return errors.New("NIC device must have an id")
+	}
+
+	// Set link down if asked to.
+	if !connected {
+		err = m.SetNICLink(id, connected)
+		if err != nil {
+			return fmt.Errorf("Failed setting NIC device link status: %w", err)
+		}
 	}
 
 	reverter.Success()
@@ -929,8 +1062,17 @@ func (m *Monitor) SetAction(actions map[string]string) error {
 
 // Reset VM.
 func (m *Monitor) Reset() error {
+	// Announce that we're triggering a reset so the event handler can distinguish
+	// our deliberate system_reset from a guest-initiated reboot. This must be set
+	// before sending the command, since the RESET event is processed asynchronously
+	// and may otherwise arrive after the startup goroutine has already flipped
+	// the initialized flag.
+	m.ExpectReset()
+
 	err := m.Run("system_reset", nil, nil)
 	if err != nil {
+		m.HandleReset()
+
 		return fmt.Errorf("Failed resetting: %w", err)
 	}
 
@@ -1022,7 +1164,14 @@ func (m *Monitor) AddSecret(id string, secret string) error {
 		"format":   "base64",
 	}
 
-	err := m.Run("object-add", &args, nil)
+	// Keep the secret out of the QMP log, which is served to instance viewers.
+	reqID := m.IncreaseID()
+	request, err := json.Marshal(qmpCommand{ID: reqID, Execute: "object-add", Arguments: &args})
+	if err != nil {
+		return err
+	}
+
+	err = m.RunJSON(request, nil, false, reqID)
 	if err != nil && !strings.Contains(err.Error(), "attempt to add duplicate property") {
 		return fmt.Errorf("Failed adding object: %w", err)
 	}
@@ -1055,45 +1204,73 @@ func (m *Monitor) SEVCapabilities() (AMDSEVCapabilities, error) {
 }
 
 // NBDServerStart starts internal NBD server and returns a connection to it.
-func (m *Monitor) NBDServerStart() (net.Conn, error) {
-	var args struct {
-		Addr struct {
-			Data struct {
-				Path     string `json:"path"`
-				Abstract bool   `json:"abstract"`
-			} `json:"data"`
-			Type string `json:"type"`
-		} `json:"addr"`
-		MaxConnections int `json:"max-connections"`
+func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Conn, error) {
+	// QEMU may have dropped privileges, bind the socket ourselves and pass the FD.
+	err := os.Remove(listenPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("Failed to remove stale socket %q: %w", listenPath, err)
 	}
 
-	// Create abstract unix listener.
-	listener, err := net.Listen("unix", "")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: listenPath, Net: "unix"})
 	if err != nil {
 		return nil, fmt.Errorf("Failed creating unix listener: %w", err)
 	}
 
-	// Get the random address, and then close the listener, and pass the address for use with nbd-server-start.
-	listenAddress := listener.Addr().String()
+	listener.SetUnlinkOnClose(false)
+
+	listenerFile, err := listener.File()
 	_ = listener.Close()
+	if err != nil {
+		return nil, fmt.Errorf("Failed getting listener file descriptor: %w", err)
+	}
 
-	args.Addr.Type = "unix"
-	args.Addr.Data.Path = strings.TrimPrefix(listenAddress, "@")
-	args.Addr.Data.Abstract = true
-	args.MaxConnections = 1
+	defer func() { _ = listenerFile.Close() }()
 
-	err = m.Run("nbd-server-start", args, nil)
+	err = m.SendFile(listenPath, listenerFile)
+	if err != nil {
+		return nil, fmt.Errorf("Failed sending listener file descriptor: %w", err)
+	}
+
+	err = m.nbdServerStart(listenPath, maxConnections)
 	if err != nil {
 		return nil, err
 	}
 
 	// Connect to the NBD server and return the connection.
-	conn, err := net.Dial("unix", listenAddress)
+	conn, err := net.Dial("unix", listenPath)
 	if err != nil {
 		return nil, fmt.Errorf("Failed connecting to NBD server: %w", err)
 	}
 
 	return conn, nil
+}
+
+// NBDUnixServerStart starts an internal NBD server listening on the specified Unix socket.
+func (m *Monitor) NBDUnixServerStart(path string) error {
+	return m.nbdServerStart(path, 1)
+}
+
+// nbdServerStart starts the internal NBD server on a previously sent file descriptor.
+// Clients connect before the exports are ready, so QEMU's 10s handshake limit is turned off.
+func (m *Monitor) nbdServerStart(fdName string, maxConnections int) error {
+	args := map[string]any{
+		"addr": map[string]any{
+			"type": "fd",
+			"data": map[string]any{"str": fdName},
+		},
+		"max-connections":       maxConnections,
+		"handshake-max-seconds": 0,
+	}
+
+	err := m.Run("nbd-server-start", args, nil)
+	if err != nil && strings.Contains(err.Error(), "handshake-max-seconds") {
+		// QEMU versions before 9.2 have no handshake limit.
+		delete(args, "handshake-max-seconds")
+
+		err = m.Run("nbd-server-start", args, nil)
+	}
+
+	return err
 }
 
 // NBDServerStop stops the internal NBD server.
@@ -1106,21 +1283,116 @@ func (m *Monitor) NBDServerStop() error {
 	return nil
 }
 
-// NBDBlockExportAdd exports a writable device via the NBD server.
-func (m *Monitor) NBDBlockExportAdd(deviceNodeName string) error {
+// NBDBlockExportAdd adds a block export to the NBD server. Bitmaps are looked up on
+// bitmapNode, which defaults to the exported node when empty.
+func (m *Monitor) NBDBlockExportAdd(deviceNodeName string, exportName string, writable bool, bitmapNode string, bitmapNames []string) error {
 	var args struct {
 		ID       string `json:"id"`
 		Type     string `json:"type"`
 		NodeName string `json:"node-name"`
+		Name     string `json:"name"`
 		Writable bool   `json:"writable"`
+		Bitmaps  []struct {
+			Node string `json:"node"`
+			Name string `json:"name"`
+		} `json:"bitmaps,omitempty"`
 	}
 
 	args.ID = deviceNodeName
 	args.Type = "nbd"
 	args.NodeName = deviceNodeName
-	args.Writable = true
+	args.Name = exportName
+	args.Writable = writable
+
+	if bitmapNode == "" {
+		bitmapNode = deviceNodeName
+	}
+
+	for _, b := range bitmapNames {
+		args.Bitmaps = append(args.Bitmaps, struct {
+			Node string `json:"node"`
+			Name string `json:"name"`
+		}{
+			Node: bitmapNode,
+			Name: b,
+		})
+	}
 
 	err := m.Run("block-export-add", args, nil)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// QueryBlockExports returns exported blocks.
+func (m *Monitor) QueryBlockExports() ([]BlockExport, error) {
+	var resp struct {
+		Return []BlockExport `json:"return"`
+	}
+
+	err := m.Run("query-block-exports", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	return resp.Return, nil
+}
+
+// QueryNBDBlockExports returns exported blocks of type 'nbd'.
+func (m *Monitor) QueryNBDBlockExports() ([]BlockExport, error) {
+	blocks, err := m.QueryBlockExports()
+	if err != nil {
+		return nil, err
+	}
+
+	result := []BlockExport{}
+	for _, b := range blocks {
+		if b.Type != "nbd" {
+			continue
+		}
+
+		result = append(result, b)
+	}
+
+	return result, nil
+}
+
+// QueryNamedBlockNodes returns block nodes names.
+func (m *Monitor) QueryNamedBlockNodes() ([]string, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	result := []string{}
+	for _, r := range resp.Return {
+		result = append(result, r.NodeName)
+	}
+
+	return result, nil
+}
+
+// ChangeBackingFile changes backing file name for node.
+func (m *Monitor) ChangeBackingFile(deviceNodeName string, imageNodeName string, backingFilename string) error {
+	var args struct {
+		Device      string `json:"device"`
+		NodeName    string `json:"image-node-name"`
+		BackingFile string `json:"backing-file"`
+	}
+
+	args.Device = deviceNodeName
+	args.NodeName = imageNodeName
+	args.BackingFile = backingFilename
+
+	err := m.Run("change-backing-file", args, nil)
 	if err != nil {
 		return err
 	}
@@ -1146,22 +1418,257 @@ func (m *Monitor) BlockDevSnapshot(deviceNodeName string, snapshotNodeName strin
 	return nil
 }
 
-// blockJobWaitReady waits until the specified jobID is ready, errored or missing.
-// Returns nil if the job is ready, otherwise an error.
-func (m *Monitor) blockJobWaitReady(jobID string) error {
+// BlockDevBackupTarget describes a single blockdev-backup action.
+type BlockDevBackupTarget struct {
+	Device string `json:"device"`
+	Target string `json:"target"`
+	Sync   string `json:"sync"`
+	JobID  string `json:"job-id"`
+}
+
+// BlockDevBackupTransaction atomically starts the given blockdev-backup jobs in a single
+// transaction so that all targets share the same point in time.
+func (m *Monitor) BlockDevBackupTransaction(backups []BlockDevBackupTarget) error {
+	type action struct {
+		Type string               `json:"type"`
+		Data BlockDevBackupTarget `json:"data"`
+	}
+
+	actions := make([]action, 0, len(backups))
+	for _, backup := range backups {
+		actions = append(actions, action{
+			Type: "blockdev-backup",
+			Data: backup,
+		})
+	}
+
+	var args struct {
+		Actions []action `json:"actions"`
+	}
+
+	args.Actions = actions
+
+	err := m.Run("transaction", args, nil)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// BlockNodeSize returns the virtual size in bytes of the given block node.
+func (m *Monitor) BlockNodeSize(nodeName string) (int64, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Image    struct {
+				VirtualSize int64 `json:"virtual-size"`
+			} `json:"image"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return 0, err
+	}
+
+	for _, node := range resp.Return {
+		if node.NodeName == nodeName {
+			return node.Image.VirtualSize, nil
+		}
+	}
+
+	return 0, fmt.Errorf("Block node %q not found", nodeName)
+}
+
+// BlockNodeFile describes the file behind a block node.
+type BlockNodeFile struct {
+	VirtualSize int64
+	ClusterSize int64
+	ExtendedL2  bool
+}
+
+// GetBlockNodeFile returns the file details of the given block node.
+func (m *Monitor) GetBlockNodeFile(nodeName string) (*BlockNodeFile, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Image    struct {
+				VirtualSize    int64 `json:"virtual-size"`
+				ClusterSize    int64 `json:"cluster-size"`
+				FormatSpecific struct {
+					Data struct {
+						ExtendedL2 bool `json:"extended-l2"`
+					} `json:"data"`
+				} `json:"format-specific"`
+			} `json:"image"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, node := range resp.Return {
+		if node.NodeName == nodeName {
+			return &BlockNodeFile{VirtualSize: node.Image.VirtualSize, ClusterSize: node.Image.ClusterSize, ExtendedL2: node.Image.FormatSpecific.Data.ExtendedL2}, nil
+		}
+	}
+
+	return nil, fmt.Errorf("Block node %q not found", nodeName)
+}
+
+// BlockNodeDirtyBitmaps returns the dirty bitmaps of the given block node.
+func (m *Monitor) BlockNodeDirtyBitmaps(nodeName string) ([]BlockDirtyInfo, error) {
+	var resp struct {
+		Return []struct {
+			NodeName     string           `json:"node-name"`
+			DirtyBitmaps []BlockDirtyInfo `json:"dirty-bitmaps"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, node := range resp.Return {
+		if node.NodeName == nodeName {
+			return node.DirtyBitmaps, nil
+		}
+	}
+
+	return nil, fmt.Errorf("Block node %q not found", nodeName)
+}
+
+// BlockNodeProtocol represents the protocol node holding the data of a block node.
+type BlockNodeProtocol struct {
+	NodeName string
+	Direct   bool
+	NoFlush  bool
+}
+
+// GetBlockNodeProtocol returns the protocol node under a block node.
+func (m *Monitor) GetBlockNodeProtocol(nodeName string) (*BlockNodeProtocol, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Driver   string `json:"drv"`
+			File     string `json:"file"`
+			Cache    struct {
+				Direct  bool `json:"direct"`
+				NoFlush bool `json:"no-flush"`
+			} `json:"cache"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	file := ""
+	for _, node := range resp.Return {
+		if node.NodeName == nodeName {
+			file = node.File
+			break
+		}
+	}
+
+	if file == "" {
+		return nil, fmt.Errorf("Block node %q not found", nodeName)
+	}
+
+	// Nodes with a backing or non-default options are described as "json:{...}".
+	jsonFile, isJSON := strings.CutPrefix(file, "json:")
+	if isJSON {
+		var desc struct {
+			File struct {
+				Filename string `json:"filename"`
+			} `json:"file"`
+		}
+
+		err = json.Unmarshal([]byte(jsonFile), &desc)
+		if err != nil {
+			return nil, fmt.Errorf("Failed parsing description of block node %q: %w", nodeName, err)
+		}
+
+		file = desc.File.Filename
+	}
+
+	for _, node := range resp.Return {
+		if node.File == file && (node.Driver == "host_device" || node.Driver == "file") {
+			return &BlockNodeProtocol{NodeName: node.NodeName, Direct: node.Cache.Direct, NoFlush: node.Cache.NoFlush}, nil
+		}
+	}
+
+	return nil, fmt.Errorf("Protocol node of block node %q not found", nodeName)
+}
+
+// BlockDevReopen reopens block nodes with new options.
+func (m *Monitor) BlockDevReopen(options []map[string]any) error {
+	var args struct {
+		Options []map[string]any `json:"options"`
+	}
+
+	args.Options = options
+
+	err := m.Run("blockdev-reopen", args, nil)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// blockJobDismiss dismisses a concluded block job.
+func (m *Monitor) blockJobDismiss(jobID string) error {
+	var args struct {
+		ID string `json:"id"`
+	}
+
+	args.ID = jobID
+
+	err := m.Run("job-dismiss", args, nil)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// blockJobWait waits until the specified jobID is ready (when waitReady is true), reached
+// its final state or is missing. Concluded jobs are dismissed and their error, if any, is
+// returned. The returned boolean is true when the job concluded rather than turned ready.
+func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool) (bool, error) {
+	queryDeadline := time.Now().Add(2 * time.Minute)
+
+	// Poll quickly at first, as most jobs settle within milliseconds, then back off to once a second.
+	interval := 10 * time.Millisecond
+
 	for {
 		var resp struct {
 			Return []struct {
 				Device string `json:"device"`
 				Ready  bool   `json:"ready"`
 				Error  string `json:"error"`
+				Status string `json:"status"`
 			} `json:"return"`
 		}
 
 		err := m.Run("query-block-jobs", nil, &resp)
 		if err != nil {
-			return err
+			// Tolerate timeouts for a while as QEMU's main loop may be busy with I/O.
+			if errors.Is(err, ErrMonitorTimeout) && time.Now().Before(queryDeadline) {
+				time.Sleep(time.Second)
+				continue
+			}
+
+			return false, err
 		}
+
+		queryDeadline = time.Now().Add(2 * time.Minute)
 
 		found := false
 		for _, job := range resp.Return {
@@ -1169,48 +1676,78 @@ func (m *Monitor) blockJobWaitReady(jobID string) error {
 				continue
 			}
 
-			if job.Error != "" {
-				return fmt.Errorf("Failed block job: %s", job.Error)
+			if job.Status == "concluded" {
+				err := m.blockJobDismiss(jobID)
+				if err != nil {
+					logger.Warn("Failed dismissing block job", logger.Ctx{"jobID": jobID, "err": err})
+				}
+
+				if job.Error != "" {
+					return true, fmt.Errorf("Failed block job: %s", job.Error)
+				}
+
+				return true, nil
 			}
 
-			if job.Ready {
-				return nil
+			if job.Error != "" {
+				return true, fmt.Errorf("Failed block job: %s", job.Error)
+			}
+
+			if waitReady && job.Ready {
+				return false, nil
 			}
 
 			found = true
 		}
 
-		if !found {
-			return errors.New("Specified block job not found")
+		if !found && !exitOnNotFound {
+			return true, errors.New("Specified block job not found")
+		} else if !found && exitOnNotFound {
+			return true, nil
 		}
 
-		time.Sleep(1 * time.Second)
+		time.Sleep(interval)
+		interval = min(interval*2, time.Second)
 	}
 }
 
 // BlockCommit merges a snapshot device back into its parent device.
-func (m *Monitor) BlockCommit(deviceNodeName string) error {
+func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string) error {
 	var args struct {
-		Device string `json:"device"`
-		JobID  string `json:"job-id"`
+		Device      string `json:"device"`
+		JobID       string `json:"job-id"`
+		Top         string `json:"top-node,omitempty"`
+		Base        string `json:"base-node,omitempty"`
+		AutoDismiss bool   `json:"auto-dismiss"`
 	}
 
 	args.Device = deviceNodeName
 	args.JobID = args.Device
+	args.Top = top
+	args.Base = base
+
+	// Keep failed jobs around so their actual error can be retrieved,
+	// blockJobWait takes care of dismissing them.
+	args.AutoDismiss = false
 
 	err := m.Run("block-commit", args, nil)
 	if err != nil {
 		return err
 	}
 
-	err = m.blockJobWaitReady(args.JobID)
+	// From QEMU doc: If top has no overlays on top of it, or if it is in use by a writer,
+	// the job will not be completed by itself.
+	hasTop := top != deviceNodeName && top != ""
+	concluded, err := m.blockJobWait(args.JobID, !hasTop, hasTop)
 	if err != nil {
 		return err
 	}
 
-	err = m.BlockJobComplete(args.JobID)
-	if err != nil {
-		return err
+	if !concluded {
+		err = m.BlockJobComplete(args.JobID)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1243,7 +1780,7 @@ func (m *Monitor) BlockDevMirror(deviceNodeName string, targetNodeName string) e
 		return err
 	}
 
-	err = m.blockJobWaitReady(args.JobID)
+	_, err = m.blockJobWait(args.JobID, true, false)
 	if err != nil {
 		return err
 	}
@@ -1267,15 +1804,36 @@ func (m *Monitor) BlockJobCancel(deviceNodeName string) error {
 	return nil
 }
 
-// BlockJobComplete completes a block job that is in reader state.
-func (m *Monitor) BlockJobComplete(deviceNodeName string) error {
-	var args struct {
-		Device string `json:"device"`
+// BlockJobCancelWait cancels an ongoing block job and waits until it is gone.
+func (m *Monitor) BlockJobCancelWait(jobID string) error {
+	err := m.BlockJobCancel(jobID)
+	if err != nil {
+		return err
 	}
 
-	args.Device = deviceNodeName
+	_, err = m.blockJobWait(jobID, false, true)
+	if err != nil {
+		return err
+	}
 
-	err := m.Run("block-job-complete", args, nil)
+	return nil
+}
+
+// BlockJobComplete completes a block job that is in ready state.
+func (m *Monitor) BlockJobComplete(deviceNodeName string) error {
+	var args struct {
+		ID string `json:"id"`
+	}
+
+	args.ID = deviceNodeName
+
+	err := m.Run("job-complete", args, nil)
+	if err != nil {
+		return err
+	}
+
+	// Wait for the job to reach its final state and report its result.
+	_, err = m.blockJobWait(args.ID, false, true)
 	if err != nil {
 		return err
 	}
@@ -1284,14 +1842,14 @@ func (m *Monitor) BlockJobComplete(deviceNodeName string) error {
 }
 
 // UpdateBlockSize updates the size of a disk.
-func (m *Monitor) UpdateBlockSize(id string) error {
+func (m *Monitor) UpdateBlockSize(id string, size int64) error {
 	var args struct {
 		NodeName string `json:"node-name"`
 		Size     int64  `json:"size"`
 	}
 
 	args.NodeName = id
-	args.Size = 1
+	args.Size = size
 
 	err := m.Run("block_resize", args, nil)
 	if err != nil {
@@ -1301,8 +1859,24 @@ func (m *Monitor) UpdateBlockSize(id string) error {
 	return nil
 }
 
+// BlockThrottle represents the I/O limits to apply on a disk.
+type BlockThrottle struct {
+	BytesRead  int
+	BytesWrite int
+	IOPsRead   int
+	IOPsWrite  int
+
+	BytesReadBurst  int
+	IOPsReadBurst   int
+	ReadBurstLength int
+
+	BytesWriteBurst  int
+	IOPsWriteBurst   int
+	WriteBurstLength int
+}
+
 // SetBlockThrottle applies an I/O limit on a disk.
-func (m *Monitor) SetBlockThrottle(id string, bytesRead int, bytesWrite int, iopsRead int, iopsWrite int) error {
+func (m *Monitor) SetBlockThrottle(id string, limits BlockThrottle) error {
 	var args struct {
 		ID string `json:"id"`
 
@@ -1312,13 +1886,44 @@ func (m *Monitor) SetBlockThrottle(id string, bytesRead int, bytesWrite int, iop
 		IOPs       int `json:"iops"`
 		IOPsRead   int `json:"iops_rd"`
 		IOPsWrite  int `json:"iops_wr"`
+
+		BytesReadBurst        int `json:"bps_rd_max,omitempty"`
+		BytesReadBurstLength  int `json:"bps_rd_max_length,omitempty"`
+		BytesWriteBurst       int `json:"bps_wr_max,omitempty"`
+		BytesWriteBurstLength int `json:"bps_wr_max_length,omitempty"`
+		IOPsReadBurst         int `json:"iops_rd_max,omitempty"`
+		IOPsReadBurstLength   int `json:"iops_rd_max_length,omitempty"`
+		IOPsWriteBurst        int `json:"iops_wr_max,omitempty"`
+		IOPsWriteBurstLength  int `json:"iops_wr_max_length,omitempty"`
 	}
 
 	args.ID = id
-	args.BytesRead = bytesRead
-	args.BytesWrite = bytesWrite
-	args.IOPsRead = iopsRead
-	args.IOPsWrite = iopsWrite
+	args.BytesRead = limits.BytesRead
+	args.BytesWrite = limits.BytesWrite
+	args.IOPsRead = limits.IOPsRead
+	args.IOPsWrite = limits.IOPsWrite
+
+	args.BytesReadBurst = limits.BytesReadBurst
+	args.BytesWriteBurst = limits.BytesWriteBurst
+	args.IOPsReadBurst = limits.IOPsReadBurst
+	args.IOPsWriteBurst = limits.IOPsWriteBurst
+
+	// The burst length is per-limit in QEMU but per-direction in Incus.
+	if limits.BytesReadBurst > 0 {
+		args.BytesReadBurstLength = limits.ReadBurstLength
+	}
+
+	if limits.IOPsReadBurst > 0 {
+		args.IOPsReadBurstLength = limits.ReadBurstLength
+	}
+
+	if limits.BytesWriteBurst > 0 {
+		args.BytesWriteBurstLength = limits.WriteBurstLength
+	}
+
+	if limits.IOPsWriteBurst > 0 {
+		args.IOPsWriteBurstLength = limits.WriteBurstLength
+	}
 
 	err := m.Run("block_set_io_throttle", args, nil)
 	if err != nil {
@@ -1394,9 +1999,16 @@ func (m *Monitor) RingbufRead(device string) (string, error) {
 
 	var sb strings.Builder
 
-	for {
+	// Stop after a ring buffer's worth, the guest can refill it faster than it's drained.
+	for sb.Len() < ConsoleRingbufSize {
 		err := m.Run("ringbuf-read", args, &readResp)
 		if err != nil {
+			// The device may have been swapped to a socket since the check above, return what was read.
+			var qmpErr *qmpError
+			if errors.As(err, &qmpErr) && strings.HasSuffix(qmpErr.Desc, "is not a ringbuf device") {
+				return sb.String(), ErrNotARingbuf
+			}
+
 			return "", err
 		}
 
@@ -1412,7 +2024,8 @@ func (m *Monitor) RingbufRead(device string) (string, error) {
 
 // ChardevChange changes the backend of a specified chardev. Currently supports the socket and ringbuf backends.
 func (m *Monitor) ChardevChange(device string, info ChardevChangeInfo) error {
-	if info.Type == "socket" {
+	switch info.Type {
+	case "socket":
 		// Share the existing file descriptor with qemu.
 		err := m.SendFile(info.FDName, info.File)
 		if err != nil {
@@ -1451,7 +2064,7 @@ func (m *Monitor) ChardevChange(device string, info ChardevChangeInfo) error {
 		}
 
 		return nil
-	} else if info.Type == "ringbuf" {
+	case "ringbuf":
 		var args struct {
 			ID      string `json:"id"`
 			Backend struct {
@@ -1464,7 +2077,7 @@ func (m *Monitor) ChardevChange(device string, info ChardevChangeInfo) error {
 
 		args.ID = device
 		args.Backend.Type = info.Type
-		args.Backend.Data.Size = 1048576
+		args.Backend.Data.Size = ConsoleRingbufSize
 
 		return m.Run("chardev-change", args, nil)
 	}
@@ -1503,10 +2116,113 @@ func (m *Monitor) DumpGuestMemory(path string, format string) error {
 
 	args.Protocol = "fd:" + path
 	args.Format = format
+	args.Detach = true
 
 	var queryResp struct {
 		Return struct{} `json:"return"`
 	}
 
-	return m.Run("dump-guest-memory", args, &queryResp)
+	err := m.Run("dump-guest-memory", args, &queryResp)
+	if err != nil {
+		return err
+	}
+
+	// Wait for completion.
+	for {
+		var resp struct {
+			Return struct {
+				Status string `json:"status"`
+			} `json:"return"`
+		}
+
+		err := m.Run("query-dump", nil, &resp)
+		if err != nil {
+			return err
+		}
+
+		switch resp.Return.Status {
+		case "completed":
+			return nil
+		case "failed":
+			return errors.New("Guest memory dump failed")
+		}
+
+		time.Sleep(1 * time.Second)
+	}
+}
+
+// SetNICLink sets the link status of the given device.
+func (m *Monitor) SetNICLink(id string, connected bool) error {
+	var args struct {
+		Name string `json:"name"`
+		Up   bool   `json:"up"`
+	}
+
+	args.Name = id
+	args.Up = connected
+	return m.Run("set_link", args, nil)
+}
+
+// QuerySpice checks whether SPICE support is available in QEMU.
+func (m *Monitor) QuerySpice() error {
+	return m.Run("query-spice", nil, nil)
+}
+
+// Query9pDevice checks whether virtio-9p-pci support is available in QEMU.
+func (m *Monitor) Query9pDevice() error {
+	return m.Run("device-list-properties", map[string]string{"typename": "virtio-9p-pci"}, nil)
+}
+
+// QueryVirtioSoundDevice checks whether virtio-sound-pci support is available in QEMU.
+func (m *Monitor) QueryVirtioSoundDevice() error {
+	return m.Run("device-list-properties", map[string]string{"typename": "virtio-sound-pci"}, nil)
+}
+
+// QueryVirtioVGADevice checks whether virtio-vga support is available in QEMU.
+func (m *Monitor) QueryVirtioVGADevice() error {
+	return m.Run("device-list-properties", map[string]string{"typename": "virtio-vga"}, nil)
+}
+
+// AddDirtyBitmap creates a dirty bitmap for a block device.
+func (m *Monitor) AddDirtyBitmap(deviceNames []string, bitmapName string, granularity int, persistent bool, disabled bool) error {
+	actions := []TransactionAction{}
+	for _, d := range deviceNames {
+		data := map[string]any{
+			"node":       d,
+			"name":       bitmapName,
+			"persistent": persistent,
+			"disabled":   disabled,
+		}
+
+		if granularity > 0 {
+			data["granularity"] = granularity
+		}
+
+		actions = append(actions, TransactionAction{Type: "block-dirty-bitmap-add", Data: data})
+	}
+
+	err := m.RunTransaction(actions)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// RemoveDirtyBitmap removes a dirty bitmap for a block device.
+func (m *Monitor) RemoveDirtyBitmap(deviceName string, bitmapName string) error {
+	var args struct {
+		Node string `json:"node"`
+		Name string `json:"name"`
+	}
+
+	args.Node = deviceName
+	args.Name = bitmapName
+
+	err := m.Run("block-dirty-bitmap-remove", args, nil)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }

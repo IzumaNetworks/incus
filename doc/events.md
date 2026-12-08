@@ -13,6 +13,19 @@ Incus Currently supports three event types.
 - `operation`: Shows all ongoing operations from creation to completion (including updates to their state and progress metadata).
 - `lifecycle`: Shows an audit trail for specific actions occurring over Incus.
 
+## Event ordering
+
+Events are delivered to each listener in the order that Incus generated them.
+
+A listener that cannot keep up with the stream is disconnected rather than having events silently skipped. After
+reconnecting, anything being tracked from the event stream should be re-fetched, as the events that occurred while
+disconnected are not resent.
+
+When using the Go client, handlers registered through `AddHandler` are called concurrently and may therefore observe
+events out of order. Use `AddChannel` instead to receive the events on a channel, which delivers them one at a time and
+in the order they arrived, and is closed once the listener ends. Its size argument sets how far behind the reader may
+fall before the listener is dropped.
+
 ## Event structure
 
 ### Example
@@ -77,8 +90,12 @@ type: lifecycle
 | `cluster-group-renamed`                | A cluster group has been renamed.                                     |                                                                                                      |
 | `cluster-group-updated`                | A cluster group has been updated.                                     |                                                                                                      |
 | `cluster-member-added`                 | A new machine has joined the cluster.                                 |                                                                                                      |
+| `cluster-member-evacuated`             | The cluster member has been evacuated.                                |                                                                                                      |
+| `cluster-member-healed`                | The offline cluster member has been evacuated by cluster healing.     |                                                                                                      |
+| `cluster-member-offline`               | The cluster member has been detected as offline by cluster healing.   | `healing_delay`: seconds before the evacuation starts.                                               |
 | `cluster-member-removed`               | The cluster member has been removed from the cluster.                 |                                                                                                      |
 | `cluster-member-renamed`               | The cluster member has been renamed.                                  | `old_name`: the previous name.                                                                       |
+| `cluster-member-restored`              | The evacuated cluster member has been restored.                       |                                                                                                      |
 | `cluster-member-updated`               | The cluster member's configuration been edited.                       |                                                                                                      |
 | `cluster-token-created`                | A join token for adding a cluster member has been created.            |                                                                                                      |
 | `config-updated`                       | The server configuration has changed.                                 |                                                                                                      |
@@ -86,6 +103,8 @@ type: lifecycle
 | `image-alias-deleted`                  | An alias has been deleted for an existing image.                      | `target`: the original instance.                                                                     |
 | `image-alias-renamed`                  | The alias for an existing image has been renamed.                     | `old_name`: the previous name.                                                                       |
 | `image-alias-updated`                  | The configuration for an image alias has changed.                     | `target`: the original instance.                                                                     |
+| `instance-agent-started`               | The instance agent has connected to the host.                         |                                                                                                      |
+| `instance-agent-stopped`               | The instance agent has disconnected from the host.                    |                                                                                                      |
 | `image-created`                        | A new image has been added to the image store.                        | `type`: `container` or `vm`.                                                                         |
 | `image-deleted`                        | The image has been deleted from the image store.                      |                                                                                                      |
 | `image-refreshed`                      | The local image copy has updated to the current source image version. |                                                                                                      |
@@ -112,6 +131,7 @@ type: lifecycle
 | `instance-metadata-template-deleted`   | The image template file for the instance has been deleted.            | `path`: relative file path.                                                                          |
 | `instance-metadata-template-retrieved` | The image template file for the instance has been downloaded.         | `path`: relative file path.                                                                          |
 | `instance-metadata-updated`            | The instance's image metadata has changed.                            |                                                                                                      |
+| `instance-migrated`                    | The instance has been migrated.                                      |                                                                                                      |
 | `instance-paused`                      | The instance has been put in a paused state.                          |                                                                                                      |
 | `instance-ready`                       | The instance is ready.                                                |                                                                                                      |
 | `instance-renamed`                     | The instance has been renamed.                                        | `old_name`: the previous name.                                                                       |
@@ -135,6 +155,10 @@ type: lifecycle
 | `network-forward-created`              | A new network forward has been created.                               |                                                                                                      |
 | `network-forward-deleted`              | The network forward has been deleted.                                 |                                                                                                      |
 | `network-forward-updated`              | The network forward has been updated.                                 |                                                                                                      |
+| `network-load-balancer-created`        | A new network load balancer has been created.                         |                                                                                                      |
+| `network-load-balancer-deleted`        | The network load balancer has been deleted.                           |                                                                                                      |
+| `network-load-balancer-health-changed` | The network load balancer has gone healthy or unhealthy.              | `status`: `healthy` or `unhealthy`. `service_monitors`: list of the backends' service monitor statuses. |
+| `network-load-balancer-updated`        | The network load balancer has been updated.                           |                                                                                                      |
 | `network-peer-created`                 | A new network peer has been created.                                  |                                                                                                      |
 | `network-peer-deleted`                 | The network peer has been deleted.                                    |                                                                                                      |
 | `network-peer-updated`                 | The network peer has been updated.                                    |                                                                                                      |

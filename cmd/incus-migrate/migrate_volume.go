@@ -5,17 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ask"
-	"github.com/lxc/incus/v6/shared/revert"
+	incus "github.com/lxc/incus/v7/client"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ask"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 // VolumeMigration handles the migration logic for an custom volume.
@@ -26,8 +28,8 @@ type VolumeMigration struct {
 	flagRsyncArgs    string
 }
 
-// NewVolumeMigration returns a new VolumeMigration.
-func NewVolumeMigration(ctx context.Context, server incus.InstanceServer, asker ask.Asker, flagRsyncArgs string) Migrator {
+// newVolumeMigration returns a new VolumeMigration.
+func newVolumeMigration(ctx context.Context, server incus.InstanceServer, asker ask.Asker, flagRsyncArgs string) Migrator {
 	return &VolumeMigration{
 		Migration: &Migration{
 			asker:  asker,
@@ -126,7 +128,7 @@ func (m *VolumeMigration) gatherInfo() error {
 		break
 	}
 
-	err = m.askSourcePath("Please provide the path to a disk or filesystem: ")
+	m.sourcePath, err = m.askPath("Please provide the path to a disk or filesystem: ")
 	if err != nil {
 		return err
 	}
@@ -140,6 +142,17 @@ func (m *VolumeMigration) gatherInfo() error {
 		m.customVolumeArgs.ContentType = "filesystem"
 	} else {
 		m.customVolumeArgs.ContentType = "block"
+	}
+
+	if m.migrationType == MigrationTypeVolumeFilesystem {
+		if os.Geteuid() != 0 {
+			return errors.New("This tool must be run as root for filesystem migrations")
+		}
+
+		_, err := exec.LookPath("rsync")
+		if err != nil {
+			return errors.New("Unable to find required command \"rsync\"")
+		}
 	}
 
 	err = m.setSourceFormat()
@@ -231,7 +244,7 @@ func (m *VolumeMigration) render() string {
 		m.sourceFormat,
 	}
 
-	out, err := yaml.Marshal(&data)
+	out, err := yaml.Dump(&data, yaml.WithV2Defaults())
 	if err != nil {
 		return ""
 	}

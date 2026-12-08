@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lxc/incus/v6/internal/server/instance/drivers/cfg"
-	"github.com/lxc/incus/v6/shared/osarch"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/cfg"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
 func TestQemuConfigTemplates(t *testing.T) {
@@ -18,7 +18,13 @@ func TestQemuConfigTemplates(t *testing.T) {
 
 	runTest := func(expected string, sections []cfg.Section) {
 		t.Run(expected, func(t *testing.T) {
-			actual := normalize(qemuStringifyCfgPredictably(sections...).String())
+			sb, err := qemuStringifyCfg(sections...)
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+				return
+			}
+
+			actual := normalize(sb.String())
 			expected = normalize(expected)
 			if actual != expected {
 				t.Errorf("Expected: %s. Got: %s", expected, actual)
@@ -58,6 +64,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			accel = "kvm"
 			gic-version = "max"
 			graphics = "off"
+			memory-backend = "mach-virt.ram"
 			type = "virt"
 			usb = "off"
 
@@ -70,6 +77,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			accel = "kvm"
 			cap-large-decr = "off"
 			graphics = "off"
+			memory-backend = "ppc_spapr.ram"
 			type = "pseries"
 			usb = "off"
 
@@ -81,6 +89,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			[machine]
 			accel = "kvm"
 			graphics = "off"
+			memory-backend = "s390.ram"
 			type = "s390-ccw-virtio"
 			usb = "off"
 
@@ -90,6 +99,23 @@ func TestQemuConfigTemplates(t *testing.T) {
 
 		for _, tc := range testCases {
 			runTest(tc.expected, qemuBase(&tc.opts))
+		}
+	})
+
+	t.Run("qemu_sandbox", func(t *testing.T) {
+		testCases := []struct {
+			expected string
+		}{{
+			`# Syscall filtering
+			[sandbox]
+			elevateprivileges = "allow"
+			enable = "on"
+			obsolete = "deny"
+			resourcecontrol = "deny"
+			spawn = "allow"`,
+		}}
+		for _, tc := range testCases {
+			runTest(tc.expected, qemuSandbox())
 		}
 	})
 
@@ -122,7 +148,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			opts     qemuSerialOpts
 			expected string
 		}{{
-			qemuSerialOpts{qemuDevOpts{"pci", "qemu_pcie0", "00.5", false}, "qemu_serial-chardev", 32},
+			qemuSerialOpts{qemuDevOpts{"pci", "qemu_pcie0", "00.5", false}, "qemu_serial-chardev", 32, true, true},
 			`# Virtual serial bus
 			[device "dev-qemu_serial"]
 			addr = "00.5"
@@ -166,6 +192,49 @@ func TestQemuConfigTemplates(t *testing.T) {
 			chardev = "qemu_spicedir-chardev"
 			driver = "virtserialport"
 			name = "org.spice-space.webdav.0"
+			`,
+		}, {
+			qemuSerialOpts{qemuDevOpts{"pci", "qemu_pcie0", "00.5", false}, "qemu_serial-chardev", 32, false, true},
+			`# Virtual serial bus
+			[device "dev-qemu_serial"]
+			addr = "00.5"
+			bus = "qemu_pcie0"
+			driver = "virtio-serial-pci"
+
+			# Serial identifier
+			[chardev "qemu_serial-chardev"]
+			backend = "ringbuf"
+			size = "32B"
+
+			[device "qemu_serial"]
+			bus = "dev-qemu_serial.0"
+			chardev = "qemu_serial-chardev"
+			driver = "virtserialport"
+			name = "org.linuxcontainers.incus"
+
+			[device "qemu_serial_legacy"]
+			bus = "dev-qemu_serial.0"
+			driver = "virtserialport"
+			name = "org.linuxcontainers.lxd"
+			`,
+		}, {
+			qemuSerialOpts{qemuDevOpts{"pci", "qemu_pcie0", "00.5", false}, "qemu_serial-chardev", 32, false, false},
+			`# Virtual serial bus
+			[device "dev-qemu_serial"]
+			addr = "00.5"
+			bus = "qemu_pcie0"
+			driver = "virtio-serial-pci"
+			max_ports = "1"
+
+			# Serial identifier
+			[chardev "qemu_serial-chardev"]
+			backend = "ringbuf"
+			size = "32B"
+
+			[device "qemu_serial"]
+			bus = "dev-qemu_serial.0"
+			chardev = "qemu_serial-chardev"
+			driver = "virtconsole"
 			`,
 		}}
 		for _, tc := range testCases {
@@ -211,6 +280,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			addr = "00.0"
 			bus = "qemu_pcie1"
 			driver = "virtio-scsi-pci"
+			num_queues = "4"
 			`,
 		}, {
 			qemuDevOpts{"ccw", "qemu_pcie2", "00.2", true},
@@ -218,11 +288,26 @@ func TestQemuConfigTemplates(t *testing.T) {
 			[device "qemu_scsi"]
 			driver = "virtio-scsi-ccw"
 			multifunction = "on"
+			num_queues = "4"
 			`,
 		}}
 		for _, tc := range testCases {
-			runTest(tc.expected, qemuSCSI(&tc.opts))
+			runTest(tc.expected, qemuSCSI(&tc.opts, 4, ""))
 		}
+
+		runTest(`# SCSI controller
+			[device "qemu_scsi"]
+			addr = "00.0"
+			bus = "qemu_pcie1"
+			driver = "virtio-scsi-pci"
+			iothread = "qemu_iothread0"
+			num_queues = "4"
+			`, qemuSCSI(&qemuDevOpts{"pci", "qemu_pcie1", "00.0", false}, 4, "qemu_iothread0"))
+
+		runTest(`# Disk I/O thread
+			[object "qemu_iothread0"]
+			qom-type = "iothread"
+			`, qemuIOThreads(1))
 	})
 
 	t.Run("qemu_balloon", func(t *testing.T) {
@@ -236,6 +321,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			addr = "00.0"
 			bus = "qemu_pcie0"
 			driver = "virtio-balloon-pci"
+			free-page-reporting = "on"
 			multifunction = "on"
 			`,
 		}, {
@@ -243,6 +329,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			`# Balloon driver
 			[device "qemu_balloon"]
 			driver = "virtio-balloon-ccw"
+			free-page-reporting = "on"
 			`,
 		}}
 		for _, tc := range testCases {
@@ -319,7 +406,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			opts     qemuGpuOpts
 			expected string
 		}{{
-			qemuGpuOpts{dev: qemuDevOpts{"pci", "qemu_pcie3", "00.0", true}, architecture: osarch.ARCH_64BIT_INTEL_X86},
+			qemuGpuOpts{dev: qemuDevOpts{"pci", "qemu_pcie3", "00.0", true}, architecture: osarch.ARCH_64BIT_INTEL_X86, virtioVGA: true},
 			`# GPU
 			[device "qemu_gpu"]
 			addr = "00.0"
@@ -418,17 +505,17 @@ func TestQemuConfigTemplates(t *testing.T) {
 			expected string
 		}{{
 			qemuCPUOpts{
-				architecture:        "x86_64",
-				cpuCount:            8,
-				cpuSockets:          1,
-				cpuCores:            4,
-				cpuThreads:          2,
-				cpuNumaNodes:        []uint64{},
-				cpuNumaMapping:      []qemuNumaEntry{},
-				cpuNumaHostNodes:    []uint64{},
-				hugepages:           "",
-				memory:              7629,
-				qemuMemObjectFormat: "repeated",
+				architecture:     osarch.ARCH_64BIT_INTEL_X86,
+				cpuCount:         8,
+				cpuSockets:       1,
+				cpuCores:         4,
+				cpuThreads:       2,
+				cpuNumaNodes:     []uint64{},
+				cpuNumaMapping:   []qemuNumaEntry{},
+				cpuNumaHostNodes: []uint64{},
+				hugepages:        "",
+				memory:           7629,
+				sharedMemory:     true,
 			},
 			`# CPU
 			[smp-opts]
@@ -448,7 +535,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			type = "node"`,
 		}, {
 			qemuCPUOpts{
-				architecture: "x86_64",
+				architecture: osarch.ARCH_64BIT_INTEL_X86,
 				cpuCount:     2,
 				cpuSockets:   1,
 				cpuCores:     2,
@@ -457,10 +544,10 @@ func TestQemuConfigTemplates(t *testing.T) {
 				cpuNumaMapping: []qemuNumaEntry{
 					{node: 20, socket: 21, core: 22, thread: 23},
 				},
-				cpuNumaHostNodes:    []uint64{8, 9, 10},
-				hugepages:           "/hugepages/path",
-				memory:              12000,
-				qemuMemObjectFormat: "indexed",
+				cpuNumaHostNodes: []uint64{8, 9, 10},
+				hugepages:        "/hugepages/path",
+				memory:           12000,
+				sharedMemory:     true,
 			},
 			`# CPU
 			[smp-opts]
@@ -522,7 +609,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			type = "cpu"`,
 		}, {
 			qemuCPUOpts{
-				architecture: "x86_64",
+				architecture: osarch.ARCH_64BIT_INTEL_X86,
 				cpuCount:     2,
 				cpuSockets:   1,
 				cpuCores:     2,
@@ -531,10 +618,10 @@ func TestQemuConfigTemplates(t *testing.T) {
 				cpuNumaMapping: []qemuNumaEntry{
 					{node: 20, socket: 21, core: 22, thread: 23},
 				},
-				cpuNumaHostNodes:    []uint64{8, 9, 10},
-				hugepages:           "",
-				memory:              12000,
-				qemuMemObjectFormat: "indexed",
+				cpuNumaHostNodes: []uint64{8, 9, 10},
+				hugepages:        "",
+				memory:           12000,
+				sharedMemory:     true,
 			},
 			`# CPU
 			[smp-opts]
@@ -547,6 +634,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			host-nodes.0 = "8"
 			policy = "bind"
 			qom-type = "memory-backend-memfd"
+			share = "on"
 			size = "12000M"
 
 			[numa]
@@ -558,6 +646,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			host-nodes.0 = "9"
 			policy = "bind"
 			qom-type = "memory-backend-memfd"
+			share = "on"
 			size = "12000M"
 
 			[numa]
@@ -569,6 +658,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			host-nodes.0 = "10"
 			policy = "bind"
 			qom-type = "memory-backend-memfd"
+			share = "on"
 			size = "12000M"
 
 			[numa]
@@ -584,7 +674,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			type = "cpu"`,
 		}, {
 			qemuCPUOpts{
-				architecture: "x86_64",
+				architecture: osarch.ARCH_64BIT_INTEL_X86,
 				cpuCount:     4,
 				cpuSockets:   1,
 				cpuCores:     4,
@@ -594,10 +684,10 @@ func TestQemuConfigTemplates(t *testing.T) {
 					{node: 11, socket: 12, core: 13, thread: 14},
 					{node: 20, socket: 21, core: 22, thread: 23},
 				},
-				cpuNumaHostNodes:    []uint64{8, 9, 10},
-				hugepages:           "",
-				memory:              12000,
-				qemuMemObjectFormat: "repeated",
+				cpuNumaHostNodes: []uint64{8, 9, 10},
+				hugepages:        "",
+				memory:           12000,
+				sharedMemory:     true,
 			},
 			`# CPU
 			[smp-opts]
@@ -607,9 +697,10 @@ func TestQemuConfigTemplates(t *testing.T) {
 			threads = "1"
 
 			[object "mem0"]
-			host-nodes = "8"
+			host-nodes.0 = "8"
 			policy = "bind"
 			qom-type = "memory-backend-memfd"
+			share = "on"
 			size = "12000M"
 
 			[numa]
@@ -618,9 +709,10 @@ func TestQemuConfigTemplates(t *testing.T) {
 			type = "node"
 
 			[object "mem1"]
-			host-nodes = "9"
+			host-nodes.0 = "9"
 			policy = "bind"
 			qom-type = "memory-backend-memfd"
+			share = "on"
 			size = "12000M"
 
 			[numa]
@@ -629,9 +721,10 @@ func TestQemuConfigTemplates(t *testing.T) {
 			type = "node"
 
 			[object "mem2"]
-			host-nodes = "10"
+			host-nodes.0 = "10"
 			policy = "bind"
 			qom-type = "memory-backend-memfd"
+			share = "on"
 			size = "12000M"
 
 			[numa]
@@ -654,7 +747,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			type = "cpu"`,
 		}, {
 			qemuCPUOpts{
-				architecture: "arm64",
+				architecture: osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN,
 				cpuCount:     4,
 				cpuSockets:   1,
 				cpuCores:     4,
@@ -664,17 +757,77 @@ func TestQemuConfigTemplates(t *testing.T) {
 					{node: 11, socket: 12, core: 13, thread: 14},
 					{node: 20, socket: 21, core: 22, thread: 23},
 				},
-				cpuNumaHostNodes:    []uint64{8, 9, 10},
-				hugepages:           "/hugepages",
-				memory:              12000,
-				qemuMemObjectFormat: "indexed",
+				cpuNumaHostNodes: []uint64{8, 9, 10},
+				hugepages:        "/hugepages",
+				memory:           12000,
+				sharedMemory:     true,
 			},
 			`# CPU
 			[smp-opts]
 			cores = "4"
 			cpus = "4"
 			sockets = "1"
-			threads = "1"`,
+			threads = "1"
+
+			[object "mach-virt.ram"]
+			discard-data = "on"
+			mem-path = "/hugepages"
+			prealloc = "on"
+			qom-type = "memory-backend-file"
+			share = "on"
+			size = "12000M"`,
+		}, {
+			qemuCPUOpts{
+				architecture:     osarch.ARCH_64BIT_INTEL_X86,
+				cpuCount:         8,
+				cpuSockets:       1,
+				cpuCores:         4,
+				cpuThreads:       2,
+				cpuNumaNodes:     []uint64{},
+				cpuNumaMapping:   []qemuNumaEntry{},
+				cpuNumaHostNodes: []uint64{},
+				hugepages:        "",
+				memory:           7629,
+			},
+			`# CPU
+			[smp-opts]
+			cores = "4"
+			cpus = "8"
+			sockets = "1"
+			threads = "2"
+
+			[object "mem0"]
+			qom-type = "memory-backend-ram"
+			size = "7629M"
+
+			[numa]
+			memdev = "mem0"
+			nodeid = "0"
+			type = "node"`,
+		}, {
+			qemuCPUOpts{
+				architecture:    osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN,
+				cpuCount:        2,
+				cpuSockets:      1,
+				cpuCores:        2,
+				cpuThreads:      1,
+				memory:          4096,
+				memoryHostNodes: []int64{0},
+				sharedMemory:    true,
+			},
+			`# CPU
+			[smp-opts]
+			cores = "2"
+			cpus = "2"
+			sockets = "1"
+			threads = "1"
+
+			[object "mach-virt.ram"]
+			host-nodes.0 = "0"
+			policy = "bind"
+			qom-type = "memory-backend-memfd"
+			share = "on"
+			size = "4096M"`,
 		}}
 		for _, tc := range testCases {
 			runTest(tc.expected, qemuCPU(&tc.opts, true))
@@ -692,11 +845,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			backend = "socket"
 			path = "/dev/shm/control-socket"
 			server = "on"
-			wait = "off"
-
-			[mon]
-			chardev = "monitor"
-			mode = "control"`,
+			wait = "off"`,
 		}}
 		for _, tc := range testCases {
 			runTest(tc.expected, qemuControlSocket(&tc.opts))
@@ -722,7 +871,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 			opts     qemuDriveFirmwareOpts
 			expected string
 		}{{
-			qemuDriveFirmwareOpts{"/tmp/ovmf.fd", "/tmp/settings.fd"},
+			qemuDriveFirmwareOpts{"/tmp/ovmf.fd", []int{4, 5}},
 			`# Firmware (read only)
 			[drive]
 			file = "/tmp/ovmf.fd"
@@ -731,12 +880,31 @@ func TestQemuConfigTemplates(t *testing.T) {
 			readonly = "on"
 			unit = "0"
 
+			# Firmware settings file descriptor
+			[add-fd]
+			fd = "4"
+			set = "0"
+
+			# Firmware settings file descriptor
+			[add-fd]
+			fd = "5"
+			set = "0"
+
 			# Firmware settings (writable)
 			[drive]
-			file = "/tmp/settings.fd"
+			file = "/dev/fdset/0"
 			format = "raw"
 			if = "pflash"
 			unit = "1"`,
+		}, {
+			qemuDriveFirmwareOpts{"/tmp/ovmf.amdsev.fd", nil},
+			`# Firmware (read only)
+			[drive]
+			file = "/tmp/ovmf.amdsev.fd"
+			format = "raw"
+			if = "pflash"
+			readonly = "on"
+			unit = "0"`,
 		}}
 		for _, tc := range testCases {
 			runTest(tc.expected, qemuDriveFirmware(&tc.opts))
@@ -940,6 +1108,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				dev:         qemuDevOpts{"pci", "qemu_pcie1", "00.0", false},
 				devName:     "physical-pci-name",
 				pciSlotName: "host-slot",
+				firmware:    true,
 			},
 			`# PCI card ("physical-pci-name" device)
 			[device "dev-incus_physical-pci-name"]
@@ -952,6 +1121,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				dev:         qemuDevOpts{"ccw", "qemu_pcie2", "00.2", true},
 				devName:     "physical-ccw-name",
 				pciSlotName: "host-slot-ccw",
+				firmware:    true,
 			},
 			`# PCI card ("physical-ccw-name" device)
 			[device "dev-incus_physical-ccw-name"]
@@ -1006,6 +1176,20 @@ func TestQemuConfigTemplates(t *testing.T) {
 			driver = "vfio-pci"
 			multifunction = "on"
 			sysfsdev = "/sys/bus/mdev/devices/vgpu-dev"`,
+		}, {
+			qemuGPUDevPhysicalOpts{
+				dev:         qemuDevOpts{"pci", "qemu_pcie1", "00.0", false},
+				devName:     "gpu-name",
+				pciSlotName: "gpu-slot",
+				clique:      "3",
+			},
+			`# GPU card ("gpu-name" device)
+			[device "dev-incus_gpu-name"]
+			addr = "00.0"
+			bus = "qemu_pcie1"
+			driver = "vfio-pci"
+			host = "gpu-slot"
+			x-nv-gpudirect-clique = "3"`,
 		}}
 		for _, tc := range testCases {
 			runTest(tc.expected, qemuGPUDevPhysical(&tc.opts))
@@ -1022,6 +1206,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				devAddr:       "00.0",
 				multifunction: true,
 				ports:         3,
+				spice:         true,
 			},
 			`# USB controller
 			[device "qemu_usb"]
@@ -1055,6 +1240,22 @@ func TestQemuConfigTemplates(t *testing.T) {
 			[device "qemu_spice-usb3"]
 			chardev = "qemu_spice-usb-chardev3"
 			driver = "usb-redir"`,
+		}, {
+			qemuUSBOpts{
+				devBus:        "qemu_pcie1",
+				devAddr:       "00.0",
+				multifunction: true,
+				ports:         3,
+				spice:         false,
+			},
+			`# USB controller
+			[device "qemu_usb"]
+			addr = "00.0"
+			bus = "qemu_pcie1"
+			driver = "qemu-xhci"
+			multifunction = "on"
+			p2 = "3"
+			p3 = "3"`,
 		}}
 		for _, tc := range testCases {
 			runTest(tc.expected, qemuUSB(&tc.opts))
@@ -1530,7 +1731,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				key3 = "value3"`,
 		}}
 		for _, tc := range testCases {
-			overridden, err := qemuRawCfgOverride(tc.cfg, tc.overrides)
+			overridden, err := qemuRawCfgOverride(tc.cfg, tc.overrides, false, false)
 			if err != nil {
 				t.Error(err)
 			}

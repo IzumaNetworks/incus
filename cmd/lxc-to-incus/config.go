@@ -8,8 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var checkedKeys = []string{
@@ -22,6 +23,7 @@ var checkedKeys = []string{
 	"lxc.autodev",
 	"lxc.cap.drop",
 	"lxc.environment",
+	"lxc.environment.runtime",
 	"lxc.haltsignal",
 	"lxc.id_map",
 	"lxc.idmap",
@@ -130,7 +132,7 @@ func parseConfig(path string) ([]string, error) {
 		return nil, err
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnError(file.Close, "Failed to close file")
 
 	var config []string
 
@@ -198,8 +200,6 @@ func parseConfig(path string) ([]string, error) {
 				return nil, err
 			}
 
-			defer func() { _ = file.Close() }()
-
 			sc := bufio.NewScanner(file)
 			for sc.Scan() {
 				text := strings.TrimSpace(sc.Text())
@@ -208,6 +208,8 @@ func parseConfig(path string) ([]string, error) {
 					config = append(config, fmt.Sprintf("lxc.mount.entry = %s", text))
 				}
 			}
+
+			_ = file.Close()
 
 			continue
 

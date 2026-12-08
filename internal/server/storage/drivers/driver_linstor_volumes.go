@@ -14,26 +14,26 @@ import (
 	linstorClient "github.com/LINBIT/golinstor/client"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // FillVolumeConfig populate volume with default config.
 func (d *linstor) FillVolumeConfig(vol Volume) error {
 	// Copy volume.* configuration options from pool.
-	// Exclude 'block.filesystem' and 'block.mount_options'
-	// as this ones are handled below in this function and depends from volume type.
-	err := d.fillVolumeConfig(&vol, "block.filesystem", "block.mount_options")
+	// Exclude 'block.filesystem', 'block.mount_options', and 'block.create_options'
+	// as these are handled below in this function and depend on the volume type.
+	err := d.fillVolumeConfig(&vol, "block.filesystem", "block.mount_options", "block.create_options")
 	if err != nil {
 		return err
 	}
@@ -62,6 +62,11 @@ func (d *linstor) FillVolumeConfig(vol Volume) error {
 			// Unchangeable volume property: Set unconditionally.
 			vol.config["block.mount_options"] = "discard"
 		}
+
+		// Inherit filesystem creation options from pool if not set.
+		if vol.config["block.create_options"] == "" {
+			vol.config["block.create_options"] = d.config["volume.block.create_options"]
+		}
 	}
 
 	return nil
@@ -87,6 +92,15 @@ func (d *linstor) commonVolumeRules() map[string]func(value string) error {
 		//  default: same as `volume.block.mount_options`
 		//  shortdesc: Mount options for block-backed file system volumes
 		"block.mount_options": validate.IsAny,
+
+		// gendoc:generate(entity=storage_volume_linstor, group=common, key=block.create_options)
+		//
+		// ---
+		//  type: string
+		//  condition: block-based volume with content type `filesystem`
+		//  default: same as `volume.block.create_options`
+		//  shortdesc: Additional options to pass to the file system creation tool when formatting the volume
+		"block.create_options": validate.IsAny,
 
 		// gendoc:generate(entity=storage_volume_linstor, group=common, key=drbd.on_no_quorum)
 		//
@@ -185,7 +199,7 @@ func (d *linstor) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: Size/quota of the storage volume
 
 	// gendoc:generate(entity=storage_volume_linstor, group=common, key=snapshots.expiry)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -193,7 +207,7 @@ func (d *linstor) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: {{snapshot_expiry_format}}
 
 	// gendoc:generate(entity=storage_volume_linstor, group=common, key=snapshots.expiry.manual)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -216,6 +230,13 @@ func (d *linstor) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  default: same as `volume.snapshot.schedule`
 	//  shortdesc: {{snapshot_schedule_format}}
 
+	// gendoc:generate(entity=storage_volume_linstor, group=common, key=linstor.raw.*)
+	//
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Extra LINSTOR properties to set. For example, `BCache/PoolName` is encoded as `linstor.raw.BCache/PoolName`.
+
 	commonRules := d.commonVolumeRules()
 
 	// Disallow block.* settings for regular custom block volumes. These settings only make sense
@@ -227,7 +248,7 @@ func (d *linstor) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 		delete(commonRules, "block.mount_options")
 	}
 
-	return d.validateVolume(vol, commonRules, removeUnknownKeys)
+	return d.validateVolume(vol, commonRules, removeUnknownKeys, LinstorRawConfigKeyPrefix)
 }
 
 // CreateVolume creates an empty volume and can optionally fill it by executing the supplied
@@ -239,6 +260,12 @@ func (d *linstor) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 	defer rev.Fail()
 
 	linstor, err := d.state.Linstor()
+	if err != nil {
+		return err
+	}
+
+	// A leftover definition would make every later lookup ambiguous.
+	err = d.checkVolumeAbsent(vol)
 	if err != nil {
 		return err
 	}
@@ -259,6 +286,11 @@ func (d *linstor) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 		return fmt.Errorf("Unable to parse volume size: %w", err)
 	}
 
+	requiredBytes, err = d.roundVolumeBlockSizeBytes(vol, requiredBytes)
+	if err != nil {
+		return err
+	}
+
 	requiredKiB := requiredBytes / 1024
 	resourceDefinitionName := d.generateUUIDWithPrefix()
 
@@ -273,26 +305,61 @@ func (d *linstor) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 			return fmt.Errorf("Unable to parse volume size: %w", err)
 		}
 
+		requiredBytes, err = d.roundVolumeBlockSizeBytes(fsVol, requiredBytes)
+		if err != nil {
+			return err
+		}
+
 		requiredKiB := requiredBytes / 1024
 
 		volumeSizes = append(volumeSizes, requiredKiB)
 	}
 
-	// Spawn resource.
+	// Spawn the resource definitions without deploying them so properties can still be set.
 	err = linstor.Client.ResourceGroups.Spawn(context.TODO(), d.config[LinstorResourceGroupNameConfigKey], linstorClient.ResourceGroupSpawn{
 		ResourceDefinitionName: resourceDefinitionName,
 		VolumeSizes:            volumeSizes,
+		DefinitionsOnly:        true,
 	})
 	if err != nil {
 		return fmt.Errorf("Unable to spawn from resource group: %w", err)
 	}
 
 	l.Debug("Spawned a new Linstor resource definition for volume", logger.Ctx{"resourceDefinitionName": resourceDefinitionName})
-	rev.Add(func() { _ = d.DeleteVolume(vol, op) })
 
-	err = d.setResourceDefinitionProperties(vol, resourceDefinitionName)
+	// Delete by name as the volume can't be looked up until its properties are set.
+	rev.Add(func() { _ = linstor.Client.ResourceDefinitions.Delete(context.TODO(), resourceDefinitionName) })
+	rev.Add(func() {
+		logger.WarnOnError(func() error { return d.DeleteVolume(vol, op) }, "Failed to clean up volume")
+	})
+
+	props, err := d.resourceDefinitionProperties(vol)
 	if err != nil {
 		return err
+	}
+
+	// Mark image volumes as still unpacking so other cluster members don't use them as a clone
+	// source before the fill below completes. Set atomically with the identity properties.
+	if vol.volType == VolumeTypeImage {
+		props[LinstorAuxUnpacking] = "true"
+	}
+
+	err = linstor.Client.ResourceDefinitions.Modify(context.TODO(), resourceDefinitionName, linstorClient.GenericPropsModify{
+		OverrideProps: props,
+	})
+	if err != nil {
+		return fmt.Errorf("Could not set properties on resource definition: %w", err)
+	}
+
+	err = d.setResourceDefinitionExactSize(resourceDefinitionName)
+	if err != nil {
+		return err
+	}
+
+	// Deploy the resource.
+	err = linstor.Client.Resources.Autoplace(context.TODO(), resourceDefinitionName, linstorClient.AutoPlaceRequest{})
+	if err != nil {
+		return fmt.Errorf("Unable to deploy resource: %w", err)
 	}
 
 	// Setup the filesystem.
@@ -303,8 +370,9 @@ func (d *linstor) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 		}
 
 		volFilesystem := vol.ConfigBlockFilesystem()
+		volCreateOptions := vol.ExpandedConfig("block.create_options")
 
-		_, err = makeFSType(devPath, volFilesystem, nil)
+		_, err = makeFSType(devPath, volFilesystem, &mkfsOptions{ExtraArgs: volCreateOptions})
 		if err != nil {
 			return err
 		}
@@ -321,7 +389,8 @@ func (d *linstor) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 		}
 
 		fsVolFilesystem := fsVol.ConfigBlockFilesystem()
-		_, err = makeFSType(fsVolDevPath, fsVolFilesystem, nil)
+		fsVolCreateOptions := fsVol.ExpandedConfig("block.create_options")
+		_, err = makeFSType(fsVolDevPath, fsVolFilesystem, &mkfsOptions{ExtraArgs: fsVolCreateOptions})
 
 		l.Debug("Created filesystem on the associated filesystem volume", logger.Ctx{"fsVolDevPath": fsVolDevPath, "fsVolFilesystem": fsVolFilesystem})
 		if err != nil {
@@ -385,7 +454,17 @@ func (d *linstor) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 		return nil
 	}, op)
 	if err != nil {
-		return nil
+		return err
+	}
+
+	// The image volume is now fully unpacked and can be used as a clone source.
+	if vol.volType == VolumeTypeImage {
+		err = linstor.Client.ResourceDefinitions.Modify(context.TODO(), resourceDefinitionName, linstorClient.GenericPropsModify{
+			DeleteProps: []string{LinstorAuxUnpacking},
+		})
+		if err != nil {
+			return fmt.Errorf("Could not clear the unpacking property on resource definition: %w", err)
+		}
 	}
 
 	rev.Success()
@@ -418,34 +497,26 @@ func (d *linstor) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots 
 		}
 
 		if len(srcSnapshots) > 0 {
-			l.Debug("Snapshots copying required. Falling back to generic copy implementation")
-			// Ensure the mount path for ISO volumes is created when using the generic
-			// copy implementation. This is needed because genericVFSCopyVolume treats
-			// ISO volumes like filesystem volumes when performing the copy. This implies
-			// that the mount path for the volume must exist before the copying starts.
-			if srcVol.contentType == ContentTypeISO {
-				err := srcVol.EnsureMountPath(false)
-				if err != nil {
-					return err
-				}
-
-				rev.Add(func() { _ = os.Remove(vol.MountPath()) })
-			}
-
-			// TODO: support optimized copying with snapshots
-			return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, false, allowInconsistent, op)
+			return errors.New("Linstor doesn't currently support copying volumes with their snapshots")
 		}
 	}
 
 	// For VM volumes, the associated filesystem volume is already cloned with the main block
 	// volume, since they share the same resource definition.
 	if vol.volType != VolumeTypeVM || vol.contentType != ContentTypeFS {
-		err := d.copyVolume(vol, srcVol)
+		err := d.checkVolumeAbsent(vol)
 		if err != nil {
 			return err
 		}
 
-		rev.Add(func() { _ = d.DeleteVolume(vol, op) })
+		err = d.copyVolume(vol, srcVol)
+		if err != nil {
+			return err
+		}
+
+		rev.Add(func() {
+			logger.WarnOnError(func() error { return d.DeleteVolume(vol, op) }, "Failed to clean up volume")
+		})
 	}
 
 	if vol.contentType == ContentTypeFS {
@@ -509,26 +580,18 @@ func (d *linstor) DeleteVolume(vol Volume, op *operations.Operation) error {
 	l := d.logger.AddContext(logger.Ctx{"volume": vol.Name()})
 	l.Debug("Deleting Linstor volume")
 
-	linstor, err := d.state.Linstor()
-	if err != nil {
-		return err
-	}
-
-	// Test if the volume exists.
-	volumeExists, err := d.HasVolume(vol)
+	// Delete every matching resource definition, a failed create can leave more than one behind.
+	resourceDefinitions, err := d.getVolumeResourceDefinitions(vol, false)
 	if err != nil {
 		return fmt.Errorf("Unable to check if volume exists: %w", err)
 	}
 
-	if !volumeExists {
+	if len(resourceDefinitions) == 0 {
 		l.Warn("Resource definition does not exist")
-	} else {
-		resourceDefinition, err := d.getResourceDefinition(vol, false)
-		if err != nil {
-			return err
-		}
+	}
 
-		err = linstor.Client.ResourceDefinitions.Delete(context.TODO(), resourceDefinition.Name)
+	for _, resourceDefinition := range resourceDefinitions {
+		err = d.deleteResourceDefinition(resourceDefinition.Name)
 		if err != nil {
 			return fmt.Errorf("Unable to delete the resource definition: %w", err)
 		}
@@ -576,16 +639,12 @@ func (d *linstor) HasVolume(vol Volume) (bool, error) {
 		return d.snapshotExists(parentVol, vol)
 	}
 
-	_, err := d.getResourceDefinition(vol, false)
+	resourceDefinitions, err := d.getVolumeResourceDefinitions(vol, false)
 	if err != nil {
-		if errors.Is(err, errResourceDefinitionNotFound) {
-			return false, nil
-		}
-
 		return false, err
 	}
 
-	return true, nil
+	return len(resourceDefinitions) > 0, nil
 }
 
 // GetVolumeDiskPath returns the location of a root disk block device.
@@ -658,6 +717,25 @@ func (d *linstor) ListVolumes() ([]Volume, error) {
 	return volumes, nil
 }
 
+// ActivateTask allows running a function while the volume is active (but not mounted).
+func (d *linstor) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+	// Prevent concurrent mounting actions.
+	unlock, err := vol.MountLock()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	volDevPath, err := d.getLinstorDevPath(vol)
+	if err != nil {
+		return err
+	}
+
+	// Run the task.
+	return task(volDevPath, op)
+}
+
 // MountVolume mounts a volume and increments ref counter. Please call UnmountVolume() when done with the volume.
 func (d *linstor) MountVolume(vol Volume, op *operations.Operation) error {
 	l := d.logger.AddContext(logger.Ctx{"volume": vol.Name()})
@@ -684,7 +762,14 @@ func (d *linstor) MountVolume(vol Volume, op *operations.Operation) error {
 		mountPath := vol.MountPath()
 		l.Debug("Content type FS", logger.Ctx{"mountPath": mountPath})
 		if !linux.IsMountPoint(mountPath) {
-			err := vol.EnsureMountPath(false)
+			// The DRBD device may have persisted on this node while another node was
+			// writing to the volume, leaving stale data in the kernel buffer cache.
+			err := flushBlockDeviceCache(volDevPath)
+			if err != nil {
+				return err
+			}
+
+			err = vol.EnsureMountPath(false)
 			if err != nil {
 				return err
 			}
@@ -696,6 +781,11 @@ func (d *linstor) MountVolume(vol Volume, op *operations.Operation) error {
 				if err != nil {
 					return fmt.Errorf("Failed probing filesystem: %w", err)
 				}
+			}
+
+			// VM config volumes are small and unmounted while stopped, so repair them when needed.
+			if vol.volType == VolumeTypeVM {
+				fsckIfErrors(volDevPath, fsType)
 			}
 
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
@@ -711,6 +801,14 @@ func (d *linstor) MountVolume(vol Volume, op *operations.Operation) error {
 
 	case ContentTypeBlock:
 		l.Debug("Content type Block")
+		// Flush any stale buffer cache unless the volume is already in use locally.
+		if !vol.MountInUse() {
+			err := flushBlockDeviceCache(volDevPath)
+			if err != nil {
+				return err
+			}
+		}
+
 		// For VMs, mount the filesystem volume.
 		if vol.IsVMBlock() {
 			fsVol := vol.NewVMBlockFilesystemVolume()
@@ -751,7 +849,7 @@ func (d *linstor) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Op
 			return false, ErrInUse
 		}
 
-		err = TryUnmount(mountPath, unix.MNT_DETACH)
+		err = TryUnmount(mountPath, 0)
 		if err != nil {
 			return false, err
 		}
@@ -815,19 +913,17 @@ func (d *linstor) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation)
 	sourcePath := GetVolumeMountPath(d.name, snapVol.volType, parentName)
 
 	if linux.IsMountPoint(sourcePath) {
-		// Attempt to sync and freeze filesystem, but do not error if not able to freeze (as filesystem
-		// could still be busy), as LINSTOR does not have any notion of the filesystem and therefore can't
-		// guarantee the consistently of the filesystem on a snapshot. This is costly but tries to ensure
-		// that all cached data has been committed to the underlying DRBD device. If we don't then the
-		// LINSTOR snapshot can be inconsistent or, in the worst case, empty.
-		unfreezeFS, err := d.filesystemFreeze(sourcePath)
-		if err == nil {
-			defer func() { _ = unfreezeFS() }()
+		// The filesystem is deliberately not frozen. A userspace freeze held across a LINSTOR
+		// snapshot leaves the DRBD device frozen even once the filesystem has been thawed, so the
+		// volume can never be mounted again ("Can't mount, blockdev is frozen").
+		err := linux.SyncFS(sourcePath)
+		if err != nil {
+			d.logger.Warn("Failed syncing filesystem before snapshot", logger.Ctx{"path": sourcePath, "err": err})
 		}
 	}
 
 	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
+	err := CreateParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
 	if err != nil {
 		return err
 	}
@@ -895,22 +991,8 @@ func (d *linstor) DeleteVolumeSnapshot(snapVol Volume, op *operations.Operation)
 	return nil
 }
 
-// RestoreVolume restores a volume from a snapshot.
-func (d *linstor) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
-	ourUnmount, err := d.UnmountVolume(vol, false, op)
-	if err != nil {
-		return err
-	}
-
-	if ourUnmount {
-		defer func() { _ = d.MountVolume(vol, op) }()
-	}
-
-	snapVol, err := vol.NewSnapshot(snapshotName)
-	if err != nil {
-		return err
-	}
-
+// CanRestoreVolume checks whether a volume snapshot can be restored.
+func (d *linstor) CanRestoreVolume(vol Volume, snapshotName string) error {
 	resourceDefinition, err := d.getResourceDefinition(vol, false)
 	if err != nil {
 		return err
@@ -960,6 +1042,30 @@ func (d *linstor) RestoreVolume(vol Volume, snapshotName string, op *operations.
 		return err
 	}
 
+	return nil
+}
+
+// RestoreVolume restores a volume from a snapshot.
+func (d *linstor) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
+	ourUnmount, err := d.UnmountVolume(vol, false, op)
+	if err != nil {
+		return err
+	}
+
+	if ourUnmount {
+		defer logger.WarnOnError(func() error { return d.MountVolume(vol, op) }, "Failed to mount volume")
+	}
+
+	snapVol, err := vol.NewSnapshot(snapshotName)
+	if err != nil {
+		return err
+	}
+
+	err = d.CanRestoreVolume(vol, snapshotName)
+	if err != nil {
+		return err
+	}
+
 	// Restore the snapshot.
 	err = d.restoreVolume(vol, snapVol)
 	if err != nil {
@@ -1000,13 +1106,21 @@ func (d *linstor) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) 
 		return d.MountVolumeSnapshot(fsVol, op)
 	}
 
-	// Create a new temporary resource definition from the snapshot
-	err = d.createResourceDefinitionFromSnapshot(snapVol, snapVol)
+	// Reuse any existing resource definition, e.g. from a concurrent mount or an interrupted cleanup.
+	_, err = d.getResourceDefinition(snapVol, false)
 	if err != nil {
-		return err
-	}
+		if !errors.Is(err, errResourceDefinitionNotFound) {
+			return err
+		}
 
-	rev.Add(func() { _ = d.deleteResourceDefinitionFromSnapshot(snapVol) })
+		// Create a new temporary resource definition from the snapshot.
+		err = d.createResourceDefinitionFromSnapshot(snapVol, snapVol)
+		if err != nil {
+			return err
+		}
+
+		rev.Add(func() { _ = d.deleteResourceDefinitionFromSnapshot(snapVol) })
+	}
 
 	volDevPath, err := d.getLinstorDevPath(snapVol)
 	if err != nil {
@@ -1019,7 +1133,13 @@ func (d *linstor) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) 
 		mountPath := snapVol.MountPath()
 		l.Debug("Content type FS", logger.Ctx{"mountPath": mountPath})
 		if !linux.IsMountPoint(mountPath) {
-			err := snapVol.EnsureMountPath(false)
+			// Flush any stale buffer cache in case the DRBD device got reused.
+			err := flushBlockDeviceCache(volDevPath)
+			if err != nil {
+				return err
+			}
+
+			err = snapVol.EnsureMountPath(false)
 			if err != nil {
 				return err
 			}
@@ -1051,7 +1171,7 @@ func (d *linstor) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) 
 			}
 
 			l.Debug("Will try mount")
-			err = TryMount(volDevPath, mountPath, snapVolFS, mountFlags, mountOptions)
+			err = TryMount(volDevPath, mountPath, snapVolFS, mountFlags|unix.MS_RDONLY, mountOptions)
 			if err != nil {
 				l.Debug("Tried mounting but failed", logger.Ctx{"error": err})
 				return err
@@ -1131,11 +1251,28 @@ func (d *linstor) UpdateVolume(vol Volume, changedConfig map[string]string) erro
 		return nil
 	}
 
-	return d.updateResourceDefinition(vol, changedConfig)
+	err := d.updateResourceDefinition(vol, changedConfig)
+	if err != nil {
+		return err
+	}
+
+	return d.updateVolume(vol, changedConfig)
 }
 
 // GetVolumeUsage returns the disk space used by the volume.
 func (d *linstor) GetVolumeUsage(vol Volume) (int64, error) {
+	// If mounted, use the filesystem stats for pretty accurate usage information.
+	if !vol.IsSnapshot() && vol.contentType == ContentTypeFS && linux.IsMountPoint(vol.MountPath()) {
+		var stat unix.Statfs_t
+
+		err := unix.Statfs(vol.MountPath(), &stat)
+		if err != nil {
+			return -1, err
+		}
+
+		return int64(stat.Blocks-stat.Bfree) * int64(stat.Bsize), nil
+	}
+
 	usageInKiB, err := d.getVolumeUsage(vol)
 	if err != nil {
 		return 0, fmt.Errorf("Could not get volume usage: %w", err)
@@ -1162,8 +1299,7 @@ func (d *linstor) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 		return nil
 	}
 
-	// Get the device path.
-	devPath, err := d.getLinstorDevPath(vol)
+	sizeBytes, err = d.roundVolumeBlockSizeBytes(vol, sizeBytes)
 	if err != nil {
 		return err
 	}
@@ -1181,6 +1317,19 @@ func (d *linstor) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 	}
 
 	inUse := vol.MountInUse()
+
+	// Get the device path, attaching the volume to this node if needed.
+	devPath, err := d.getLinstorDevPath(vol)
+	if err != nil {
+		return err
+	}
+
+	// Image volumes are only attached for the resize, don't leave the attachment behind.
+	if vol.volType == VolumeTypeImage && !inUse {
+		defer func() {
+			logger.WarnOnError(func() error { return d.deleteDisklessResource(vol) }, "Failed detaching image volume")
+		}()
+	}
 
 	// Resize filesystem if needed.
 	if vol.contentType == ContentTypeFS {
@@ -1226,10 +1375,6 @@ func (d *linstor) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 		if !allowUnsafeResize {
 			if sizeBytes < oldSizeBytes {
 				return fmt.Errorf("Block volumes cannot be shrunk: %w", ErrCannotBeShrunk)
-			}
-
-			if inUse {
-				return ErrInUse // We don't allow online resizing of block volumes.
 			}
 		}
 
@@ -1360,11 +1505,28 @@ func (d *linstor) VolumeSnapshots(vol Volume, op *operations.Operation) ([]strin
 
 // BackupVolume copies a volume (and optionally its snapshots) to a specified target path.
 // This driver does not support optimized backups.
-func (d *linstor) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
-	return genericVFSBackupVolume(d, vol, writer, snapshots, op)
+func (d *linstor) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
+	return genericVFSBackupVolume(d, vol, writer, basePrefix, snapshots, op)
 }
 
 // CreateVolumeFromBackup restores a backup tarball onto the storage device.
-func (d *linstor) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
-	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
+func (d *linstor) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
+}
+
+// IsImageCloneSourceReady checks if the image clone source is ready.
+func (d *linstor) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	resourceDefinition, err := d.getResourceDefinition(vol, false)
+	if err != nil {
+		if errors.Is(err, errResourceDefinitionNotFound) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	// Image volumes carry an unpacking marker until their content is fully unpacked.
+	_, unpacking := resourceDefinition.Props[LinstorAuxUnpacking]
+
+	return !unpacking, nil
 }

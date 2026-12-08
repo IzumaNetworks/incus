@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,72 +19,76 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	dqliteClient "github.com/cowsql/go-cowsql/client"
+	cowsqlClient "github.com/cowsql/go-cowsql/client"
+	cowsqlcluster "github.com/cowsql/go-cowsql/cluster"
+	cowsqllogging "github.com/cowsql/go-cowsql/cluster/logging"
+	"github.com/cowsql/go-cowsql/cluster/membership"
+	"github.com/cowsql/go-cowsql/cluster/options"
 	"github.com/cowsql/go-cowsql/driver"
-	"github.com/gorilla/mux"
 	liblxc "github.com/lxc/go-lxc"
 	"golang.org/x/sys/unix"
 
-	internalIO "github.com/lxc/incus/v6/internal/io"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/rsync"
-	"github.com/lxc/incus/v6/internal/server/apparmor"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/auth/oidc"
-	"github.com/lxc/incus/v6/internal/server/bgp"
-	"github.com/lxc/incus/v6/internal/server/certificate"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterConfig "github.com/lxc/incus/v6/internal/server/cluster/config"
-	"github.com/lxc/incus/v6/internal/server/daemon"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/dns"
-	"github.com/lxc/incus/v6/internal/server/endpoints"
-	"github.com/lxc/incus/v6/internal/server/events"
-	"github.com/lxc/incus/v6/internal/server/firewall"
-	"github.com/lxc/incus/v6/internal/server/fsmonitor"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	instanceDrivers "github.com/lxc/incus/v6/internal/server/instance/drivers"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/logging"
-	"github.com/lxc/incus/v6/internal/server/network/ovn"
-	"github.com/lxc/incus/v6/internal/server/network/ovs"
-	networkZone "github.com/lxc/incus/v6/internal/server/network/zone"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	scriptletLoad "github.com/lxc/incus/v6/internal/server/scriptlet/load"
-	"github.com/lxc/incus/v6/internal/server/seccomp"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/storage/linstor"
-	"github.com/lxc/incus/v6/internal/server/storage/s3/miniod"
-	"github.com/lxc/incus/v6/internal/server/sys"
-	"github.com/lxc/incus/v6/internal/server/syslog"
-	"github.com/lxc/incus/v6/internal/server/task"
-	"github.com/lxc/incus/v6/internal/server/ucred"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/server/warnings"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/archive"
-	"github.com/lxc/incus/v6/shared/cancel"
-	"github.com/lxc/incus/v6/shared/idmap"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/proxy"
-	"github.com/lxc/incus/v6/shared/revert"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	internalIO "github.com/lxc/incus/v7/internal/io"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/rsync"
+	"github.com/lxc/incus/v7/internal/server/apparmor"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/auth/oidc"
+	"github.com/lxc/incus/v7/internal/server/bgp"
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
+	"github.com/lxc/incus/v7/internal/server/daemon"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/dns"
+	"github.com/lxc/incus/v7/internal/server/endpoints"
+	"github.com/lxc/incus/v7/internal/server/events"
+	"github.com/lxc/incus/v7/internal/server/firewall"
+	"github.com/lxc/incus/v7/internal/server/fsmonitor"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/logging"
+	"github.com/lxc/incus/v7/internal/server/network/ovn"
+	"github.com/lxc/incus/v7/internal/server/network/ovs"
+	networkZone "github.com/lxc/incus/v7/internal/server/network/zone"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	scriptletLoad "github.com/lxc/incus/v7/internal/server/scriptlet/load"
+	"github.com/lxc/incus/v7/internal/server/seccomp"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/storage/linstor"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	"github.com/lxc/incus/v7/internal/server/syslog"
+	systemdreport "github.com/lxc/incus/v7/internal/server/systemd-report"
+	"github.com/lxc/incus/v7/internal/server/task"
+	"github.com/lxc/incus/v7/internal/server/ucred"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/server/warnings"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/cancel"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/proxy"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 // A Daemon can respond to requests from a shared client.
@@ -114,7 +122,7 @@ type Daemon struct {
 
 	config    *DaemonConfig
 	endpoints *endpoints.Endpoints
-	gateway   *cluster.Gateway
+	gateway   cowsqlcluster.Gateway
 	seccomp   *seccomp.Server
 
 	proxy func(req *http.Request) (*url.URL, error)
@@ -134,15 +142,16 @@ type Daemon struct {
 	// Status control.
 	setupChan      chan struct{}      // Closed when basic Daemon setup is completed
 	waitReady      *cancel.Canceller  // Cancelled when fully ready
+	stateReady     *cancel.Canceller  // Cancelled once the state can serve instance hooks
 	shutdownCtx    context.Context    // Cancelled when shutdown starts.
 	shutdownCancel context.CancelFunc // Cancels the shutdownCtx to indicate shutdown starting.
 	shutdownDoneCh chan error         // Receives the result of the d.Stop() function and tells the daemon to end.
 
+	shutdownForceCtx    context.Context    // Cancelled when the shutdown should stop waiting on operations and instances.
+	shutdownForceCancel context.CancelFunc // Cancels the shutdownForceCtx to force the shutdown.
+
 	// Device monitor for watching filesystem events
 	devmonitor fsmonitor.FSMonitor
-
-	// Keep track of skews.
-	timeSkew bool
 
 	// Configuration.
 	globalConfig   *clusterConfig.Config
@@ -156,7 +165,8 @@ type Daemon struct {
 	loggingController *logging.Controller
 
 	// Authorization.
-	authorizer auth.Authorizer
+	authorizer   *auth.Router
+	authorizerMu sync.Mutex
 
 	// Syslog listener cancel function.
 	syslogSocketCancel context.CancelFunc
@@ -176,21 +186,28 @@ type Daemon struct {
 	// Linstor client.
 	linstor   *linstor.Client
 	linstorMu sync.Mutex
+
+	// ACME challenge listener used by non-leader cluster members.
+	acmeListener   *http.Server
+	acmeListenerMu sync.Mutex
+
+	// Systemd-report server.
+	systemdReportServer *systemdreport.Server
 }
 
 // DaemonConfig holds configuration values for Daemon.
 type DaemonConfig struct {
 	Group              string        // Group name the local unix socket should be chown'ed to
 	Trace              []string      // List of sub-systems to trace
-	RaftLatency        float64       // Coarse grain measure of the cluster latency
-	DqliteSetupTimeout time.Duration // How long to wait for the cluster database to be up
+	CowsqlSetupTimeout time.Duration // How long to wait for the cluster database to be up
 }
 
 // newDaemon returns a new Daemon object with the given configuration.
-func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
+func newDaemon(config *DaemonConfig, osInfo *sys.OS) *Daemon {
 	incusEvents := events.NewServer(daemon.Debug, daemon.Verbose, cluster.EventHubPush)
 	devIncusEvents := events.NewDevIncusServer(daemon.Debug, daemon.Verbose)
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	shutdownForceCtx, shutdownForceCancel := context.WithCancel(context.Background())
 
 	d := &Daemon{
 		clientCerts:    &certificate.Cache{},
@@ -198,13 +215,17 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 		devIncusEvents: devIncusEvents,
 		events:         incusEvents,
 		db:             &db.DB{},
-		os:             os,
+		os:             osInfo,
 		setupChan:      make(chan struct{}),
 		waitReady:      cancel.New(context.Background()),
+		stateReady:     cancel.New(context.Background()),
 		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
 		shutdownDoneCh: make(chan error),
-		apiExtensions:  len(version.APIExtensions),
+
+		shutdownForceCtx:    shutdownForceCtx,
+		shutdownForceCancel: shutdownForceCancel,
+		apiExtensions:       len(version.APIExtensions),
 	}
 
 	d.serverCert = func() *localtls.CertInfo { return d.serverCertInt }
@@ -215,29 +236,44 @@ func newDaemon(config *DaemonConfig, os *sys.OS) *Daemon {
 // defaultDaemonConfig returns a DaemonConfig object with default values.
 func defaultDaemonConfig() *DaemonConfig {
 	return &DaemonConfig{
-		RaftLatency:        3.0,
-		DqliteSetupTimeout: 36 * time.Hour, // Account for snap refresh lag
+		CowsqlSetupTimeout: 36 * time.Hour, // Account for snap refresh lag
 	}
 }
 
 // defaultDaemon returns a new, un-initialized Daemon object with default values.
 func defaultDaemon() *Daemon {
 	config := defaultDaemonConfig()
-	os := sys.DefaultOS()
-	return newDaemon(config, os)
+	osInfo := sys.DefaultOS()
+	return newDaemon(config, osInfo)
 }
 
 // APIEndpoint represents a URL in our API.
 type APIEndpoint struct {
-	Name    string             // Name for this endpoint.
-	Path    string             // Path pattern for this endpoint.
-	Aliases []APIEndpointAlias // Any aliases for this endpoint.
-	Get     APIEndpointAction
-	Head    APIEndpointAction
-	Put     APIEndpointAction
-	Post    APIEndpointAction
-	Delete  APIEndpointAction
-	Patch   APIEndpointAction
+	Name          string             // Name for this endpoint.
+	Path          string             // Path pattern for this endpoint.
+	Aliases       []APIEndpointAlias // Any aliases for this endpoint.
+	SuffixActions []APIEndpointSuffixAction
+	Get           APIEndpointAction
+	Head          APIEndpointAction
+	Put           APIEndpointAction
+	Post          APIEndpointAction
+	Delete        APIEndpointAction
+	Patch         APIEndpointAction
+}
+
+// APIEndpointSuffixAction represents actions handled on a sub-path of an
+// endpoint (for example "/1.0/images/{fingerprint}/export"). It is used when a
+// dedicated route would conflict with another multi-segment wildcard route
+// under http.ServeMux. The endpoint is registered as a subtree and the suffix
+// is matched against the request path at dispatch time.
+type APIEndpointSuffixAction struct {
+	Name   string // Path suffix this action applies to (e.g. "/export").
+	Get    APIEndpointAction
+	Head   APIEndpointAction
+	Put    APIEndpointAction
+	Post   APIEndpointAction
+	Delete APIEndpointAction
+	Patch  APIEndpointAction
 }
 
 // APIEndpointAlias represents an alias URL of and APIEndpoint in our API.
@@ -251,6 +287,7 @@ type APIEndpointAction struct {
 	Handler        func(d *Daemon, r *http.Request) response.Response
 	AccessHandler  func(d *Daemon, r *http.Request) response.Response
 	AllowUntrusted bool
+	LargeRequest   bool // Whether the endpoint may be getting requests larger than 1MiB.
 }
 
 // allowAuthenticated is an AccessHandler which allows only authenticated requests. This should be used in conjunction
@@ -272,7 +309,8 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 	return func(d *Daemon, r *http.Request) response.Response {
 		// Expansion function to deal with partial fingerprints.
 		expandFingerprint := func(projectName string, fingerprint string) string {
-			if objectType == auth.ObjectTypeImage {
+			switch objectType {
+			case auth.ObjectTypeImage:
 				var imgInfo *api.Image
 
 				err := d.db.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -287,7 +325,7 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 				}
 
 				fingerprint = imgInfo.Fingerprint
-			} else if objectType == auth.ObjectTypeCertificate {
+			case auth.ObjectTypeCertificate:
 				err := d.db.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 					dbCertInfo, err := dbCluster.GetCertificateByFingerprintPrefix(ctx, tx.Tx(), fingerprint)
 					if err != nil {
@@ -307,9 +345,31 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 		}
 
 		// Expansion function to deal with project inheritance.
+		var expandProjectErr error
 		expandProject := func(projectName string) string {
 			// Object types that aren't part of projects.
 			if slices.Contains([]auth.ObjectType{auth.ObjectTypeUser, auth.ObjectTypeServer, auth.ObjectTypeCertificate, auth.ObjectTypeStoragePool, auth.ObjectTypeNetworkIntegration}, objectType) {
+				return projectName
+			}
+
+			// Instances are always addressed in the requested project.
+			if objectType == auth.ObjectTypeInstance {
+				return projectName
+			}
+
+			// Project entitlements apply to the requested project, except for the creation of
+			// resources which may be inherited from the default project.
+			if objectType == auth.ObjectTypeProject && !slices.Contains([]auth.Entitlement{
+				auth.EntitlementCanCreateImages,
+				auth.EntitlementCanCreateImageAliases,
+				auth.EntitlementCanCreateNetworks,
+				auth.EntitlementCanCreateNetworkACLs,
+				auth.EntitlementCanCreateNetworkAddressSets,
+				auth.EntitlementCanCreateNetworkZones,
+				auth.EntitlementCanCreateProfiles,
+				auth.EntitlementCanCreateStorageBuckets,
+				auth.EntitlementCanCreateStorageVolumes,
+			}, entitlement) {
 				return projectName
 			}
 
@@ -332,25 +392,60 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 				return projectName
 			}
 
+			// Resource creation is checked against the project the resource will be created in.
+			if objectType == auth.ObjectTypeProject {
+				switch entitlement {
+				case auth.EntitlementCanCreateImages, auth.EntitlementCanCreateImageAliases:
+					return project.ImageProjectFromRecord(p)
+				case auth.EntitlementCanCreateNetworks, auth.EntitlementCanCreateNetworkACLs, auth.EntitlementCanCreateNetworkAddressSets:
+					return project.NetworkProjectFromRecord(p)
+				case auth.EntitlementCanCreateNetworkZones:
+					return project.NetworkZoneProjectFromRecord(p)
+				case auth.EntitlementCanCreateProfiles:
+					return project.ProfileProjectFromRecord(p)
+				case auth.EntitlementCanCreateStorageBuckets:
+					return project.StorageBucketProjectFromRecord(p)
+				case auth.EntitlementCanCreateStorageVolumes:
+					return project.StorageVolumeProjectFromRecord(p, db.StoragePoolVolumeTypeCustom)
+				}
+			}
+
 			if objectType == auth.ObjectTypeProfile {
-				projectName = project.ProfileProjectFromRecord(p)
-			} else if objectType == auth.ObjectTypeStorageBucket {
-				projectName = project.StorageBucketProjectFromRecord(p)
-			} else if objectType == auth.ObjectTypeStorageVolume {
-				dbVolType, err := storagePools.VolumeTypeNameToDBType(muxVars[1])
+				return project.ProfileProjectFromRecord(p)
+			}
+
+			if objectType == auth.ObjectTypeStorageBucket {
+				return project.StorageBucketProjectFromRecord(p)
+			}
+
+			if objectType == auth.ObjectTypeStorageVolume {
+				dbVolType, err := storagePools.VolumeTypeNameToDBType(r.PathValue(muxVars[1]))
 				if err != nil {
 					return projectName
 				}
 
-				projectName = project.StorageVolumeProjectFromRecord(p, dbVolType)
-			} else if objectType == auth.ObjectTypeNetworkZone {
-				projectName = project.NetworkZoneProjectFromRecord(p)
-			} else if slices.Contains([]auth.ObjectType{auth.ObjectTypeImage, auth.ObjectTypeImageAlias}, objectType) {
-				projectName = project.ImageProjectFromRecord(p)
-			} else if slices.Contains([]auth.ObjectType{auth.ObjectTypeNetwork, auth.ObjectTypeNetworkACL}, objectType) {
-				projectName = project.NetworkProjectFromRecord(p)
+				return project.StorageVolumeProjectFromRecord(p, dbVolType)
 			}
 
+			if objectType == auth.ObjectTypeNetworkZone {
+				return project.NetworkZoneProjectFromRecord(p)
+			}
+
+			if slices.Contains([]auth.ObjectType{auth.ObjectTypeImage, auth.ObjectTypeImageAlias}, objectType) {
+				return project.ImageProjectFromRecord(p)
+			}
+
+			if objectType == auth.ObjectTypeNetwork && len(muxVars) > 0 {
+				// Networks shared from the default project resolve to the default project.
+				return project.NetworkProjectForNameFromRecord(p, r.PathValue(muxVars[0]))
+			}
+
+			if slices.Contains([]auth.ObjectType{auth.ObjectTypeNetwork, auth.ObjectTypeNetworkACL, auth.ObjectTypeNetworkAddressSet}, objectType) {
+				return project.NetworkProjectFromRecord(p)
+			}
+
+			// Fail closed rather than defaulting to the requested project, which could bypass confinement.
+			expandProjectErr = fmt.Errorf("No project expansion defined for object type %q", objectType)
 			return projectName
 		}
 
@@ -396,9 +491,43 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 			return nodes[0].Name
 		}
 
-		objectName, err := auth.ObjectFromRequest(r, objectType, expandProject, expandFingerprint, expandVolumeLocation, muxVars...)
+		// Expansion function for bucket location.
+		expandBucketLocation := func(projectName string, poolName string, bucketName string) string {
+			// The location field is only relevant in clusters.
+			if !d.serverClustered {
+				return ""
+			}
+
+			var bucket *db.StorageBucket
+
+			// Get the bucket record.
+			err := d.db.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+				poolID, err := tx.GetStoragePoolID(ctx, poolName)
+				if err != nil {
+					return err
+				}
+
+				bucket, err = tx.GetStoragePoolBucket(ctx, poolID, projectName, false, bucketName)
+				if err != nil {
+					return err
+				}
+
+				return nil
+			})
+			if err != nil {
+				return ""
+			}
+
+			return bucket.Location
+		}
+
+		objectName, err := auth.ObjectFromRequest(r, objectType, expandProject, expandFingerprint, expandVolumeLocation, expandBucketLocation, muxVars...)
 		if err != nil {
 			return response.InternalError(fmt.Errorf("Failed to create authentication object: %w", err))
+		}
+
+		if expandProjectErr != nil {
+			return response.InternalError(fmt.Errorf("Failed to expand project for authorization: %w", expandProjectErr))
 		}
 
 		s := d.State()
@@ -409,13 +538,23 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 			return response.SmartError(err)
 		}
 
+		// Objects inherited from another project are served with the requested project's restrictions and
+		// data, so also require access to that project (project endpoints take it from their own path).
+		requestProjectName := request.ProjectParam(r)
+		if objectType != auth.ObjectTypeProject && objectName.Project() != "" && objectName.Project() != requestProjectName {
+			err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(requestProjectName), auth.EntitlementCanView)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
+
 		return response.EmptySyncResponse
 	}
 }
 
 // Convenience function around Authenticate.
 func (d *Daemon) checkTrustedClient(r *http.Request) error {
-	trusted, _, _, err := d.Authenticate(nil, r)
+	trusted, _, _, _, err := d.Authenticate(nil, r)
 	if !trusted || err != nil {
 		if err != nil {
 			return err
@@ -425,6 +564,15 @@ func (d *Daemon) checkTrustedClient(r *http.Request) error {
 	}
 
 	return nil
+}
+
+func (d *Daemon) getTrustedServerCertificates() (map[string]x509.Certificate, error) {
+	c, err := d.getTrustedCertificates()
+	if err != nil {
+		return nil, err
+	}
+
+	return c[certificate.TypeServer], nil
 }
 
 // getTrustedCertificates returns trusted certificates key on DB type and fingerprint.
@@ -439,13 +587,10 @@ func (d *Daemon) getTrustedCertificates() (map[certificate.Type]map[string]x509.
 	}
 
 	// If in PKI mode, filter certificates that aren't trusted by the CA.
-	ca, err := localtls.ReadCert(internalUtil.VarPath("server.ca"))
+	certPool, err := localtls.ReadCerts(internalUtil.VarPath("server.ca"))
 	if err != nil {
 		return nil, err
 	}
-
-	certPool := x509.NewCertPool()
-	certPool.AddCert(ca)
 
 	for certType, certEntries := range certs {
 		if certType == certificate.TypeServer {
@@ -474,19 +619,24 @@ func (d *Daemon) getTrustedCertificates() (map[certificate.Type]map[string]x509.
 // This does not perform authorization, only validates authentication.
 // Returns whether trusted or not, the username (or certificate fingerprint) of the trusted client, and the type of
 // client that has been authenticated (cluster, unix, or tls).
-func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, string, string, error) {
+func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, string, string, map[string]any, error) {
 	trustedCerts, err := d.getTrustedCertificates()
 	if err != nil {
-		return false, "", "", err
+		return false, "", "", nil, err
+	}
+
+	// The TLS listener only proves possession of the first peer certificate's key, so the rest of
+	// the presented chain is attacker-controlled and must never be matched against the trust store.
+	var peerCert *x509.Certificate
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		peerCert = r.TLS.PeerCertificates[0]
 	}
 
 	// Allow internal cluster traffic by checking against the trusted certfificates.
-	if r.TLS != nil {
-		for _, i := range r.TLS.PeerCertificates {
-			trusted, fingerprint := localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeServer], d.endpoints.NetworkCert(), false)
-			if trusted {
-				return true, fingerprint, "cluster", nil
-			}
+	if peerCert != nil {
+		trusted, fingerprint := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeServer], d.endpoints.NetworkCert(), false)
+		if trusted {
+			return true, fingerprint, "cluster", nil, nil
 		}
 	}
 
@@ -495,38 +645,38 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, str
 		if w != nil {
 			cred, err := ucred.GetCredFromContext(r.Context())
 			if err != nil {
-				return false, "", "", err
+				return false, "", "", nil, err
 			}
 
 			u, err := user.LookupId(fmt.Sprintf("%d", cred.Uid))
 			if err != nil {
-				return true, fmt.Sprintf("uid=%d", cred.Uid), "unix", nil
+				return true, fmt.Sprintf("uid=%d", cred.Uid), "unix", nil, nil
 			}
 
-			return true, u.Username, "unix", nil
+			return true, u.Username, "unix", nil, nil
 		}
 
-		return true, "", "unix", nil
+		return true, "", "unix", nil, nil
 	}
 
 	// DevIncus unix socket credentials on main API.
 	if r.RemoteAddr == "@dev_incus" {
-		return false, "", "", errors.New("Main API query can't come from /dev/incus socket")
+		return false, "", "", nil, errors.New("Main API query can't come from /dev/incus socket")
 	}
 
 	// Cluster notification with wrong certificate.
 	if isClusterNotification(r) {
-		return false, "", "", errors.New("Cluster notification isn't using trusted server certificate")
+		return false, "", "", nil, errors.New("Cluster notification isn't using trusted server certificate")
 	}
 
 	// Cluster internal client with wrong certificate.
 	if isClusterInternal(r) {
-		return false, "", "", errors.New("Cluster internal client isn't using trusted server certificate")
+		return false, "", "", nil, errors.New("Cluster internal client isn't using trusted server certificate")
 	}
 
 	// Bad query, no TLS found.
 	if r.TLS == nil {
-		return false, "", "", errors.New("Bad/missing TLS on network query")
+		return false, "", "", nil, errors.New("Bad/missing TLS on network query")
 	}
 
 	// Load the certificates.
@@ -537,40 +687,79 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, str
 	if jwtOk {
 		trusted, username := localUtil.CheckTrustState(*cert, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert(), trustCACertificates)
 		if trusted {
-			return true, username, api.AuthenticationMethodTLS, nil
+			return true, username, api.AuthenticationMethodTLS, nil, nil
 		}
 	}
 
 	// Check for JWT token signed by an OpenID Connect provider.
 	if d.oidcVerifier != nil && d.oidcVerifier.IsRequest(r) {
-		userName, err := d.oidcVerifier.Auth(d.shutdownCtx, w, r)
+		userName, claims, err := d.oidcVerifier.Auth(d.shutdownCtx, w, r)
 		if err != nil {
-			return false, "", "", err
+			return false, "", "", nil, err
 		}
 
-		return true, userName, api.AuthenticationMethodOIDC, nil
+		return true, userName, api.AuthenticationMethodOIDC, claims, nil
 	}
 
 	// Validate metrics TLS certificates.
-	if r.URL.Path == "/1.0/metrics" {
-		for _, i := range r.TLS.PeerCertificates {
-			trusted, username := localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert(), trustCACertificates)
-			if trusted {
-				return true, username, api.AuthenticationMethodTLS, nil
-			}
+	if r.URL.Path == "/1.0/metrics" && peerCert != nil {
+		trusted, username := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert(), trustCACertificates)
+		if trusted {
+			return true, d.trustStoreFingerprint(peerCert, username), api.AuthenticationMethodTLS, nil, nil
+		}
+
+		trusted, username = localUtil.CheckTrustStateIssuer(r.TLS.PeerCertificates, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert())
+		if trusted {
+			return true, username, api.AuthenticationMethodTLS, nil, nil
 		}
 	}
 
 	// Validate regular TLS certificates.
-	for _, i := range r.TLS.PeerCertificates {
-		trusted, username := localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert(), trustCACertificates)
+	if peerCert != nil {
+		trusted, username := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert(), trustCACertificates)
 		if trusted {
-			return true, username, api.AuthenticationMethodTLS, nil
+			username = d.trustStoreFingerprint(peerCert, username)
+			_, isMetrics := trustedCerts[certificate.TypeMetrics][username]
+			if !isMetrics {
+				return true, username, api.AuthenticationMethodTLS, nil, nil
+			}
 		}
 	}
 
+	// Validate TLS certificates issued by a trusted CA certificate.
+	trusted, username := localUtil.CheckTrustStateIssuer(r.TLS.PeerCertificates, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert())
+	_, isMetrics := trustedCerts[certificate.TypeMetrics][username]
+	if trusted && !isMetrics {
+		return true, username, api.AuthenticationMethodTLS, nil, nil
+	}
+
 	// Reject unauthorized.
-	return false, "", "", nil
+	return false, "", "", nil, nil
+}
+
+// trustStoreFingerprint maps a CA-issued certificate to its trust store entry by what the CA signed,
+// so a re-encoded signature can't shed the entry's restrictions. Returns the presented fingerprint
+// when there is no matching entry.
+func (d *Daemon) trustStoreFingerprint(cert *x509.Certificate, fingerprint string) string {
+	certs := d.clientCerts.GetCertificates()
+	certTypes := []certificate.Type{certificate.TypeClient, certificate.TypeMetrics}
+
+	for _, certType := range certTypes {
+		_, ok := certs[certType][fingerprint]
+		if ok {
+			return fingerprint
+		}
+	}
+
+	for _, certType := range certTypes {
+		for fp, entry := range certs[certType] {
+			if bytes.Equal(entry.RawTBSCertificate, cert.RawTBSCertificate) {
+				return fp
+			}
+		}
+	}
+
+	return fingerprint
 }
 
 // State creates a new State instance linked to our internal db and os.
@@ -617,36 +806,51 @@ func (d *Daemon) State() *state.State {
 	}
 }
 
-func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
+func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpoint) {
 	var uri string
 	if c.Path == "" {
-		uri = fmt.Sprintf("/%s", version)
-	} else if version != "" {
-		uri = fmt.Sprintf("/%s/%s", version, c.Path)
+		uri = fmt.Sprintf("/%s", apiVersion)
+	} else if apiVersion != "" {
+		uri = fmt.Sprintf("/%s/%s", apiVersion, c.Path)
 	} else {
 		uri = fmt.Sprintf("/%s", c.Path)
 	}
 
-	route := restAPI.HandleFunc(uri, func(w http.ResponseWriter, r *http.Request) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		if !(r.RemoteAddr == "@" && version == "internal") {
-			// Block public API requests until we're done with basic
-			// initialization tasks, such setting up the cluster database.
+		// Resolve the action set for this request. Suffix actions allow a
+		// single subtree route to serve sub-paths (e.g. "/export") that would
+		// otherwise conflict with another multi-segment wildcard route. A local
+		// copy is used so concurrent requests don't race on the shared endpoint.
+		ep := c
+		for _, suffix := range c.SuffixActions {
+			if strings.HasSuffix(r.URL.Path, suffix.Name) {
+				ep.Get = suffix.Get
+				ep.Head = suffix.Head
+				ep.Put = suffix.Put
+				ep.Post = suffix.Post
+				ep.Delete = suffix.Delete
+				ep.Patch = suffix.Patch
+				break
+			}
+		}
+
+		// Block on daemon startup except for the "internal" and "os" APIs.
+		if !slices.Contains([]string{"internal", "os"}, apiVersion) {
 			select {
 			case <-d.setupChan:
 			default:
-				response := response.Unavailable(errors.New("Daemon is starting up"))
-				_ = response.Render(w)
+				_ = response.Unavailable(errors.New("Daemon is starting up")).Render(w)
 				return
 			}
 		}
 
 		// Authentication
-		trusted, username, protocol, err := d.Authenticate(w, r)
+		trusted, username, protocol, claims, err := d.Authenticate(w, r)
 		if err != nil {
-			var authError *oidc.AuthError
-			if errors.As(err, &authError) {
+			_, ok := errors.AsType[*oidc.AuthError](err)
+			if ok {
 				// Ensure the OIDC headers are set if needed.
 				if d.oidcVerifier != nil {
 					_ = d.oidcVerifier.WriteHeaders(w)
@@ -657,10 +861,46 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 			}
 		}
 
-		// Reject internal queries to remote, non-cluster, clients
-		if version == "internal" && !slices.Contains([]string{"unix", "cluster"}, protocol) {
+		// Drop client-supplied forwarded requestor headers; only a cluster member may set them.
+		if protocol != "cluster" {
+			for _, header := range request.ForwardedHeaders {
+				r.Header.Del(header)
+			}
+		}
+
+		// Block remote clients on startup, before the trust store and authorization config are loaded.
+		if !slices.Contains([]string{"unix", "cluster"}, protocol) {
+			select {
+			case <-d.setupChan:
+			default:
+				_ = response.Unavailable(errors.New("Daemon is starting up")).Render(w)
+				return
+			}
+		}
+
+		// Restrict internal queries to remote, non-cluster, clients
+		if apiVersion == "internal" && !slices.Contains([]string{"unix", "cluster"}, protocol) {
+			internalAllowed := func() bool {
+				// Reject any unauthenticated request.
+				if !trusted {
+					return false
+				}
+
+				// Allow select endpoints (unstable API but CLI supported).
+				if slices.Contains([]string{"debug/pprof/{name...}", "recover/import", "recover/validate", "server-certificate", "sql"}, c.Path) {
+					return true
+				}
+
+				if c.Path == "cluster/accept" && protocol == api.AuthenticationMethodTLS {
+					return true
+				}
+
+				// Default to rejecting access.
+				return false
+			}()
+
 			// Except for the initial cluster accept request (done over trusted TLS)
-			if !trusted || c.Path != "cluster/accept" || protocol != api.AuthenticationMethodTLS {
+			if !internalAllowed {
 				logger.Warn("Rejecting remote internal API request", logger.Ctx{"ip": r.RemoteAddr})
 				_ = response.Forbidden(nil).Render(w)
 				return
@@ -682,12 +922,35 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 			ctx := context.WithValue(r.Context(), request.CtxUsername, username)
 			ctx = context.WithValue(ctx, request.CtxProtocol, protocol)
 
+			if claims != nil {
+				ctx = context.WithValue(ctx, request.CtxClaims, claims)
+			}
+
+			// Flag requests made by the root user over the local unix socket.
+			if protocol == "unix" {
+				cred, err := ucred.GetCredFromContext(r.Context())
+				if err == nil && cred.Uid == uint32(0) {
+					ctx = context.WithValue(ctx, request.CtxUnixIsRoot, true)
+				}
+			}
+
 			// Add forwarded requestor data.
 			if protocol == "cluster" {
 				// Add authentication/authorization context data.
 				ctx = context.WithValue(ctx, request.CtxForwardedAddress, r.Header.Get(request.HeaderForwardedAddress))
 				ctx = context.WithValue(ctx, request.CtxForwardedUsername, r.Header.Get(request.HeaderForwardedUsername))
 				ctx = context.WithValue(ctx, request.CtxForwardedProtocol, r.Header.Get(request.HeaderForwardedProtocol))
+
+				forwardedClaims := r.Header.Get(request.HeaderForwardedClaims)
+				if forwardedClaims != "" {
+					forwarded := map[string]any{}
+					err := json.Unmarshal([]byte(forwardedClaims), &forwarded)
+					if err != nil {
+						logger.Warn("Ignoring invalid forwarded claims", logger.Ctx{"ip": r.RemoteAddr, "err": err})
+					} else {
+						ctx = context.WithValue(ctx, request.CtxForwardedClaims, forwarded)
+					}
+				}
 			}
 
 			r = r.WithContext(ctx)
@@ -708,7 +971,7 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 			newBody := &bytes.Buffer{}
 			captured := &bytes.Buffer{}
 			multiW := io.MultiWriter(newBody, captured)
-			_, err := io.Copy(multiW, r.Body)
+			_, err := util.SafeCopy(multiW, r.Body)
 			if err != nil {
 				_ = response.InternalError(err).Render(w)
 				return
@@ -724,12 +987,13 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 		// Return Unavailable Error (503) if daemon is shutting down.
 		// There are some exceptions:
 		// - internal calls, e.g. shutdown
+		// - OS calls, so the host can still be rebooted
 		// - events endpoint as this is accessed when running `shutdown`
 		// - /1.0 endpoint
 		// - /1.0/operations endpoints
 		// - GET queries
 		allowedDuringShutdown := func() bool {
-			if version == "internal" {
+			if slices.Contains([]string{"internal", "os"}, apiVersion) {
 				return true
 			}
 
@@ -745,7 +1009,7 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 		}
 
 		if errors.Is(d.shutdownCtx.Err(), context.Canceled) && !allowedDuringShutdown() {
-			_ = response.Unavailable(errors.New("Shutting down")).Render(w)
+			_ = response.Unavailable(errors.New("Incus is shutting down")).Render(w)
 			return
 		}
 
@@ -778,22 +1042,27 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				}
 			}
 
+			// Limit request body size unless the endpoint requires a large body.
+			if !action.LargeRequest {
+				r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
+			}
+
 			return action.Handler(d, r)
 		}
 
 		switch r.Method {
 		case "GET":
-			resp = handleRequest(c.Get)
+			resp = handleRequest(ep.Get)
 		case "HEAD":
-			resp = handleRequest(c.Head)
+			resp = handleRequest(ep.Head)
 		case "PUT":
-			resp = handleRequest(c.Put)
+			resp = handleRequest(ep.Put)
 		case "POST":
-			resp = handleRequest(c.Post)
+			resp = handleRequest(ep.Post)
 		case "DELETE":
-			resp = handleRequest(c.Delete)
+			resp = handleRequest(ep.Delete)
 		case "PATCH":
-			resp = handleRequest(c.Patch)
+			resp = handleRequest(ep.Patch)
 		default:
 			resp = response.NotFound(fmt.Errorf("Method %q not found", r.Method))
 		}
@@ -811,13 +1080,26 @@ func (d *Daemon) createCmd(restAPI *mux.Router, version string, c APIEndpoint) {
 				logger.Error("Failed writing error for HTTP response", logger.Ctx{"url": uri, "err": err, "writeErr": writeErr})
 			}
 		}
-	})
-
-	// If the endpoint has a canonical name then record it so it can be used to build URLS
-	// and accessed in the context of the request by the handler function.
-	if c.Name != "" {
-		route.Name(c.Name)
 	}
+
+	restAPI.HandleFunc(uri, handler)
+
+	// Endpoints with suffix actions are registered as a subtree so they can
+	// also serve their sub-paths (e.g. "/export"). The exact route above keeps
+	// the canonical (no trailing slash) URL from being redirected.
+	if len(c.SuffixActions) > 0 {
+		restAPI.HandleFunc(uri+"/", handler)
+	}
+}
+
+// pathVar returns the value of the named path variable from the request URL.
+//
+// The HTTP router (http.ServeMux) already URL-decodes path segments, so unlike
+// the previous gorilla/mux based implementation the value must not be unescaped
+// again. An error is returned to keep call sites uniform with the previous
+// url.PathUnescape based code.
+func pathVar(r *http.Request, name string) (string, error) {
+	return r.PathValue(name), nil
 }
 
 // have we setup shared mounts?
@@ -875,13 +1157,33 @@ func (d *Daemon) Init() error {
 	return nil
 }
 
+// projectConfig returns the configuration of a project for the authorizer.
+func (d *Daemon) projectConfig(ctx context.Context, projectName string) (map[string]string, error) {
+	var config map[string]string
+
+	err := d.db.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), projectName)
+		if err != nil {
+			return err
+		}
+
+		config, err = dbCluster.GetProjectConfig(ctx, tx.Tx(), dbProject.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return config, nil
+}
+
 func (d *Daemon) init() error {
 	var err error
 
 	var dbWarnings []dbCluster.Warning
 
-	// Set default authorizer.
-	d.authorizer, err = auth.LoadAuthorizer(d.shutdownCtx, auth.DriverTLS, logger.Log, d.clientCerts)
+	// Set up the authorization router.
+	d.authorizer, err = auth.NewRouter(d.shutdownCtx, logger.Log, d.clientCerts, auth.WithProjectConfigFunc(d.projectConfig))
 	if err != nil {
 		return err
 	}
@@ -957,174 +1259,58 @@ func (d *Daemon) init() error {
 	// Detect LXC features
 	d.os.LXCFeatures = map[string]bool{}
 	lxcExtensions := []string{
-		"mount_injection_file",
-		"seccomp_notify",
-		"network_ipvlan",
-		"network_l2proxy",
-		"network_gateway_device_route",
-		"network_phys_macvlan_mtu",
-		"network_veth_router",
-		"cgroup2",
-		"pidfd",
-		"seccomp_allow_deny_syntax",
-		"devpts_fd",
-		"seccomp_proxy_send_notify_fd",
-		"idmapped_mounts_v2",
-		"core_scheduling",
+		"environment_runtime_hooks",
 	}
 
 	for _, extension := range lxcExtensions {
 		d.os.LXCFeatures[extension] = liblxc.HasAPIExtension(extension)
 	}
 
-	// Look for kernel features
-	logger.Infof("Kernel features:")
-
-	d.os.CloseRange = canUseCloseRange()
-	if d.os.CloseRange {
-		logger.Info(" - closing multiple file descriptors efficiently: yes")
-	} else {
-		logger.Info(" - closing multiple file descriptors efficiently: no")
-	}
-
-	d.os.NetnsGetifaddrs = canUseNetnsGetifaddrs()
-	if d.os.NetnsGetifaddrs {
-		logger.Info(" - netnsid-based network retrieval: yes")
-	} else {
-		logger.Info(" - netnsid-based network retrieval: no")
-	}
-
-	if canUsePidFds() && d.os.LXCFeatures["pidfd"] {
-		d.os.PidFds = true
-		d.os.PidFdsThread = canUseThreadPidFds()
-	}
-
-	if d.os.PidFds {
-		logger.Info(" - pidfds: yes")
-	} else {
-		logger.Info(" - pidfds: no")
-	}
-
-	if d.os.PidFdsThread {
-		logger.Info(" - pidfds for threads: yes")
-	} else {
-		logger.Info(" - pidfds for threads: no")
-	}
-
-	if canUseCoreScheduling() {
-		d.os.CoreScheduling = true
-		logger.Info(" - core scheduling: yes")
-
-		if d.os.LXCFeatures["core_scheduling"] {
-			d.os.ContainerCoreScheduling = true
-		}
-	} else {
-		logger.Info(" - core scheduling: no")
-	}
-
-	d.os.UeventInjection = canUseUeventInjection()
-	if d.os.UeventInjection {
-		logger.Info(" - uevent injection: yes")
-	} else {
-		logger.Info(" - uevent injection: no")
-	}
-
-	d.os.SeccompListener = canUseSeccompListener()
-	if d.os.SeccompListener {
-		logger.Info(" - seccomp listener: yes")
-	} else {
-		logger.Info(" - seccomp listener: no")
-	}
-
-	d.os.SeccompListenerContinue = canUseSeccompListenerContinue()
-	if d.os.SeccompListenerContinue {
-		logger.Info(" - seccomp listener continue syscalls: yes")
-	} else {
-		logger.Info(" - seccomp listener continue syscalls: no")
-	}
-
-	if canUseSeccompListenerAddfd() && d.os.LXCFeatures["seccomp_proxy_send_notify_fd"] {
-		d.os.SeccompListenerAddfd = true
-		logger.Info(" - seccomp listener add file descriptors: yes")
-	} else {
-		logger.Info(" - seccomp listener add file descriptors: no")
-	}
-
-	d.os.PidFdSetns = canUsePidFdSetns()
-	if d.os.PidFdSetns {
-		logger.Info(" - attach to namespaces via pidfds: yes")
-	} else {
-		logger.Info(" - attach to namespaces via pidfds: no")
-	}
-
-	if d.os.LXCFeatures["devpts_fd"] && canUseNativeTerminals() {
-		d.os.NativeTerminals = true
-		logger.Info(" - safe native terminal allocation: yes")
-	} else {
-		logger.Info(" - safe native terminal allocation: no")
-	}
-
-	d.os.UnprivBinfmt = canUseBinfmt()
-	if d.os.UnprivBinfmt {
-		logger.Info(" - unprivileged binfmt_misc: yes")
-	} else {
-		logger.Info(" - unprivileged binfmt_misc: no")
-	}
-
-	/*
-	 * During daemon startup we're the only thread that touches VFS3Fscaps
-	 * so we don't need to bother with atomic.StoreInt32() when touching
-	 * VFS3Fscaps.
-	 */
-	d.os.VFS3Fscaps = idmap.SupportsVFS3FSCaps("")
-	if d.os.VFS3Fscaps {
-		idmap.VFS3FSCaps = idmap.VFS3FSCapsSupported
-		logger.Infof(" - unprivileged file capabilities: yes")
-	} else {
-		idmap.VFS3FSCaps = idmap.VFS3FSCapsUnsupported
-		logger.Infof(" - unprivileged file capabilities: no")
-	}
-
-	dbWarnings = append(dbWarnings, d.os.CGInfo.Warnings()...)
-
-	logger.Infof(" - cgroup layout: %s", d.os.CGInfo.Mode())
-
-	for _, w := range dbWarnings {
-		logger.Warnf(" - %s, %s", warningtype.TypeNames[warningtype.Type(w.TypeCode)], w.LastMessage)
-	}
-
-	// Detect idmapped mounts support.
-	if util.IsTrue(os.Getenv("INCUS_IDMAPPED_MOUNTS_DISABLE")) {
-		logger.Info(" - idmapped mounts kernel support: disabled")
-	} else if kernelSupportsIdmappedMounts() {
-		d.os.IdmappedMounts = true
-		logger.Info(" - idmapped mounts kernel support: yes")
-	} else {
-		logger.Info(" - idmapped mounts kernel support: no")
-	}
+	// Get cgroup warnings.
+	dbWarnings = append(dbWarnings, cgroup.Warnings()...)
 
 	// Detect and cached available instance types from operational drivers.
 	drivers := instanceDrivers.DriverStatuses()
-	for _, driver := range drivers {
-		if driver.Warning != nil {
-			dbWarnings = append(dbWarnings, *driver.Warning)
+	for _, drv := range drivers {
+		if drv.Warning != nil {
+			dbWarnings = append(dbWarnings, *drv.Warning)
 		}
 	}
 
-	// Validate the devices storage.
-	testDev := internalUtil.VarPath("devices", ".test")
-	testDevNum := int(unix.Mkdev(0, 0))
-	_ = os.Remove(testDev)
-	err = unix.Mknod(testDev, 0o600|unix.S_IFCHR, testDevNum)
-	if err == nil {
-		fd, err := os.Open(testDev)
-		if err != nil && os.IsPermission(err) {
-			logger.Warn("Unable to access device nodes, likely running on a nodev mount")
-			d.os.Nodev = true
+	// Detect and setup missing temporary mounts.
+	if !d.os.MockMode {
+		devicesPath := filepath.Join(d.os.VarDir, "devices")
+		devIncusPath := filepath.Join(d.os.VarDir, "guestapi")
+
+		// Attempt to mount the devices tmpfs.
+		// NOTE: The check for devIncusPath is to handle initial rollout
+		// of the tmpfs on systems that have running instances. It can go away
+		// after a little while.
+		if !linux.IsMountPoint(devIncusPath) && !linux.IsMountPoint(devicesPath) {
+			err = unix.Mount("tmpfs", devicesPath, "tmpfs", 0, "size=250M,mode=0711")
+			if err != nil {
+				logger.Warn("Failed to set up devices tmpfs", logger.Ctx{"err": err})
+			}
 		}
 
-		_ = fd.Close()
-		_ = os.Remove(testDev)
+		// Attempt to mount the shmounts tmpfs.
+		err := setupSharedMounts()
+		if err != nil {
+			logger.Warn("Failed to set up shmounts tmpfs", logger.Ctx{"err": err})
+		}
+
+		// Attempt to mount the guestapi tmpfs
+		if !linux.IsMountPoint(devIncusPath) {
+			err = unix.Mount("tmpfs", devIncusPath, "tmpfs", 0, "size=100k,mode=0755")
+			if err != nil {
+				logger.Warn("Failed to set up guestapi tmpfs", logger.Ctx{"err": err})
+			}
+		}
+	}
+
+	// Show all persistent warnings.
+	for _, w := range dbWarnings {
+		logger.Warnf(" - %s, %s", warningtype.TypeNames[warningtype.Type(w.TypeCode)], w.LastMessage)
 	}
 
 	/* Initialize the database */
@@ -1173,42 +1359,20 @@ func (d *Daemon) init() error {
 		d.serverCertInt = serverCert
 	}
 
-	/* Setup dqlite */
-	clusterLogLevel := "ERROR"
-	if slices.Contains(trace, "dqlite") {
-		clusterLogLevel = "TRACE"
-	}
-
-	d.gateway, err = cluster.NewGateway(
-		d.shutdownCtx,
-		d.db.Node,
-		networkCert,
-		d.State,
-		cluster.Latency(d.config.RaftLatency),
-		cluster.LogLevel(clusterLogLevel))
+	/* Setup cowsql */
+	d.gateway, err = cluster.NewGateway(d.shutdownCtx, d.db.Node, d.State, networkCert, d.serverCert,
+		options.Logger(slog.New(logger.NewSlogHandler(logger.DefaultSlogLogger("cowsql:")))),
+		options.Version(version.Version),
+		options.MaxStandby(func() int64 { return d.globalConfig.MaxStandBy() }),
+		options.MaxVoters(func() int64 { return d.globalConfig.MaxVoters() }),
+		options.PreUpdateCheck(func() (func() error, error) { return cluster.PreUpdateCheck(d.State()) }),
+		options.RestrictTLS(!util.IsFalseOrEmpty(os.Getenv("INCUS_INSECURE_TLS"))),
+	)
 	if err != nil {
 		return err
 	}
 
-	d.gateway.HeartbeatNodeHook = d.nodeRefreshTask
-
-	/* Setup some mounts (nice to have) */
-	if !d.os.MockMode {
-		// Attempt to mount the shmounts tmpfs
-		err := setupSharedMounts()
-		if err != nil {
-			logger.Warn("Failed setting up shared mounts", logger.Ctx{"err": err})
-		}
-
-		// Attempt to Mount the devIncus tmpfs
-		devIncus := filepath.Join(d.os.VarDir, "guestapi")
-		if !linux.IsMountPoint(devIncus) {
-			err = unix.Mount("tmpfs", devIncus, "tmpfs", 0, "size=100k,mode=0755")
-			if err != nil {
-				logger.Warn("Failed to mount devIncus", logger.Ctx{"err": err})
-			}
-		}
-	}
+	d.gateway.SetHeartbeatNodeHook(d.nodeRefreshTask)
 
 	logger.Info("Loading daemon configuration")
 	err = d.db.Node.Transaction(context.TODO(), func(ctx context.Context, tx *db.NodeTx) error {
@@ -1271,19 +1435,19 @@ func (d *Daemon) init() error {
 			contextTimeout = time.Minute
 		}
 
-		options := []driver.Option{
+		driverOptions := []driver.Option{
 			driver.WithDialFunc(d.gateway.DialFunc()),
-			driver.WithContext(d.gateway.Context()),
-			driver.WithConnectionTimeout(10 * time.Second),
-			driver.WithContextTimeout(contextTimeout),
-			driver.WithLogFunc(cluster.DqliteLog),
+			driver.WithContext(d.gateway.Context()),        //nolint:staticcheck
+			driver.WithConnectionTimeout(10 * time.Second), //nolint:staticcheck
+			driver.WithContextTimeout(contextTimeout),      //nolint:staticcheck
+			driver.WithLogFunc(cowsqllogging.CowsqlLog),
 		}
 
 		if slices.Contains(trace, "database") {
-			options = append(options, driver.WithTracing(dqliteClient.LogDebug))
+			driverOptions = append(driverOptions, driver.WithTracing(cowsqlClient.LogDebug))
 		}
 
-		d.db.Cluster, err = db.OpenCluster(context.Background(), "db.bin", store, localClusterAddress, dir, d.config.DqliteSetupTimeout, options...)
+		d.db.Cluster, err = db.OpenCluster(context.Background(), "db.bin", store, localClusterAddress, dir, d.config.CowsqlSetupTimeout, driverOptions...)
 		if err == nil {
 			logger.Info("Initialized global database")
 			break
@@ -1297,14 +1461,15 @@ func (d *Daemon) init() error {
 			// The only thing we want to still do on this node is
 			// to run the heartbeat task, in case we are the raft
 			// leader.
-			d.gateway.Cluster = d.db.Cluster
+			cluster.SetClusterDB(d.gateway, d.db.Cluster)
 			taskFunc, taskSchedule := cluster.HeartbeatTask(d.gateway)
 			hbGroup := task.Group{}
 			d.taskClusterHeartbeat = hbGroup.Add(taskFunc, taskSchedule)
 			hbGroup.Start(d.shutdownCtx)
 			d.gateway.WaitUpgradeNotification()
 			_ = hbGroup.Stop(time.Second)
-			d.gateway.Cluster = nil
+
+			cluster.SetClusterDB(d.gateway, nil)
 
 			_ = d.db.Cluster.Close()
 
@@ -1317,6 +1482,7 @@ func (d *Daemon) init() error {
 	d.firewall = firewall.New()
 	logger.Info("Firewall loaded driver", logger.Ctx{"driver": d.firewall})
 
+	cluster.SetClusterDB(d.gateway, d.db.Cluster)
 	err = cluster.NotifyUpgradeCompleted(d.State(), networkCert, d.serverCert())
 	if err != nil {
 		// Ignore the error, since it's not fatal for this particular
@@ -1324,8 +1490,6 @@ func (d *Daemon) init() error {
 		// offline.
 		logger.Warn("Could not notify all nodes of database upgrade", logger.Ctx{"err": err})
 	}
-
-	d.gateway.Cluster = d.db.Cluster
 
 	// Setup the user-agent.
 	if d.serverClustered {
@@ -1360,7 +1524,7 @@ func (d *Daemon) init() error {
 
 	// Mount the storage pools.
 	logger.Infof("Initializing storage pools")
-	err = storageStartup(d.State())
+	err = storageStartup(d.State)
 	if err != nil {
 		return err
 	}
@@ -1428,14 +1592,13 @@ func (d *Daemon) init() error {
 
 	d.proxy = proxy.FromConfig(d.globalConfig.ProxyHTTPS(), d.globalConfig.ProxyHTTP(), d.globalConfig.ProxyIgnoreHosts())
 
-	d.gateway.HeartbeatOfflineThreshold = d.globalConfig.OfflineThreshold()
+	d.gateway.SetHeartbeatOfflineThreshold(d.globalConfig.OfflineThreshold())
 	oidcIssuer, oidcClientID, oidcScope, oidcAudience, oidcClaim := d.globalConfig.OIDCServer()
 	syslogSocketEnabled := d.localConfig.SyslogSocket()
-	openfgaAPIURL, openfgaAPIToken, openfgaStoreID := d.globalConfig.OpenFGA()
 	instancePlacementScriptlet := d.globalConfig.InstancesPlacementScriptlet()
-	authorizationScriptlet := d.globalConfig.AuthorizationScriptlet()
 
 	d.endpoints.NetworkUpdateTrustedProxy(d.globalConfig.HTTPSTrustedProxy())
+	ws.SetTrustedOrigins(d.globalConfig.HTTPSAllowedWebsocketOrigin())
 	d.globalConfigMu.Unlock()
 
 	d.loggingController = logging.NewLoggingController(d.internalListener)
@@ -1460,20 +1623,10 @@ func (d *Daemon) init() error {
 		}
 	}
 
-	// Setup OpenFGA authorization.
-	if openfgaAPIURL != "" && openfgaStoreID != "" && openfgaAPIToken != "" {
-		err = d.setupOpenFGA(openfgaAPIURL, openfgaAPIToken, openfgaStoreID)
-		if err != nil {
-			return fmt.Errorf("Failed to configure OpenFGA: %w", err)
-		}
-	}
-
-	// Setup the authorization scriptlet.
-	if authorizationScriptlet != "" {
-		err = d.setupAuthorizationScriptlet(authorizationScriptlet)
-		if err != nil {
-			return err
-		}
+	// Setup authorization, loading every optional driver.
+	err = d.setupAuthorization(auth.DriverOpenFGA, auth.DriverScriptlet)
+	if err != nil {
+		return fmt.Errorf("Failed to configure authorization: %w", err)
 	}
 
 	// Setup BGP listener.
@@ -1532,11 +1685,25 @@ func (d *Daemon) init() error {
 		logger.Info("Started DNS server")
 	}
 
+	// Watch for DHCP lease and static host changes to send DNS NOTIFY messages.
+	err = networkZone.StartLeasesWatcher(d.shutdownCtx, d.State())
+	if err != nil {
+		logger.Warn("Failed to start network zones watcher", logger.Ctx{"err": err})
+	}
+
+	// Revert any evacuation state left by an interrupted operation, those only ever run on the member itself.
+	if d.serverClustered {
+		err = evacuateReconcileState(d.State(), d.serverName)
+		if err != nil {
+			logger.Warn("Failed reconciling cluster member evacuation state", logger.Ctx{"err": err})
+		}
+	}
+
 	// Setup the networks.
 	if !d.serverClustered || !d.db.Cluster.LocalNodeIsEvacuated() {
 		logger.Infof("Initializing networks")
 
-		err = networkStartup(d.State())
+		err = networkStartup(d.State)
 		if err != nil {
 			return err
 		}
@@ -1591,7 +1758,9 @@ func (d *Daemon) init() error {
 
 		d.devmonitor, err = fsmonitor.New(d.State().ShutdownCtx, prefixPath)
 		if err != nil {
-			return err
+			// The kernel limits are shared with the containers, don't let them keep the daemon down.
+			logger.Warn("Failed to start the device monitor, device hotplug is unavailable", logger.Ctx{"err": err})
+			d.devmonitor = fsmonitor.NewNoop(prefixPath)
 		}
 
 		// Remove incomplete k7d group members before loading the instances used for device registration and autostart.
@@ -1607,18 +1776,19 @@ func (d *Daemon) init() error {
 		// This should come after the event handler go routines have been started.
 		devicesRegister(instances)
 
-		// Setup seccomp handler
-		if d.os.SeccompListener {
-			seccompServer, err := seccomp.NewSeccompServer(d.State(), internalUtil.RunPath("seccomp.socket"), func(pid int32, state *state.State) (seccomp.Instance, error) {
-				return findContainerForPid(pid, state)
-			})
-			if err != nil {
-				return err
-			}
+		// Reap any forkproxy helpers left behind by an out-of-cgroup kill of the previous daemon.
+		cleanupOrphanedProxyHelpers(instances)
 
-			d.seccomp = seccompServer
-			logger.Info("Started seccomp handler", logger.Ctx{"path": internalUtil.RunPath("seccomp.socket")})
+		// Setup seccomp handler
+		seccompServer, err := seccomp.NewSeccompServer(d.State(), internalUtil.RunPath("seccomp.socket"), func(pid int32, state *state.State) (seccomp.Instance, error) {
+			return findContainerForPid(pid, state)
+		})
+		if err != nil {
+			return err
 		}
+
+		d.seccomp = seccompServer
+		logger.Info("Started seccomp handler", logger.Ctx{"path": internalUtil.RunPath("seccomp.socket")})
 
 		// Read the trusted certificates
 		updateCertificateCache(d)
@@ -1632,12 +1802,19 @@ func (d *Daemon) init() error {
 		return fmt.Errorf("Failed deleting volatile.last_state.ready: %w", err)
 	}
 
+	if !d.os.MockMode && systemdreport.Supported() {
+		d.systemdReportServer, err = systemdreport.Start(systemdreport.SocketPath, d.systemdReportSnapshot)
+		if err != nil {
+			logger.Warn("Failed starting systemd-report metrics", logger.Ctx{"err": err})
+		}
+	}
+
 	close(d.setupChan)
 
 	_ = d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Create warnings that have been collected
 		for _, w := range dbWarnings {
-			err := tx.UpsertWarningLocalNode(ctx, "", -1, -1, warningtype.Type(w.TypeCode), w.LastMessage)
+			err := tx.UpsertWarning(ctx, d.serverName, "", -1, -1, warningtype.Type(w.TypeCode), w.LastMessage)
 			if err != nil {
 				logger.Warn("Failed to create warning", logger.Ctx{"err": err})
 			}
@@ -1647,7 +1824,7 @@ func (d *Daemon) init() error {
 	})
 
 	// Resolve warnings older than the daemon start time
-	err = warnings.ResolveWarningsByLocalNodeOlderThan(d.db.Cluster, d.startTime)
+	err = warnings.ResolveWarningsByNodeOlderThan(d.db.Cluster, d.serverName, d.startTime)
 	if err != nil {
 		logger.Warn("Failed to resolve warnings", logger.Ctx{"err": err})
 	}
@@ -1693,10 +1870,16 @@ func (d *Daemon) init() error {
 
 		// Remove expired tokens (hourly)
 		d.tasks.Add(autoRemoveExpiredTokensTask(d))
+
+		// Cancel operations whose requestor lost access (every 30 seconds)
+		d.tasks.Add(operationsRecheckAccessTask(d))
 	}
 
 	// Start all background tasks
 	d.tasks.Start(d.shutdownCtx)
+
+	// Instance hooks may run during autostart, the state is ready for them.
+	d.stateReady.Cancel()
 
 	// Clean up after k7d forks that a restart interrupted.
 	instanceDrivers.K7dReconcileForks(d.State())
@@ -1716,9 +1899,15 @@ func (d *Daemon) init() error {
 }
 
 func (d *Daemon) startClusterTasks() {
+	// Get an updated cluster certificate if needed.
+	err := d.clusterSyncCertificate()
+	if err != nil {
+		logger.Warn("Failed to sync cluster certificate", logger.Ctx{"err": err})
+	}
+
 	// Add initial event listeners from global database members.
 	// Run asynchronously so that connecting to remote members doesn't delay starting up other cluster tasks.
-	go cluster.EventsUpdateListeners(d.endpoints, d.db.Cluster, d.serverCert, nil, d.events.Inject)
+	go cluster.EventsUpdateListeners(d.State(), nil, d.events.Inject)
 
 	// Heartbeats
 	d.taskClusterHeartbeat = d.clusterTasks.Add(cluster.HeartbeatTask(d.gateway))
@@ -1747,8 +1936,8 @@ func (d *Daemon) stopClusterTasks() {
 // numRunningInstances returns the number of running instances.
 func (d *Daemon) numRunningInstances(instances []instance.Instance) int {
 	count := 0
-	for _, instance := range instances {
-		if instance.IsRunning() {
+	for _, inst := range instances {
+		if inst.IsRunning() {
 			count = count + 1
 		}
 	}
@@ -1756,12 +1945,55 @@ func (d *Daemon) numRunningInstances(instances []instance.Instance) int {
 	return count
 }
 
+// closeGlobalDatabase closes the global database with a timeout as queries
+// stuck on an unreachable cluster can block it indefinitely.
+func closeGlobalDatabase(clusterDB *db.Cluster) {
+	done := make(chan struct{})
+	go func() {
+		err := clusterDB.Close()
+		if err != nil {
+			logger.Debug("Could not close global database cleanly", logger.Ctx{"err": err})
+		}
+
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		buf := make([]byte, 1024*1024)
+		n := runtime.Stack(buf, true)
+		logger.Warn("Timed out closing the global database", logger.Ctx{"goroutines": string(buf[:n])})
+	}
+}
+
 // Stop stops the shared daemon.
 func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 	logger.Info("Starting shutdown sequence", logger.Ctx{"signal": sig})
 
+	s := d.State()
+
+	evacuated := false
+	if sig == unix.SIGPWR && d.serverClustered && s.GlobalConfig.ShutdownAction() == "evacuate" && !s.DB.Cluster.LocalNodeIsEvacuated() {
+		// Handle early evacuation before proceeding with shutdown.
+		logger.Info("Evacuating cluster member")
+		err := evacuateShutdown(ctx, s, d.serverName)
+		if err != nil {
+			logger.Error("Failed to evacuate cluster member, falling back to regular shutdown", logger.Ctx{"err": err})
+		} else {
+			evacuated = true
+		}
+	}
+
 	// Cancelling the context will make everyone aware that we're shutting down.
 	d.shutdownCancel()
+
+	if d.systemdReportServer != nil {
+		err := d.systemdReportServer.Close()
+		if err != nil {
+			logger.Warn("Failed to stop systemd-report metrics", logger.Ctx{"err": err})
+		}
+	}
 
 	if d.loggingController != nil {
 		d.loggingController.Shutdown()
@@ -1773,14 +2005,13 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 		err := handoverMemberRole(d.State(), d.gateway)
 		if err != nil {
 			logger.Warn("Could not handover member's responsibilities", logger.Ctx{"err": err})
-			d.gateway.Kill()
+			d.gateway.Cancel()
+
+			if d.db.Cluster != nil {
+				closeGlobalDatabase(d.db.Cluster)
+			}
 		}
 	}
-
-	s := d.State()
-
-	// Stop any running minio processes cleanly before unmount storage pools.
-	miniod.StopAll()
 
 	var err error
 	var instances []instance.Instance
@@ -1797,8 +2028,8 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 			}
 
 			// Make all future queries fail fast as DB is not available.
-			d.gateway.Kill()
-			_ = d.db.Cluster.Close()
+			d.gateway.Cancel()
+			closeGlobalDatabase(d.db.Cluster)
 		}
 
 		if err == nil {
@@ -1831,15 +2062,19 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 		select {
 		case <-time.After(time.Minute):
 			logger.Error("Timed out waiting for image and backup volume")
+		case <-ctx.Done():
+			logger.Warn("Forced shutdown, no longer waiting for image and backup volume")
 		case <-done:
 		}
 
 		// Full shutdown requested.
 		if sig == unix.SIGPWR {
-			instancesShutdown(instances)
+			if !evacuated {
+				instancesShutdown(ctx, s, instances, s.GlobalConfig.ShutdownTimeout())
 
-			logger.Info("Stopping networks")
-			networkShutdown(s)
+				logger.Info("Stopping networks")
+				networkShutdown(s)
+			}
 
 			// Unmount storage pools after instances stopped.
 			logger.Info("Stopping storage pools")
@@ -1874,7 +2109,7 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 	}
 
 	if d.gateway != nil {
-		d.gateway.Kill()
+		d.gateway.Cancel()
 	}
 
 	errs := []error{}
@@ -1892,10 +2127,7 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 
 	if d.db.Cluster != nil {
 		logger.Info("Closing the database")
-		err := d.db.Cluster.Close()
-		if err != nil {
-			logger.Debug("Could not close global database cleanly", logger.Ctx{"err": err})
-		}
+		closeGlobalDatabase(d.db.Cluster)
 	}
 
 	if d.db != nil && d.db.Node != nil {
@@ -1903,7 +2135,20 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 	}
 
 	if d.gateway != nil {
-		trackError(d.gateway.Shutdown(), "Shutdown dqlite")
+		// Shut down the gateway with a timeout as its raft cleanup can get stuck on unreachable cluster members.
+		gatewayErr := make(chan error, 1)
+		go func() {
+			gatewayErr <- d.gateway.ShutdownServer()
+		}()
+
+		select {
+		case err := <-gatewayErr:
+			trackError(err, "Shutdown cowsql")
+		case <-time.After(10 * time.Second):
+			buf := make([]byte, 1024*1024)
+			n := runtime.Stack(buf, true)
+			logger.Warn("Timed out shutting down cowsql", logger.Ctx{"goroutines": string(buf[:n])})
+		}
 	}
 
 	if d.endpoints != nil {
@@ -1913,6 +2158,7 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 	if shouldUnmount {
 		logger.Info("Unmounting temporary filesystems")
 
+		_ = unix.Unmount(internalUtil.VarPath("devices"), unix.MNT_DETACH)
 		_ = unix.Unmount(internalUtil.VarPath("guestapi"), unix.MNT_DETACH)
 		_ = unix.Unmount(internalUtil.VarPath("shmounts"), unix.MNT_DETACH)
 
@@ -1942,40 +2188,83 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 	return err
 }
 
-// Setup OpenFGA.
-func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string) error {
-	var err error
+// setupAuthorization builds the authorization router from the current global configuration.
+func (d *Daemon) setupAuthorization(reload ...string) error {
+	d.authorizerMu.Lock()
+	defer d.authorizerMu.Unlock()
 
-	if d.authorizer != nil {
-		err := d.authorizer.StopService(d.shutdownCtx)
-		if err != nil {
-			logger.Error("Failed to stop authorizer service", logger.Ctx{"error": err})
+	optional := map[string]auth.Authorizer{}
+
+	// Carry over the optional drivers we are not reloading from the running router.
+	for _, name := range []string{auth.DriverOpenFGA, auth.DriverScriptlet} {
+		if slices.Contains(reload, name) {
+			continue
+		}
+
+		authDriver := d.authorizer.LoadedDriver(name)
+		if authDriver != nil {
+			optional[name] = authDriver
 		}
 	}
 
-	if apiURL == "" || apiToken == "" || storeID == "" {
-		// Reset to default authorizer.
-		d.authorizer, err = auth.LoadAuthorizer(d.shutdownCtx, auth.DriverTLS, logger.Log, d.clientCerts)
+	if slices.Contains(reload, auth.DriverOpenFGA) {
+		openfgaAPIURL, openfgaAPIToken, openfgaStoreID, openfgaTLSIdentifier := d.globalConfig.OpenFGA()
+
+		// Stop the previously loaded OpenFGA driver if loaded.
+		previousOpenFGA := d.authorizer.LoadedDriver(auth.DriverOpenFGA)
+		if previousOpenFGA != nil {
+			err := previousOpenFGA.StopService(d.shutdownCtx)
+			if err != nil {
+				logger.Error("Failed to stop OpenFGA authorizer service", logger.Ctx{"error": err})
+			}
+		}
+
+		if openfgaAPIURL != "" && openfgaStoreID != "" && openfgaAPIToken != "" {
+			openfgaDriver, err := d.setupOpenFGA(openfgaAPIURL, openfgaAPIToken, openfgaStoreID, openfgaTLSIdentifier)
+			if err != nil {
+				return err
+			}
+
+			optional[auth.DriverOpenFGA] = openfgaDriver
+		}
+	}
+
+	if slices.Contains(reload, auth.DriverScriptlet) {
+		scriptletDriver, err := d.setupAuthorizationScriptlet(d.globalConfig.AuthorizationScriptlet())
 		if err != nil {
 			return err
 		}
 
-		return nil
+		if scriptletDriver != nil {
+			optional[auth.DriverScriptlet] = scriptletDriver
+		}
 	}
 
+	return d.authorizer.Configure(d.globalConfig.AuthorizationClientRoutes(), optional, d.globalConfig.TrustCACertificates())
+}
+
+// setupAuthorizationScriptlet loads scriptlet driver.
+func (d *Daemon) setupAuthorizationScriptlet(scriptlet string) (auth.Authorizer, error) {
+	err := scriptletLoad.AuthorizationSet(scriptlet)
+	if err != nil {
+		return nil, fmt.Errorf("Failed saving authorization scriptlet: %w", err)
+	}
+
+	if scriptlet == "" {
+		return nil, nil
+	}
+
+	return auth.LoadAuthorizer(d.shutdownCtx, auth.DriverScriptlet, logger.Log, d.clientCerts)
+}
+
+// setupOpenFGA loads the OpenFGA authorization driver.
+func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string, tlsIdentifier string) (auth.Authorizer, error) {
 	config := map[string]any{
-		"openfga.api.url":   apiURL,
-		"openfga.api.token": apiToken,
-		"openfga.store.id":  storeID,
+		"authorization.openfga.api.url":        apiURL,
+		"authorization.openfga.api.token":      apiToken,
+		"authorization.openfga.store.id":       storeID,
+		"authorization.openfga.tls.identifier": tlsIdentifier,
 	}
-
-	reverter := revert.New()
-	defer reverter.Fail()
-
-	reverter.Add(func() {
-		// Reset to default authorizer.
-		d.authorizer, _ = auth.LoadAuthorizer(d.shutdownCtx, auth.DriverTLS, logger.Log, d.clientCerts)
-	})
 
 	// Build the list of resources to update the model.
 	refreshResources := func() (*auth.Resources, error) {
@@ -1983,11 +2272,11 @@ func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string) er
 
 		leaderAddress, err := d.gateway.LeaderAddress()
 		if err != nil {
-			if errors.Is(err, cluster.ErrNodeIsNotClustered) {
-				isLeader = true
-			} else {
+			if !errors.Is(err, membership.ErrNodeIsNotClustered) {
 				return nil, err
 			}
+
+			isLeader = true
 		} else if leaderAddress == d.localConfig.ClusterAddress() {
 			isLeader = true
 		}
@@ -2072,21 +2361,23 @@ func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string) er
 				return err
 			}
 
-			err = query.Scan(ctx, tx.Tx(), "SELECT instances.name, projects.name FROM instances JOIN projects ON projects.id=instances.project_id", func(scan func(dest ...any) error) error {
-				var instanceName string
-				var projectName string
-				err := scan(&instanceName, &projectName)
-				if err != nil {
-					return err
+			resources.InstanceSecurityTags = map[auth.Object][]string{}
+			err = tx.InstanceList(ctx, func(dbInst db.InstanceArgs, p api.Project) error {
+				instanceObject := auth.ObjectInstance(dbInst.Project, dbInst.Name)
+				resources.InstanceObjects = append(resources.InstanceObjects, instanceObject)
+
+				tags := util.SplitNTrimSpace(db.ExpandInstanceConfig(dbInst.Config, dbInst.Profiles)["security.tags"], ",", -1, true)
+				if len(tags) > 0 {
+					resources.InstanceSecurityTags[instanceObject] = tags
 				}
 
-				resources.InstanceObjects = append(resources.InstanceObjects, auth.ObjectInstance(projectName, instanceName))
 				return nil
 			})
 			if err != nil {
 				return err
 			}
 
+			defaultNetworks := []string{}
 			err = query.Scan(ctx, tx.Tx(), "SELECT networks.name, projects.name FROM networks JOIN projects ON projects.id=networks.project_id", func(scan func(dest ...any) error) error {
 				var networkName string
 				var projectName string
@@ -2095,11 +2386,49 @@ func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string) er
 					return err
 				}
 
+				if projectName == api.ProjectDefaultName {
+					defaultNetworks = append(defaultNetworks, networkName)
+				}
+
 				resources.NetworkObjects = append(resources.NetworkObjects, auth.ObjectNetwork(projectName, networkName))
 				return nil
 			})
 			if err != nil {
 				return err
+			}
+
+			// Get the project config keys relevant to network sharing.
+			projectConfigs := map[string]map[string]string{}
+			err = query.Scan(ctx, tx.Tx(), "SELECT projects.name, projects_config.key, projects_config.value FROM projects_config JOIN projects ON projects.id=projects_config.project_id WHERE projects_config.key IN ('restricted', 'features.networks', 'restricted.networks.access')", func(scan func(dest ...any) error) error {
+				var projectName string
+				var key string
+				var value string
+				err := scan(&projectName, &key, &value)
+				if err != nil {
+					return err
+				}
+
+				if projectConfigs[projectName] == nil {
+					projectConfigs[projectName] = map[string]string{}
+				}
+
+				projectConfigs[projectName][key] = value
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+
+			// Compute the networks shared from the default project into other projects.
+			resources.NetworkShareObjects = map[string][]auth.Object{}
+			for projectName, config := range projectConfigs {
+				p := api.Project{Name: projectName, ProjectPut: api.ProjectPut{Config: config}}
+
+				for _, networkName := range defaultNetworks {
+					if project.NetworkSharedFromDefault(&p, networkName) {
+						resources.NetworkShareObjects[projectName] = append(resources.NetworkShareObjects[projectName], auth.ObjectNetwork(api.ProjectDefaultName, networkName))
+					}
+				}
 			}
 
 			err = query.Scan(ctx, tx.Tx(), "SELECT networks_acls.name, projects.name FROM networks_acls JOIN projects ON projects.id=networks_acls.project_id", func(scan func(dest ...any) error) error {
@@ -2221,47 +2550,7 @@ func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string) er
 		return &resources, nil
 	}
 
-	openfgaAuthorizer, err := auth.LoadAuthorizer(d.shutdownCtx, auth.DriverOpenFGA, logger.Log, d.clientCerts, auth.WithConfig(config), auth.WithResourcesFunc(refreshResources))
-	if err != nil {
-		return err
-	}
-
-	d.authorizer = openfgaAuthorizer
-
-	reverter.Success()
-	return nil
-}
-
-// Setup authorization scriptlet.
-func (d *Daemon) setupAuthorizationScriptlet(scriptlet string) error {
-	err := scriptletLoad.AuthorizationSet(scriptlet)
-	if err != nil {
-		return fmt.Errorf("Failed saving authorization scriptlet: %w", err)
-	}
-
-	if scriptlet == "" {
-		// Reset to default authorizer.
-		d.authorizer, err = auth.LoadAuthorizer(d.shutdownCtx, auth.DriverTLS, logger.Log, d.clientCerts)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	}
-
-	// Fail if not using the default tls or scriptlet authorizer.
-	switch d.authorizer.(type) {
-	case *auth.TLS, *auth.Scriptlet:
-		d.authorizer, err = auth.LoadAuthorizer(d.shutdownCtx, auth.DriverScriptlet, logger.Log, d.clientCerts)
-		if err != nil {
-			return err
-		}
-
-	default:
-		return errors.New("Attempting to setup scriptlet authorization while another authorizer is already set")
-	}
-
-	return nil
+	return auth.LoadAuthorizer(d.shutdownCtx, auth.DriverOpenFGA, logger.Log, d.clientCerts, auth.WithConfig(config), auth.WithResourcesFunc(refreshResources))
 }
 
 // Syslog listener.
@@ -2296,9 +2585,9 @@ func initializeDbObject(d *Daemon) error {
 
 	// Hook to run when the local database is created from scratch. It will
 	// create the default profile and mark all patches as applied.
-	freshHook := func(db *db.Node) error {
+	freshHook := func(nodeDB *db.Node) error {
 		for _, patchName := range patchesGetNames() {
-			err := db.MarkPatchAsApplied(patchName)
+			err := nodeDB.MarkPatchAsApplied(patchName)
 			if err != nil {
 				return err
 			}
@@ -2313,125 +2602,6 @@ func initializeDbObject(d *Daemon) error {
 	}
 
 	return nil
-}
-
-// hasMemberStateChanged returns true if the number of members, their addresses or state has changed.
-func (d *Daemon) hasMemberStateChanged(heartbeatData *cluster.APIHeartbeat) bool {
-	// No previous heartbeat data.
-	if d.lastNodeList == nil {
-		return true
-	}
-
-	// Member count has changed.
-	if len(d.lastNodeList.Members) != len(heartbeatData.Members) {
-		return true
-	}
-
-	// Check for member address or state changes.
-	for lastMemberID, lastMember := range d.lastNodeList.Members {
-		if heartbeatData.Members[lastMemberID].Address != lastMember.Address {
-			return true
-		}
-
-		if heartbeatData.Members[lastMemberID].Online != lastMember.Online {
-			return true
-		}
-	}
-
-	return false
-}
-
-// heartbeatHandler handles heartbeat requests from other cluster members.
-func (d *Daemon) heartbeatHandler(w http.ResponseWriter, _ *http.Request, isLeader bool, hbData *cluster.APIHeartbeat) {
-	var err error
-
-	// Look for time skews.
-	now := time.Now().UTC()
-
-	if hbData.Time.Add(5*time.Second).Before(now) || hbData.Time.Add(-5*time.Second).After(now) {
-		if !d.timeSkew {
-			logger.Warn("Time skew detected between leader and local", logger.Ctx{"leaderTime": hbData.Time, "localTime": now})
-
-			if d.db.Cluster != nil {
-				err := d.db.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-					return tx.UpsertWarningLocalNode(ctx, "", -1, -1, warningtype.ClusterTimeSkew, fmt.Sprintf("leaderTime: %s, localTime: %s", hbData.Time, now))
-				})
-				if err != nil {
-					logger.Warn("Failed to create cluster time skew warning", logger.Ctx{"err": err})
-				}
-			}
-		}
-
-		d.timeSkew = true
-	} else {
-		if d.timeSkew {
-			logger.Warn("Time skew resolved")
-
-			if d.db.Cluster != nil {
-				err := warnings.ResolveWarningsByLocalNodeAndType(d.db.Cluster, warningtype.ClusterTimeSkew)
-				if err != nil {
-					logger.Warn("Failed to resolve cluster time skew warning", logger.Ctx{"err": err})
-				}
-			}
-
-			d.timeSkew = false
-		}
-	}
-
-	// Extract the raft nodes from the heartbeat info.
-	raftNodes := make([]db.RaftNode, 0)
-	for _, node := range hbData.Members {
-		if node.RaftID > 0 {
-			raftNodes = append(raftNodes, db.RaftNode{
-				NodeInfo: dqliteClient.NodeInfo{
-					ID:      node.RaftID,
-					Address: node.Address,
-					Role:    db.RaftRole(node.RaftRole),
-				},
-				Name: node.Name,
-			})
-		}
-	}
-
-	// Check we have been sent at least 1 raft node before wiping our set.
-	if len(raftNodes) <= 0 {
-		logger.Error("Empty raft member set received")
-		http.Error(w, "400 Empty raft member set received", http.StatusBadRequest)
-		return
-	}
-
-	// Accept raft node list from any heartbeat type so that we get freshest data quickly.
-	logger.Debug("Replace current raft nodes", logger.Ctx{"raftMembers": raftNodes})
-	err = d.db.Node.Transaction(context.TODO(), func(ctx context.Context, tx *db.NodeTx) error {
-		return tx.ReplaceRaftNodes(raftNodes)
-	})
-	if err != nil {
-		logger.Error("Error updating raft members", logger.Ctx{"err": err})
-		http.Error(w, "500 failed to update raft nodes", http.StatusInternalServerError)
-		return
-	}
-
-	if hbData.FullStateList {
-		// If there is an ongoing heartbeat round (and by implication this is the leader), then this could
-		// be a problem because it could be broadcasting the stale member state information which in turn
-		// could lead to incorrect decisions being made. So calling heartbeatRestart will request any
-		// ongoing heartbeat round to cancel itself prematurely and restart another one. If there is no
-		// ongoing heartbeat round or this member isn't the leader then this function call is a no-op and
-		// will return false. If the heartbeat is restarted, then the heartbeat refresh task will be called
-		// at the end of the heartbeat so no need to do it here.
-		if !isLeader || !d.gateway.HeartbeatRestart() {
-			// Run heartbeat refresh task async so heartbeat response is sent to leader straight away.
-			go d.nodeRefreshTask(hbData, isLeader, nil)
-		}
-	} else {
-		if isLeader {
-			logger.Error("Partial heartbeat should not be sent to leader")
-			http.Error(w, "400 Partial heartbeat should not be sent to leader", http.StatusBadRequest)
-			return
-		}
-
-		logger.Debug("Partial heartbeat received")
-	}
 }
 
 // nodeRefreshTask is run when a full state heartbeat is sent (on the leader) or received (by a non-leader member).
@@ -2461,7 +2631,7 @@ func (d *Daemon) nodeRefreshTask(heartbeatData *cluster.APIHeartbeat, isLeader b
 
 	// If the max version of the cluster has changed, check whether we need to upgrade.
 	if d.lastNodeList == nil || d.lastNodeList.Version.APIExtensions != heartbeatData.Version.APIExtensions || d.lastNodeList.Version.Schema != heartbeatData.Version.Schema {
-		err := cluster.MaybeUpdate(s)
+		err := membership.MaybeUpdate(d.gateway)
 		if err != nil {
 			logger.Error("Error updating", logger.Ctx{"err": err})
 			return
@@ -2477,22 +2647,13 @@ func (d *Daemon) nodeRefreshTask(heartbeatData *cluster.APIHeartbeat, isLeader b
 		logger.Error("Error restarting OVN networks", logger.Ctx{"err": err})
 	}
 
-	if d.hasMemberStateChanged(heartbeatData) {
-		logger.Info("Cluster status has changed, refreshing")
-
-		// Refresh cluster certificates cached.
-		updateCertificateCache(d)
-	}
-
 	// Refresh event listeners from heartbeat members (after certificates refreshed if needed).
 	// Run asynchronously so that connecting to remote members doesn't delay other heartbeat tasks.
 	wg := sync.WaitGroup{}
 
-	wg.Add(1)
-	go func() {
-		cluster.EventsUpdateListeners(d.endpoints, d.db.Cluster, d.serverCert, heartbeatData.Members, d.events.Inject)
-		wg.Done()
-	}()
+	wg.Go(func() {
+		cluster.EventsUpdateListeners(d.State(), heartbeatData.Members, d.events.Inject)
+	})
 
 	// Only update the node list if there are no state change task failures.
 	// If there are failures, then we leave the old state so that we can re-try the tasks again next heartbeat.
@@ -2510,9 +2671,9 @@ func (d *Daemon) nodeRefreshTask(heartbeatData *cluster.APIHeartbeat, isLeader b
 		onlineVoters := 0
 		onlineStandbys := 0
 
-		for _, node := range heartbeatData.Members {
-			role := db.RaftRole(node.RaftRole)
-			if node.Online {
+		for _, member := range heartbeatData.Members {
+			role := db.RaftRole(member.RaftRole)
+			if member.Online {
 				// Count online members that have voter or stand-by raft role.
 				switch role {
 				case db.RaftVoter:
@@ -2521,12 +2682,12 @@ func (d *Daemon) nodeRefreshTask(heartbeatData *cluster.APIHeartbeat, isLeader b
 					onlineStandbys++
 				}
 
-				if node.RaftID == 0 {
+				if member.RaftID == 0 {
 					hasNodesNotPartOfRaft = true
 				}
 
 				// Check if a 'database-client' node currently has a raft role other than 'spare'.
-				if slices.Contains(node.Roles, db.ClusterRoleDatabaseClient) && node.RaftRole != int(db.RaftSpare) {
+				if slices.Contains(member.Roles, string(db.ClusterRoleDatabaseClient)) && member.RaftRole != int(db.RaftSpare) {
 					hasDbClientToProcess = true
 				}
 			} else if role != db.RaftSpare {
@@ -2544,7 +2705,7 @@ func (d *Daemon) nodeRefreshTask(heartbeatData *cluster.APIHeartbeat, isLeader b
 			d.clusterMembershipMutex.Lock()
 			logger.Debug("Rebalancing member roles in heartbeat", logger.Ctx{"local": localClusterAddress})
 			err := rebalanceMemberRoles(d.State(), d.gateway, nil, unavailableMembers)
-			if err != nil && !errors.Is(err, cluster.ErrNotLeader) {
+			if err != nil && !errors.Is(err, membership.ErrNotLeader) {
 				logger.Warn("Could not rebalance cluster member roles", logger.Ctx{"err": err, "local": localClusterAddress})
 			}
 
@@ -2555,7 +2716,7 @@ func (d *Daemon) nodeRefreshTask(heartbeatData *cluster.APIHeartbeat, isLeader b
 			d.clusterMembershipMutex.Lock()
 			logger.Debug("Upgrading members without raft role in heartbeat", logger.Ctx{"local": localClusterAddress})
 			err := upgradeNodesWithoutRaftRole(d.State(), d.gateway)
-			if err != nil && !errors.Is(err, cluster.ErrNotLeader) {
+			if err != nil && !errors.Is(err, membership.ErrNotLeader) {
 				logger.Warn("Failed upgrading raft roles:", logger.Ctx{"err": err, "local": localClusterAddress})
 			}
 
@@ -2584,6 +2745,10 @@ func (d *Daemon) setupOVN() error {
 	ovnSBAddr, err := vswitch.GetOVNSouthboundDBRemoteAddress(d.shutdownCtx)
 	if err != nil {
 		return fmt.Errorf("Failed to get OVN southbound connection string: %w", err)
+	}
+
+	if ovnSBAddr == "" {
+		return errors.New("OVN southbound connection string isn't set in Open vSwitch (external_ids:ovn-remote)")
 	}
 
 	// Get the OVN northbound address.
@@ -2631,6 +2796,34 @@ func (d *Daemon) setupOVN() error {
 	d.ovnsb = ovnsb
 
 	return nil
+}
+
+// hasOVNNetworks checks whether any project has an OVN network.
+func (d *Daemon) hasOVNNetworks() (bool, error) {
+	found := false
+
+	err := d.db.Cluster.Transaction(d.shutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		networks, err := tx.GetCreatedNetworks(ctx)
+		if err != nil {
+			return err
+		}
+
+		for _, projectNetworks := range networks {
+			for _, network := range projectNetworks {
+				if network.Type == "ovn" {
+					found = true
+					return nil
+				}
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return found, nil
 }
 
 func (d *Daemon) getOVN() (*ovn.NB, *ovn.SB, error) {
@@ -2709,4 +2902,72 @@ func (d *Daemon) getLinstor() (*linstor.Client, error) {
 	}
 
 	return d.linstor, nil
+}
+
+// clusterSyncCertificate retrieves the cluster certificate from the leader and applies it
+// locally if it's a newer certificate for our existing private key. This catches up members
+// which were offline during a cluster certificate renewal.
+func (d *Daemon) clusterSyncCertificate() error {
+	// Skip if we're the leader.
+	leaderAddress, err := d.gateway.LeaderAddress()
+	if err != nil {
+		return err
+	}
+
+	if leaderAddress == d.localConfig.ClusterAddress() {
+		return nil
+	}
+
+	// Retrieve the leader's certificate chain.
+	leaderCerts, err := localtls.GetRemoteCertificates(fmt.Sprintf("https://%s", leaderAddress), version.UserAgent)
+	if err != nil {
+		return fmt.Errorf("Failed to retrieve cluster certificate from leader: %w", err)
+	}
+
+	leaderCert := leaderCerts[0]
+
+	var leaderCertPEM []byte
+	for _, cert := range leaderCerts {
+		leaderCertPEM = append(leaderCertPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+	}
+
+	// Skip if the leader certificate doesn't match our private key (full cluster renewal).
+	networkCert := d.endpoints.NetworkCert()
+
+	_, err = tls.X509KeyPair(leaderCertPEM, networkCert.PrivateKey())
+	if err != nil {
+		return nil
+	}
+
+	// Skip if the leader certificate isn't newer than ours.
+	localCert, err := networkCert.PublicKeyX509()
+	if err != nil {
+		return err
+	}
+
+	if !leaderCert.NotBefore.After(localCert.NotBefore) {
+		return nil
+	}
+
+	// Write the new certificate to disk.
+	err = internalUtil.WriteCert(d.os.VarDir, "cluster", leaderCertPEM, networkCert.PrivateKey(), nil)
+	if err != nil {
+		return err
+	}
+
+	// Apply the new certificate.
+	newCert, err := internalUtil.LoadClusterCert(d.os.VarDir)
+	if err != nil {
+		return err
+	}
+
+	d.endpoints.NetworkUpdateCert(newCert)
+	d.gateway.NetworkUpdateCert(newCert)
+
+	// Resolve warning of this type.
+	_ = warnings.ResolveWarningsByNodeAndType(d.db.Cluster, d.serverName, warningtype.UnableToUpdateClusterCertificate)
+
+	logger.Info("Updated cluster certificate from leader")
+
+	return nil
 }

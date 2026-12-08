@@ -17,7 +17,8 @@ import (
 	"github.com/digitalocean/go-smbios/smbios"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 var sysDevicesCPU = "/sys/devices/system/cpu"
@@ -28,7 +29,7 @@ func GetCPUIsolated() []int64 {
 
 	isolatedCpusInt := []int64{}
 	if sysfsExists(isolatedPath) {
-		buf, err := os.ReadFile(isolatedPath)
+		buf, err := readKernelFile(isolatedPath)
 		if err != nil {
 			return isolatedCpusInt
 		}
@@ -46,13 +47,16 @@ func GetCPUIsolated() []int64 {
 	return isolatedCpusInt
 }
 
+// maxRangedListSize bounds the entries a CPU or NUMA set may expand to.
+const maxRangedListSize = 65536
+
 // parseRangedListToInt64Slice takes an `input` of the form "1,2,8-10,5-7" and returns a slice of int64s
 // containing the expanded list of numbers. In this example, the returned slice would be [1,2,8,9,10,5,6,7].
 // The elements in the output slice are meant to represent hardware entity identifiers (e.g, either CPU or NUMA node IDs).
 func parseRangedListToInt64Slice(input string) ([]int64, error) {
 	res := []int64{}
-	chunks := strings.Split(input, ",")
-	for _, chunk := range chunks {
+	chunks := strings.SplitSeq(input, ",")
+	for chunk := range chunks {
 		if strings.Contains(chunk, "-") {
 			// Range
 			fields := strings.SplitN(chunk, "-", 2)
@@ -68,6 +72,11 @@ func parseRangedListToInt64Slice(input string) ([]int64, error) {
 			high, err := strconv.ParseInt(fields[1], 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("Invalid CPU/NUMA set value: %w", err)
+			}
+
+			// Refuse what no system can have before expanding.
+			if high >= maxRangedListSize || int64(len(res))+high-low+1 > maxRangedListSize {
+				return nil, fmt.Errorf("Invalid CPU/NUMA set value: %q", input)
 			}
 
 			for i := low; i <= high; i++ {
@@ -138,7 +147,7 @@ func getCPUCache(path string) ([]api.ResourcesCPUCache, error) {
 		cache.Level = cacheLevel
 
 		// Get the cache size
-		content, err := os.ReadFile(filepath.Join(entryPath, "size"))
+		content, err := readKernelFile(filepath.Join(entryPath, "size"))
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "size"), err)
@@ -153,7 +162,7 @@ func getCPUCache(path string) ([]api.ResourcesCPUCache, error) {
 				cacheSizeStr = strings.TrimSuffix(cacheSizeStr, "K")
 			}
 
-			cacheSize, err := strconv.ParseUint((cacheSizeStr), 10, 64)
+			cacheSize, err := strconv.ParseUint(cacheSizeStr, 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("Failed to parse cache size: %w", err)
 			}
@@ -162,7 +171,7 @@ func getCPUCache(path string) ([]api.ResourcesCPUCache, error) {
 		}
 
 		// Get the cache type
-		cacheType, err := os.ReadFile(filepath.Join(entryPath, "type"))
+		cacheType, err := readKernelFile(filepath.Join(entryPath, "type"))
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "type"), err)
@@ -185,7 +194,7 @@ func getCPUdmi() (string, string, error) {
 		return "", "", err
 	}
 
-	defer func() { _ = stream.Close() }()
+	defer logger.WarnOnError(stream.Close, "Failed to close stream")
 
 	// Decode SMBIOS structures.
 	d := smbios.NewDecoder(stream)
@@ -230,7 +239,7 @@ func GetCPU() (*api.ResourcesCPU, error) {
 		return nil, fmt.Errorf("Failed to open /proc/cpuinfo: %w", err)
 	}
 
-	defer func() { _ = f.Close() }()
+	defer logger.WarnOnError(f.Close, "Failed to close file")
 	cpuInfo := bufio.NewScanner(f)
 
 	// List all the CPUs
@@ -285,6 +294,11 @@ func GetCPU() (*api.ResourcesCPU, error) {
 			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "topology", "die_id"), err)
 		}
 
+		cpuCluster, err := readInt(filepath.Join(entryPath, "topology", "cluster_id"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "topology", "cluster_id"), err)
+		}
+
 		// Handle missing architecture support.
 		if cpuSocket == -1 {
 			cpuSocket = 0
@@ -296,6 +310,11 @@ func GetCPU() (*api.ResourcesCPU, error) {
 
 		if cpuDie == -1 {
 			cpuDie = 0
+		}
+
+		// The kernel reports 65535 when clusters aren't enumerated.
+		if cpuCluster == -1 || cpuCluster == 65535 {
+			cpuCluster = 0
 		}
 
 		// Grab socket data if needed
@@ -445,14 +464,31 @@ func GetCPU() (*api.ResourcesCPU, error) {
 			cpuCores[cpuSocket] = map[string]*api.ResourcesCPUCore{}
 		}
 
-		// Grab core data if needed
-		coreIndex := fmt.Sprintf("%d_%d", cpuDie, cpuCore)
+		// Grab core data if needed.
+		// Use the kernel's thread siblings list to group threads into cores as core_id
+		// isn't unique on ARM big.LITTLE systems where it restarts in every cluster.
+		coreIndex := ""
+		for _, name := range []string{"thread_siblings_list", "core_cpus_list"} {
+			value, err := readKernelFile(filepath.Join(entryPath, "topology", name))
+			if err == nil {
+				coreIndex = strings.TrimSpace(string(value))
+				break
+			}
+		}
+
+		if coreIndex == "" {
+			coreIndex = fmt.Sprintf("%d_%d", cpuDie, cpuCore)
+		}
+
 		resCore, ok := cpuCores[cpuSocket][coreIndex]
 		if !ok {
 			resCore = &api.ResourcesCPUCore{}
 
 			// Core number
 			resCore.Core = uint64(cpuCore)
+
+			// Cluster number
+			resCore.Cluster = uint64(cpuCluster)
 
 			// Die number
 			resCore.Die = uint64(cpuDie)
@@ -525,7 +561,7 @@ func GetCPU() (*api.ResourcesCPU, error) {
 		coreFrequencyCount := uint64(0)
 
 		// Add the cores.
-		cores := map[int64]api.ResourcesCPUCore{}
+		cores := make([]api.ResourcesCPUCore, 0, len(cpuCores[int64(socket.Socket)]))
 
 		for _, core := range cpuCores[int64(socket.Socket)] {
 			if core.Frequency > 0 {
@@ -533,19 +569,30 @@ func GetCPU() (*api.ResourcesCPU, error) {
 				coreFrequencyCount++
 			}
 
-			cores[int64(core.Core)] = *core
+			cores = append(cores, *core)
 		}
 
-		for _, k := range sortedMapKeys(cores) {
-			socket.Cores = append(socket.Cores, cores[k])
-		}
+		// Sort by cluster and core, with the first thread ID as tie-break
+		// for identical identifiers on kernels without cluster support.
+		sort.SliceStable(cores, func(i int, j int) bool {
+			if cores[i].Cluster != cores[j].Cluster {
+				return cores[i].Cluster < cores[j].Cluster
+			}
+
+			if cores[i].Core != cores[j].Core {
+				return cores[i].Core < cores[j].Core
+			}
+
+			return cores[i].Threads[0].ID < cores[j].Threads[0].ID
+		})
+
+		socket.Cores = append(socket.Cores, cores...)
 
 		// Record average frequency
 		if coreFrequencyCount > 0 {
 			socket.Frequency = coreFrequency / coreFrequencyCount
 		}
 
-		sort.SliceStable(socket.Cores, func(i int, j int) bool { return socket.Cores[i].Core < socket.Cores[j].Core })
 		cpu.Sockets = append(cpu.Sockets, *socket)
 	}
 

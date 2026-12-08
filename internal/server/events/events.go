@@ -10,10 +10,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/cancel"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/cancel"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // EventSource indicates the source of an event.
@@ -66,8 +66,30 @@ func (s *Server) SetLocalLocation(location string) {
 	s.location = location
 }
 
+// CloseListeners closes the listeners opened by a matching identity.
+func (s *Server) CloseListeners(match func(protocol string, username string) bool) {
+	matched := []*Listener{}
+
+	s.lock.Lock()
+	for _, listener := range s.listeners {
+		listener.lock.Lock()
+		if listener.username != "" && match(listener.protocol, listener.username) {
+			matched = append(matched, listener)
+		}
+
+		listener.lock.Unlock()
+	}
+
+	s.lock.Unlock()
+
+	// Close outside of the lock, closing logs and log entries are broadcast as events.
+	for _, listener := range matched {
+		listener.Close()
+	}
+}
+
 // AddListener creates and returns a new event listener.
-func (s *Server) AddListener(projectName string, allProjects bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string) (*Listener, error) {
+func (s *Server) AddListener(projectName string, allProjects bool, serverEvents bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string) (*Listener, error) {
 	if allProjects && projectName != "" {
 		return nil, errors.New("Cannot specify project name when listening for events on all projects")
 	}
@@ -85,9 +107,11 @@ func (s *Server) AddListener(projectName string, allProjects bool, projectPermis
 			done:                    cancel.New(context.Background()),
 			id:                      uuid.New().String(),
 			recvFunc:                recvFunc,
+			writeQueue:              make(chan api.Event, eventQueueSize),
 		},
 
 		allProjects:           allProjects,
+		serverEvents:          serverEvents,
 		projectName:           projectName,
 		projectPermissionFunc: projectPermissionFunc,
 		excludeSources:        excludeSources,
@@ -144,10 +168,6 @@ func (s *Server) Inject(event api.Event, eventSource EventSource) {
 		if !s.debug && logEntry.Level == "debug" {
 			return
 		}
-
-		if !s.debug && !s.verbose && logEntry.Level == "info" {
-			return
-		}
 	}
 
 	err := s.broadcast(event, eventSource)
@@ -169,14 +189,33 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 		event.Location = s.location
 	}
 
-	// If a notification hook is present, then call it for locally produced events.
-	// This can be used to send local events to another target (such as an event-hub member).
-	if s.notify != nil && eventSource == EventSourceLocal {
-		s.notify(event)
+	notify := s.notify
+	listeners := make([]*Listener, 0, len(s.listeners))
+	for _, listener := range s.listeners {
+		listeners = append(listeners, listener)
 	}
 
-	listeners := s.listeners
+	s.lock.Unlock()
+
+	// Dispatch outside of the lock as both the notification hook and the listener filters can block,
+	// which would otherwise also block anything logging (logging is fed back through broadcast).
+	if notify != nil && eventSource == EventSourceLocal {
+		notify(event)
+	}
+
+	removeListener := func(listener *Listener) {
+		s.lock.Lock()
+		delete(s.listeners, listener.id)
+		s.lock.Unlock()
+	}
+
 	for _, listener := range listeners {
+		// Drop listeners that are already gone.
+		if listener.IsClosed() {
+			removeListener(listener)
+			continue
+		}
+
 		// If the event is project specific, check if the listener is requesting events from that project.
 		if event.Project != "" && !listener.allProjects && event.Project != listener.projectName {
 			continue
@@ -184,6 +223,11 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 
 		// If the event is project specific, ensure we have permission to view it.
 		if event.Project != "" && !listener.projectPermissionFunc(auth.ObjectProject(event.Project)) {
+			continue
+		}
+
+		// Events without a project are server-wide and describe other projects' resources.
+		if event.Project == "" && !listener.serverEvents {
 			continue
 		}
 
@@ -200,34 +244,13 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 			continue
 		}
 
-		go func(listener *Listener, event api.Event) {
-			// Check that the listener still exists
-			if listener == nil {
-				return
-			}
-
-			// Make sure we're not done already
-			if listener.IsClosed() {
-				// Remove the listener from the list
-				s.lock.Lock()
-				delete(s.listeners, listener.id)
-				s.lock.Unlock()
-				return
-			}
-
-			err := listener.WriteJSON(event)
-			if err != nil {
-				// Remove the listener from the list
-				s.lock.Lock()
-				delete(s.listeners, listener.id)
-				s.lock.Unlock()
-
-				listener.Close()
-			}
-		}(listener, event)
+		// Queue the event so a slow listener doesn't hold up the others or lose ordering.
+		err := listener.enqueue(event)
+		if err != nil {
+			removeListener(listener)
+			listener.Close()
+		}
 	}
-
-	s.lock.Unlock()
 
 	return nil
 }
@@ -237,8 +260,20 @@ type Listener struct {
 	listenerCommon
 
 	allProjects           bool
+	serverEvents          bool
 	projectName           string
 	projectPermissionFunc auth.PermissionChecker
 	excludeSources        []EventSource
 	excludeLocations      []string
+	protocol              string
+	username              string
+}
+
+// SetRequestor records the identity the listener was opened with.
+func (l *Listener) SetRequestor(protocol string, username string) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+
+	l.protocol = protocol
+	l.username = username
 }

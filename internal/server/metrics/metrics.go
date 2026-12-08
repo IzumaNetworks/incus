@@ -2,12 +2,28 @@ package metrics
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/auth"
 )
+
+// ProcsTotal is a gauge according to the OpenMetrics spec as its value can decrease.
+var metricTypeGauges = []MetricType{
+	ClusterMemberGroup,
+	ClusterMemberInfo,
+	ClusterMemberRole,
+	ClusterMemberStatus,
+	CPUs,
+	GoGoroutines,
+	GoHeapObjects,
+	ProcsTotal,
+	ProjectLimit,
+	ProjectResourcesTotal,
+	ProjectUsage,
+}
 
 // NewMetricSet returns a new MetricSet.
 func NewMetricSet(labels map[string]string) *MetricSet {
@@ -95,9 +111,13 @@ func (m *MetricSet) Merge(metricSet *MetricSet) {
 	}
 }
 
+// labelValueEscaper escapes label values as required by the Prometheus text format.
+var labelValueEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+// String renders the metric set in the Prometheus text format.
 func (m *MetricSet) String() string {
 	var out strings.Builder
-	metricTypes := []MetricType{}
+	metricTypes := make([]MetricType, 0, len(m.set))
 
 	// Sort output by metric type name
 	for metricType := range m.set {
@@ -108,17 +128,18 @@ func (m *MetricSet) String() string {
 		return int(metricTypes[i]) < int(metricTypes[j])
 	})
 
+	// Reuse the same buffers across samples.
+	var labelNames []string
+	var value []byte
+
 	for _, metricType := range metricTypes {
 		// Add HELP message as specified by OpenMetrics
-		_, err := out.WriteString(MetricHeaders[metricType] + "\n")
-		if err != nil {
-			return ""
-		}
+		out.WriteString(MetricHeaders[metricType])
+		out.WriteString("\n")
 
 		metricTypeName := ""
 
-		// ProcsTotal is a gauge according to the OpenMetrics spec as its value can decrease.
-		if metricType == ProcsTotal || metricType == CPUs || metricType == GoGoroutines || metricType == GoHeapObjects {
+		if slices.Contains(metricTypeGauges, metricType) {
 			metricTypeName = "gauge"
 		} else if strings.HasSuffix(MetricNames[metricType], "_total") || strings.HasSuffix(MetricNames[metricType], "_seconds") {
 			metricTypeName = "counter"
@@ -127,55 +148,48 @@ func (m *MetricSet) String() string {
 		}
 
 		// Add TYPE message as specified by OpenMetrics
-		_, err = out.WriteString(fmt.Sprintf("# TYPE %s %s\n", MetricNames[metricType], metricTypeName))
-		if err != nil {
-			return ""
-		}
+		out.WriteString("# TYPE ")
+		out.WriteString(MetricNames[metricType])
+		out.WriteString(" ")
+		out.WriteString(metricTypeName)
+		out.WriteString("\n")
 
 		for _, sample := range m.set[metricType] {
-			firstLabel := true
-			labels := ""
-			labelNames := []string{}
+			out.WriteString(MetricNames[metricType])
 
 			// Add and sort labels if there are any
-			for labelName := range sample.Labels {
-				labelNames = append(labelNames, labelName)
-			}
-
-			sort.Strings(labelNames)
-
-			for _, labelName := range labelNames {
-				if !firstLabel {
-					labels += ","
+			if len(sample.Labels) > 0 {
+				labelNames = labelNames[:0]
+				for labelName := range sample.Labels {
+					labelNames = append(labelNames, labelName)
 				}
 
-				labels += fmt.Sprintf(`%s="%s"`, labelName, sample.Labels[labelName])
-				firstLabel = false
+				sort.Strings(labelNames)
+
+				out.WriteString("{")
+				for i, labelName := range labelNames {
+					if i > 0 {
+						out.WriteString(",")
+					}
+
+					out.WriteString(labelName)
+					out.WriteString("=\"")
+					out.WriteString(labelValueEscaper.Replace(sample.Labels[labelName]))
+					out.WriteString("\"")
+				}
+
+				out.WriteString("}")
 			}
 
-			valueStr := strconv.FormatFloat(sample.Value, 'g', -1, 64)
-
-			if labels != "" {
-				_, err = out.WriteString(fmt.Sprintf("%s{%s} %s\n", MetricNames[metricType], labels, valueStr))
-			} else {
-				_, err = out.WriteString(fmt.Sprintf("%s %s\n", MetricNames[metricType], valueStr))
-			}
-
-			if err != nil {
-				return ""
-			}
+			out.WriteString(" ")
+			value = strconv.AppendFloat(value[:0], sample.Value, 'g', -1, 64)
+			out.Write(value)
+			out.WriteString("\n")
 		}
 	}
 
-	_, err := out.Write(m.suffix)
-	if err != nil {
-		return ""
-	}
-
-	_, err = out.WriteString("# EOF\n")
-	if err != nil {
-		return ""
-	}
+	out.Write(m.suffix)
+	out.WriteString("# EOF\n")
 
 	return out.String()
 }
@@ -201,7 +215,8 @@ func MetricSetFromAPI(metrics *Metrics, labels map[string]string) (*MetricSet, e
 			return labels
 		}
 
-		set.AddSamples(CPUSecondsTotal,
+		set.AddSamples(
+			CPUSecondsTotal,
 			Sample{
 				Value:  stats.SecondsIOWait,
 				Labels: getLabels("iowait"),
@@ -297,6 +312,10 @@ func MetricSetFromAPI(metrics *Metrics, labels map[string]string) (*MetricSet, e
 
 	// Procs stats
 	set.AddSamples(ProcsTotal, Sample{Value: float64(metrics.ProcessesTotal)})
+
+	// BootTimeSeconds & TimeSeconds
+	set.AddSamples(BootTimeSeconds, Sample{Value: float64(metrics.BootTimeSeconds)})
+	set.AddSamples(TimeSeconds, Sample{Value: float64(metrics.TimeSeconds)})
 
 	return set, nil
 }

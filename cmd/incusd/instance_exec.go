@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,30 +15,29 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	"golang.org/x/sys/unix"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/drivers"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/cancel"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/tcp"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/ws"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/cancel"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/tcp"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 const (
@@ -59,6 +57,7 @@ type execWs struct {
 	waitControlConnected  *cancel.Canceller
 	fds                   map[int]string
 	s                     *state.State
+	cmdKill               func()
 }
 
 func (s *execWs) metadata() any {
@@ -79,6 +78,24 @@ func (s *execWs) metadata() any {
 	}
 }
 
+func (s *execWs) cancel(op *operations.Operation) error {
+	s.connsLock.Lock()
+	conn := s.conns[-1]
+	cmdKill := s.cmdKill
+	s.connsLock.Unlock()
+
+	// Non-interactive clients aren't required to connect the control socket.
+	if cmdKill != nil {
+		cmdKill()
+	}
+
+	if conn != nil {
+		_ = conn.Close()
+	}
+
+	return nil
+}
+
 func (s *execWs) connect(op *operations.Operation, r *http.Request, w http.ResponseWriter) error {
 	// Check that the user connecting is the same who started the session.
 	if !op.IsSameRequestor(r) {
@@ -97,65 +114,67 @@ func (s *execWs) connect(op *operations.Operation, r *http.Request, w http.Respo
 				return err
 			}
 
-			s.connsLock.Lock()
-			defer s.connsLock.Unlock()
+			return func() error {
+				s.connsLock.Lock()
+				defer s.connsLock.Unlock()
 
-			val, found := s.conns[fd]
-			if found && val == nil {
-				s.conns[fd] = conn
+				val, found := s.conns[fd]
+				if found && val == nil {
+					s.conns[fd] = conn
 
-				// Set TCP timeout options.
-				remoteTCP, _ := tcp.ExtractConn(conn.UnderlyingConn())
-				if remoteTCP != nil {
-					err = tcp.SetTimeouts(remoteTCP, 0)
-					if err != nil {
-						logger.Warn("Failed setting TCP timeouts on remote connection", logger.Ctx{"err": err})
-					}
-				}
-
-				// Start channel keep alive to run until channel is closed.
-				go func() {
-					pingInterval := time.Second * 10
-					t := time.NewTicker(pingInterval)
-					defer t.Stop()
-
-					for {
-						err := conn.WriteControl(websocket.PingMessage, []byte("keepalive"), time.Now().Add(5*time.Second))
+					// Set TCP timeout options.
+					remoteTCP, _ := tcp.ExtractConn(conn.UnderlyingConn())
+					if remoteTCP != nil {
+						err = tcp.SetTimeouts(remoteTCP, 0)
 						if err != nil {
-							return
+							logger.Warn("Failed setting TCP timeouts on remote connection", logger.Ctx{"err": err})
+						}
+					}
+
+					// Start channel keep alive to run until channel is closed.
+					go func() {
+						pingInterval := time.Second * 10
+						t := time.NewTicker(pingInterval)
+						defer t.Stop()
+
+						for {
+							err := conn.WriteControl(websocket.PingMessage, []byte("keepalive"), time.Now().Add(5*time.Second))
+							if err != nil {
+								return
+							}
+
+							<-t.C
+						}
+					}()
+
+					if fd == execWSControl {
+						s.waitControlConnected.Cancel() // Control connection connected.
+					}
+
+					for i, c := range s.conns {
+						if i == execWSControl && s.req.WaitForWS && !s.req.Interactive {
+							// Due to a historical bug in the LXC CLI command, we cannot force
+							// the client to connect a control socket when in non-interactive
+							// mode. This is because the older CLI tools did not connect this
+							// channel and so we would prevent the older CLIs connecting to
+							// newer servers. So skip the control connection from being
+							// considered as a required connection in this case.
+							continue
 						}
 
-						<-t.C
+						if c == nil {
+							return nil // Not all required connections connected yet.
+						}
 					}
-				}()
 
-				if fd == execWSControl {
-					s.waitControlConnected.Cancel() // Control connection connected.
+					s.waitRequiredConnected.Cancel() // All required connections now connected.
+					return nil
+				} else if !found {
+					return errors.New("Unknown websocket number")
 				}
 
-				for i, c := range s.conns {
-					if i == execWSControl && s.req.WaitForWS && !s.req.Interactive {
-						// Due to a historical bug in the LXC CLI command, we cannot force
-						// the client to connect a control socket when in non-interactive
-						// mode. This is because the older CLI tools did not connect this
-						// channel and so we would prevent the older CLIs connecting to
-						// newer servers. So skip the control connection from being
-						// considered as a required connection in this case.
-						continue
-					}
-
-					if c == nil {
-						return nil // Not all required connections connected yet.
-					}
-				}
-
-				s.waitRequiredConnected.Cancel() // All required connections now connected.
-				return nil
-			} else if !found {
-				return errors.New("Unknown websocket number")
-			} else {
 				return errors.New("Websocket number already connected")
-			}
+			}()
 		}
 	}
 
@@ -167,14 +186,26 @@ func (s *execWs) connect(op *operations.Operation, r *http.Request, w http.Respo
 func (s *execWs) do(op *operations.Operation) error {
 	s.instance.SetOperation(op)
 
+	// Output websockets which get closed by their reader once the client is gone.
+	lingering := map[int]bool{}
+
 	// Once this function ends ensure that any connected websockets are closed.
 	defer func() {
 		s.connsLock.Lock()
 		for i := range s.conns {
-			if s.conns[i] != nil {
-				_ = s.conns[i].Close()
+			if s.conns[i] == nil {
+				continue
 			}
+
+			if lingering[i] {
+				// Closing now can drop output still in transit, leave time for the client to get it.
+				_ = s.conns[i].SetReadDeadline(time.Now().Add(30 * time.Second))
+				continue
+			}
+
+			_ = s.conns[i].Close()
 		}
+
 		s.connsLock.Unlock()
 	}()
 
@@ -183,7 +214,6 @@ func (s *execWs) do(op *operations.Operation) error {
 	logger.Debug("Waiting for exec websockets to connect")
 	select {
 	case <-s.waitRequiredConnected.Done():
-		break
 	case <-time.After(time.Second * 10):
 		return errors.New("Timed out waiting for websockets to connect")
 	}
@@ -205,7 +235,11 @@ func (s *execWs) do(op *operations.Operation) error {
 			var rootUID, rootGID int64
 			var devptsFd *os.File
 
-			c := s.instance.(instance.Container)
+			c, ok := s.instance.(instance.Container)
+			if !ok {
+				return errors.New("Instance is not container type")
+			}
+
 			idmapset, err := c.CurrentIdmap()
 			if err != nil {
 				return err
@@ -217,7 +251,7 @@ func (s *execWs) do(op *operations.Operation) error {
 
 			devptsFd, _ = c.DevptsFd()
 
-			if devptsFd != nil && s.s.OS.NativeTerminals {
+			if devptsFd != nil {
 				ptys[0], ttys[0], err = linux.OpenPtyInDevpts(int(devptsFd.Fd()), rootUID, rootGID)
 				_ = devptsFd.Close()
 				devptsFd = nil
@@ -330,11 +364,12 @@ func (s *execWs) do(op *operations.Operation) error {
 		}
 	}
 
-	// Now that process has started, we can start the control handler.
-	wgEOF.Add(1)
-	go func() {
-		defer wgEOF.Done()
+	s.connsLock.Lock()
+	s.cmdKill = func() { cmdKillOnce.Do(cmdKill) }
+	s.connsLock.Unlock()
 
+	// Now that process has started, we can start the control handler.
+	wgEOF.Go(func() {
 		<-s.waitControlConnected.Done() // Indicates control connection has started or command has ended.
 
 		s.connsLock.Lock()
@@ -344,6 +379,9 @@ func (s *execWs) do(op *operations.Operation) error {
 		if conn == nil {
 			return // No connection, command has ended, being asked to end.
 		}
+
+		// Bound control message size to avoid unbounded reads.
+		conn.SetReadLimit(ws.ControlMessageMaxSize)
 
 		l.Debug("Exec control handler started")
 		defer l.Debug("Exec control handler finished")
@@ -416,14 +454,11 @@ func (s *execWs) do(op *operations.Operation) error {
 				}
 			}
 		}
-	}()
+	})
 
 	// Now that process has started, we can start the mirroring of the process channels and websockets.
 	if s.req.Interactive {
-		wgEOF.Add(1)
-		go func() {
-			defer wgEOF.Done()
-
+		wgEOF.Go(func() {
 			var readErr, writeErr error
 			l.Debug("Exec mirror websocket started", logger.Ctx{"number": 0})
 			defer func() {
@@ -447,7 +482,7 @@ func (s *execWs) do(op *operations.Operation) error {
 			readErr = <-readDone
 			writeErr = <-writeDone
 			_ = conn.Close()
-		}()
+		})
 	} else {
 		wgEOF.Add(len(ttys) - 1)
 		for i := range ttys {
@@ -460,6 +495,10 @@ func (s *execWs) do(op *operations.Operation) error {
 
 				s.connsLock.Lock()
 				conn := s.conns[i]
+				if i != execWSStdin {
+					lingering[i] = true
+				}
+
 				s.connsLock.Unlock()
 
 				if i == execWSStdout {
@@ -469,6 +508,8 @@ func (s *execWs) do(op *operations.Operation) error {
 					// where the control connection isn't used by the client and so we need to
 					// detect when the client disconnects to avoid leaving the command running
 					// in the background.
+					conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 					go func() {
 						_, _, err := conn.ReadMessage()
 
@@ -482,6 +523,12 @@ func (s *execWs) do(op *operations.Operation) error {
 							l.Warn("Unexpected read on stdout websocket, killing command", logger.Ctx{"number": i, "err": err})
 							cmdKillOnce.Do(cmdKill)
 						}
+
+						for err == nil {
+							_, _, err = conn.ReadMessage()
+						}
+
+						_ = conn.Close()
 					}()
 				}
 
@@ -489,13 +536,35 @@ func (s *execWs) do(op *operations.Operation) error {
 					// Consume data (e.g. websocket pings) from stderr too to
 					// avoid a situation where we hit an inactivity timeout on
 					// stderr during long exec sessions
+					conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 					go func() {
-						_, _, _ = conn.ReadMessage()
+						var err error
+						for err == nil {
+							_, _, err = conn.ReadMessage()
+						}
+
+						_ = conn.Close()
 					}()
 				}
 
 				if i == execWSStdin {
-					err = <-ws.MirrorWrite(conn, ttys[i])
+					var n int64
+					n, err = util.SafeCopy(ttys[i], ws.NewWrapper(conn))
+
+					// Don't let truncated input pass as a regular end of input (a failed write isn't truncation).
+					var writeErr *fs.PathError
+					if err != nil && n > 0 && !errors.As(err, &writeErr) {
+						l.Warn("Exec stdin websocket ended unexpectedly, sending SIGPIPE to command", logger.Ctx{"err": err})
+						_ = cmd.Signal(unix.SIGPIPE)
+
+						// Let the signal land before the command sees the end of input.
+						select {
+						case <-waitAttachedChildIsDead.Done():
+						case <-time.After(time.Second):
+						}
+					}
+
 					_ = ttys[i].Close()
 				} else {
 					err = <-ws.MirrorRead(conn, linux.NewExecWrapper(waitAttachedChildIsDead, ptys[i]))
@@ -531,11 +600,16 @@ func (s *execWs) do(op *operations.Operation) error {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Instance name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: exec
 //	    description: Exec request
@@ -548,13 +622,17 @@ func (s *execWs) do(op *operations.Operation) error {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -590,8 +668,8 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if client != nil {
-		url := api.NewURL().Path(version.APIVersion, "instances", name, "exec").Project(projectName)
-		resp, _, err := client.RawQuery("POST", url.String(), post, "")
+		execURL := api.NewURL().Path(version.APIVersion, "instances", name, "exec").Project(projectName)
+		resp, _, err := client.RawQuery("POST", execURL.String(), post, "")
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -601,7 +679,7 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		return operations.ForwardedOperationResponse(projectName, opAPI)
+		return operations.ForwardedOperationResponse(opAPI)
 	}
 
 	inst, err := instance.LoadByProjectAndName(s, projectName, name)
@@ -630,6 +708,26 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 			_, found := post.Environment[envKey]
 			if !found {
 				post.Environment[envKey] = v
+			}
+		}
+	}
+
+	// Then fall back to the image environment of application containers.
+	if util.IsTrue(inst.ExpandedConfig()["volatile.container.oci"]) {
+		spec, err := instance.OCISpec(inst.Path())
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		ociEnv, err := instance.OCIEnvironment(spec)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		for k, v := range ociEnv {
+			_, found := post.Environment[k]
+			if !found {
+				post.Environment[k] = v
 			}
 		}
 	}
@@ -680,35 +778,35 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if post.WaitForWS {
-		ws := &execWs{}
-		ws.s = d.State()
-		ws.fds = map[int]string{}
+		execWS := &execWs{}
+		execWS.s = d.State()
+		execWS.fds = map[int]string{}
 
-		ws.conns = map[int]*websocket.Conn{}
-		ws.conns[execWSControl] = nil
-		ws.conns[0] = nil // This is used for either TTY or Stdin.
+		execWS.conns = map[int]*websocket.Conn{}
+		execWS.conns[execWSControl] = nil
+		execWS.conns[0] = nil // This is used for either TTY or Stdin.
 		if !post.Interactive {
-			ws.conns[execWSStdout] = nil
-			ws.conns[execWSStderr] = nil
+			execWS.conns[execWSStdout] = nil
+			execWS.conns[execWSStderr] = nil
 		}
 
-		ws.waitRequiredConnected = cancel.New(context.Background())
-		ws.waitControlConnected = cancel.New(context.Background())
+		execWS.waitRequiredConnected = cancel.New(context.Background())
+		execWS.waitControlConnected = cancel.New(context.Background())
 
-		for i := range ws.conns {
-			ws.fds[i], err = internalUtil.RandomHexString(32)
+		for i := range execWS.conns {
+			execWS.fds[i], err = internalUtil.RandomHexString(32)
 			if err != nil {
 				return response.InternalError(err)
 			}
 		}
 
-		ws.instance = inst
-		ws.req = post
+		execWS.instance = inst
+		execWS.req = post
 
 		resources := map[string][]api.URL{}
-		resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", ws.instance.Name())}
+		resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", execWS.instance.Name())}
 
-		op, err := operations.OperationCreate(s, projectName, operations.OperationClassWebsocket, operationtype.CommandExec, resources, ws.metadata(), ws.do, nil, ws.connect, r)
+		op, err := operations.OperationCreate(s, projectName, operations.OperationClassWebsocket, operationtype.CommandExec, resources, execWS.metadata(), execWS.do, execWS.cancel, execWS.connect, r)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -732,20 +830,26 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 				return err
 			}
 
+			// Reject a symlink which could redirect writes to the host filesystem.
+			execOutputInfo, err := os.Lstat(execOutputDir)
+			if err != nil || !execOutputInfo.IsDir() {
+				return errors.New("Exec output directory isn't a regular directory")
+			}
+
 			// Prepare stdout and stderr recording.
 			stdout, err = os.OpenFile(filepath.Join(execOutputDir, fmt.Sprintf("exec_%s.stdout", op.ID())), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
 			if err != nil {
 				return err
 			}
 
-			defer func() { _ = stdout.Close() }()
+			defer logger.WarnOnError(stdout.Close, "Failed to close stdout file")
 
 			stderr, err = os.OpenFile(filepath.Join(execOutputDir, fmt.Sprintf("exec_%s.stderr", op.ID())), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
 			if err != nil {
 				return err
 			}
 
-			defer func() { _ = stderr.Close() }()
+			defer logger.WarnOnError(stderr.Close, "Failed to close stderr file")
 
 			// Update metadata with the right URLs.
 			metadata["output"] = jmap.Map{
