@@ -14,19 +14,20 @@ import (
 	"github.com/openfga/go-sdk/client"
 	"github.com/openfga/go-sdk/credentials"
 
-	"github.com/lxc/incus/v6/internal/server/certificate"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // FGA represents an OpenFGA authorizer.
 type FGA struct {
 	commonAuthorizer
-	tls *TLS
+	certificates *certificate.Cache
 
-	apiURL   string
-	apiToken string
-	storeID  string
+	apiURL        string
+	apiToken      string
+	storeID       string
+	tlsIdentifier string
 
 	onlineMu sync.Mutex
 	online   bool
@@ -42,41 +43,55 @@ func (f *FGA) configure(opts Opts) error {
 		return errors.New("Missing OpenFGA config")
 	}
 
-	val, ok := opts.config["openfga.api.token"]
+	val, ok := opts.config["authorization.openfga.api.token"]
 	if !ok || val == nil {
 		return errors.New("Missing OpenFGA API token")
 	}
 
 	f.apiToken, ok = val.(string)
 	if !ok {
-		return fmt.Errorf("Expected a string for configuration key %q, got: %T", "openfga.api.token", val)
+		return fmt.Errorf("Expected a string for configuration key %q, got: %T", "authorization.openfga.api.token", val)
 	}
 
-	val, ok = opts.config["openfga.api.url"]
+	val, ok = opts.config["authorization.openfga.api.url"]
 	if !ok || val == nil {
 		return errors.New("Missing OpenFGA API URL")
 	}
 
 	f.apiURL, ok = val.(string)
 	if !ok {
-		return fmt.Errorf("Expected a string for configuration key %q, got: %T", "openfga.api.url", val)
+		return fmt.Errorf("Expected a string for configuration key %q, got: %T", "authorization.openfga.api.url", val)
 	}
 
-	val, ok = opts.config["openfga.store.id"]
+	val, ok = opts.config["authorization.openfga.store.id"]
 	if !ok || val == nil {
 		return errors.New("Missing OpenFGA store ID")
 	}
 
 	f.storeID, ok = val.(string)
 	if !ok {
-		return fmt.Errorf("Expected a string for configuration key %q, got: %T", "openfga.store.id", val)
+		return fmt.Errorf("Expected a string for configuration key %q, got: %T", "authorization.openfga.store.id", val)
+	}
+
+	// TLS clients mapping to an OpenFGA user (defaults to "name").
+	f.tlsIdentifier = "name"
+	val, ok = opts.config["authorization.openfga.tls.identifier"]
+	if ok && val != nil {
+		identifier, ok := val.(string)
+		if !ok {
+			return fmt.Errorf("Expected a string for configuration key %q, got: %T", "authorization.openfga.tls.identifier", val)
+		}
+
+		if identifier != "" {
+			f.tlsIdentifier = identifier
+		}
 	}
 
 	return nil
 }
 
 func (f *FGA) load(ctx context.Context, certificateCache *certificate.Cache, opts Opts) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	_, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	err := f.configure(opts)
@@ -84,11 +99,7 @@ func (f *FGA) load(ctx context.Context, certificateCache *certificate.Cache, opt
 		return err
 	}
 
-	f.tls = &TLS{}
-	err = f.tls.load(ctx, certificateCache, opts)
-	if err != nil {
-		return err
-	}
+	f.certificates = certificateCache
 
 	conf := client.ClientConfiguration{
 		ApiUrl:  f.apiURL,
@@ -262,6 +273,20 @@ func (f *FGA) connect(ctx context.Context, certificateCache *certificate.Cache, 
 	return nil
 }
 
+// userForRequest returns the OpenFGA user identifier for a request.
+func (f *FGA) userForRequest(details *requestDetails) string {
+	username := details.username()
+
+	if details.authenticationProtocol() == api.AuthenticationMethodTLS && f.tlsIdentifier == "name" && f.certificates != nil {
+		cert := f.certificates.GetAPICertificate(username)
+		if cert != nil && cert.Name != "" {
+			return cert.Name
+		}
+	}
+
+	return username
+}
+
 // CheckPermission returns an error if the user does not have the given Entitlement on the given Object.
 func (f *FGA) CheckPermission(ctx context.Context, r *http.Request, object Object, entitlement Entitlement) error {
 	logCtx := logger.Ctx{"object": object, "entitlement": entitlement, "url": r.URL.String(), "method": r.Method}
@@ -277,19 +302,12 @@ func (f *FGA) CheckPermission(ctx context.Context, r *http.Request, object Objec
 		return nil
 	}
 
-	// Use the TLS driver if the user authenticated with TLS.
-	if details.authenticationProtocol() == api.AuthenticationMethodTLS {
-		return f.tls.CheckPermission(ctx, r, object, entitlement)
-	}
-
 	// If offline, return a clear error to the user.
-	f.onlineMu.Lock()
-	defer f.onlineMu.Unlock()
-	if !f.online {
-		return api.StatusErrorf(http.StatusForbidden, "The authorization server is currently offline, please try again later")
+	if !f.isOnline() {
+		return unavailableError{api.StatusErrorf(http.StatusForbidden, "The authorization server is currently offline, please try again later")}
 	}
 
-	username := details.username()
+	username := f.userForRequest(details)
 	logCtx["username"] = username
 	logCtx["protocol"] = details.Protocol
 
@@ -331,12 +349,12 @@ func (f *FGA) GetPermissionChecker(ctx context.Context, r *http.Request, entitle
 		return allowFunc(true), nil
 	}
 
-	// Use the TLS driver if the user authenticated with TLS.
-	if details.authenticationProtocol() == api.AuthenticationMethodTLS {
-		return f.tls.GetPermissionChecker(ctx, r, entitlement, objectType)
+	// If offline, return a clear error to the user.
+	if !f.isOnline() {
+		return nil, api.StatusErrorf(http.StatusForbidden, "The authorization server is currently offline, please try again later")
 	}
 
-	username := details.username()
+	username := f.userForRequest(details)
 	logCtx["username"] = username
 	logCtx["protocol"] = details.Protocol
 
@@ -568,24 +586,64 @@ func (f *FGA) AddInstance(ctx context.Context, projectName string, instanceName 
 
 // DeleteInstance deletes an instance from the authorizer.
 func (f *FGA) DeleteInstance(ctx context.Context, projectName string, instanceName string) error {
+	// If offline, skip updating as a full sync will happen after connection.
+	if !f.isOnline() {
+		return nil
+	}
+
+	instanceObject := ObjectInstance(projectName, instanceName)
+
+	// Get the security tags currently applied to the instance.
+	tagObjectStrs, err := f.instanceSecurityTags(ctx, instanceObject)
+	if err != nil {
+		return err
+	}
+
 	deletions := []client.ClientTupleKeyWithoutCondition{
 		{
 			User:     ObjectProject(projectName).String(),
 			Relation: relationProject,
-			Object:   ObjectInstance(projectName, instanceName).String(),
+			Object:   instanceObject.String(),
 		},
 	}
 
-	return f.updateTuples(ctx, nil, deletions)
+	for _, tagObjectStr := range tagObjectStrs {
+		deletions = append(deletions, client.ClientTupleKeyWithoutCondition{
+			User:     tagObjectStr,
+			Relation: relationTag,
+			Object:   instanceObject.String(),
+		})
+	}
+
+	err = f.updateTuples(ctx, nil, deletions)
+	if err != nil {
+		return err
+	}
+
+	return f.pruneSecurityTags(ctx, tagObjectStrs)
 }
 
 // RenameInstance renames an instance in the authorizer.
 func (f *FGA) RenameInstance(ctx context.Context, projectName string, oldInstanceName string, newInstanceName string) error {
+	// If offline, skip updating as a full sync will happen after connection.
+	if !f.isOnline() {
+		return nil
+	}
+
+	oldInstanceObject := ObjectInstance(projectName, oldInstanceName)
+	newInstanceObject := ObjectInstance(projectName, newInstanceName)
+
+	// Get the security tags currently applied to the instance.
+	tagObjectStrs, err := f.instanceSecurityTags(ctx, oldInstanceObject)
+	if err != nil {
+		return err
+	}
+
 	writes := []client.ClientTupleKey{
 		{
 			User:     ObjectProject(projectName).String(),
 			Relation: relationProject,
-			Object:   ObjectInstance(projectName, newInstanceName).String(),
+			Object:   newInstanceObject.String(),
 		},
 	}
 
@@ -593,11 +651,187 @@ func (f *FGA) RenameInstance(ctx context.Context, projectName string, oldInstanc
 		{
 			User:     ObjectProject(projectName).String(),
 			Relation: relationProject,
-			Object:   ObjectInstance(projectName, oldInstanceName).String(),
+			Object:   oldInstanceObject.String(),
 		},
 	}
 
+	for _, tagObjectStr := range tagObjectStrs {
+		writes = append(writes, client.ClientTupleKey{
+			User:     tagObjectStr,
+			Relation: relationTag,
+			Object:   newInstanceObject.String(),
+		})
+
+		deletions = append(deletions, client.ClientTupleKeyWithoutCondition{
+			User:     tagObjectStr,
+			Relation: relationTag,
+			Object:   oldInstanceObject.String(),
+		})
+	}
+
 	return f.updateTuples(ctx, writes, deletions)
+}
+
+// SetInstanceSecurityTags sets the security tags of an instance in the authorizer.
+func (f *FGA) SetInstanceSecurityTags(ctx context.Context, projectName string, instanceName string, tags []string) error {
+	// If offline, skip updating as a full sync will happen after connection.
+	if !f.isOnline() {
+		return nil
+	}
+
+	instanceObject := ObjectInstance(projectName, instanceName)
+
+	// Get the security tags currently applied to the instance.
+	remoteTagObjectStrs, err := f.instanceSecurityTags(ctx, instanceObject)
+	if err != nil {
+		return err
+	}
+
+	// Get the security tags known to OpenFGA.
+	knownTagObjectStrs, err := f.securityTags(ctx)
+	if err != nil {
+		return err
+	}
+
+	var writes []client.ClientTupleKey
+	var deletions []client.ClientTupleKeyWithoutCondition
+
+	localTagObjectStrs := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		tagObjectStr := ObjectSecurityTag(tag).String()
+		localTagObjectStrs = append(localTagObjectStrs, tagObjectStr)
+
+		if slices.Contains(remoteTagObjectStrs, tagObjectStr) {
+			continue
+		}
+
+		// Register the security tag if it's new.
+		if !slices.Contains(knownTagObjectStrs, tagObjectStr) {
+			writes = append(writes, client.ClientTupleKey{
+				User:     ObjectServer().String(),
+				Relation: relationServer,
+				Object:   tagObjectStr,
+			})
+
+			knownTagObjectStrs = append(knownTagObjectStrs, tagObjectStr)
+		}
+
+		writes = append(writes, client.ClientTupleKey{
+			User:     tagObjectStr,
+			Relation: relationTag,
+			Object:   instanceObject.String(),
+		})
+	}
+
+	removedTagObjectStrs := []string{}
+	for _, tagObjectStr := range remoteTagObjectStrs {
+		if slices.Contains(localTagObjectStrs, tagObjectStr) {
+			continue
+		}
+
+		deletions = append(deletions, client.ClientTupleKeyWithoutCondition{
+			User:     tagObjectStr,
+			Relation: relationTag,
+			Object:   instanceObject.String(),
+		})
+
+		removedTagObjectStrs = append(removedTagObjectStrs, tagObjectStr)
+	}
+
+	err = f.updateTuples(ctx, writes, deletions)
+	if err != nil {
+		return err
+	}
+
+	return f.pruneSecurityTags(ctx, removedTagObjectStrs)
+}
+
+// instanceSecurityTags returns the security tag objects currently applied to an instance in OpenFGA.
+func (f *FGA) instanceSecurityTags(ctx context.Context, instanceObject Object) ([]string, error) {
+	object := instanceObject.String()
+	relation := relationTag
+
+	tagObjectStrs := []string{}
+	opts := client.ClientReadOptions{}
+	for {
+		resp, err := f.client.Read(ctx).Body(client.ClientReadRequest{Object: &object, Relation: &relation}).Options(opts).Execute()
+		if err != nil {
+			return nil, err
+		}
+
+		for _, tuple := range resp.GetTuples() {
+			tagObjectStrs = append(tagObjectStrs, tuple.Key.User)
+		}
+
+		continuationToken := resp.GetContinuationToken()
+		if continuationToken == "" {
+			break
+		}
+
+		opts.ContinuationToken = &continuationToken
+	}
+
+	return tagObjectStrs, nil
+}
+
+// listObjects returns every object of a type related to the user, reading tuples page by page.
+// The ListObjects API silently caps its results (1000 by default), so it can't be used for syncing.
+func (f *FGA) listObjects(ctx context.Context, user string, relation string, objectType ObjectType, consistency *openfga.ConsistencyPreference) ([]string, error) {
+	object := string(objectType) + ":"
+
+	objectStrs := []string{}
+	opts := client.ClientReadOptions{Consistency: consistency}
+	for {
+		resp, err := f.client.Read(ctx).Body(client.ClientReadRequest{User: &user, Relation: &relation, Object: &object}).Options(opts).Execute()
+		if err != nil {
+			return nil, err
+		}
+
+		for _, tuple := range resp.GetTuples() {
+			objectStrs = append(objectStrs, tuple.Key.Object)
+		}
+
+		continuationToken := resp.GetContinuationToken()
+		if continuationToken == "" {
+			break
+		}
+
+		opts.ContinuationToken = &continuationToken
+	}
+
+	return objectStrs, nil
+}
+
+// securityTags returns the security tag objects known to OpenFGA.
+func (f *FGA) securityTags(ctx context.Context) ([]string, error) {
+	return f.listObjects(ctx, ObjectServer().String(), relationServer, ObjectTypeSecurityTag, nil)
+}
+
+// pruneSecurityTags removes the given security tags from OpenFGA if no instance uses them anymore.
+func (f *FGA) pruneSecurityTags(ctx context.Context, tagObjectStrs []string) error {
+	var deletions []client.ClientTupleKeyWithoutCondition
+
+	// Make sure we see the effect of the deletions we just made.
+	consistency := openfga.CONSISTENCYPREFERENCE_HIGHER_CONSISTENCY
+
+	for _, tagObjectStr := range tagObjectStrs {
+		instanceStrs, err := f.listObjects(ctx, tagObjectStr, relationTag, ObjectTypeInstance, &consistency)
+		if err != nil {
+			return err
+		}
+
+		if len(instanceStrs) > 0 {
+			continue
+		}
+
+		deletions = append(deletions, client.ClientTupleKeyWithoutCondition{
+			User:     ObjectServer().String(),
+			Relation: relationServer,
+			Object:   tagObjectStr,
+		})
+	}
+
+	return f.updateTuples(ctx, nil, deletions)
 }
 
 // AddNetwork adds a network to the authorizer.
@@ -645,6 +879,32 @@ func (f *FGA) RenameNetwork(ctx context.Context, projectName string, oldNetworkN
 	}
 
 	return f.updateTuples(ctx, writes, deletions)
+}
+
+// AddNetworkShare shares a default project network with another project in the authorizer.
+func (f *FGA) AddNetworkShare(ctx context.Context, projectName string, networkName string) error {
+	writes := []client.ClientTupleKey{
+		{
+			User:     ObjectProject(projectName).String(),
+			Relation: relationSharedWith,
+			Object:   ObjectNetwork(api.ProjectDefaultName, networkName).String(),
+		},
+	}
+
+	return f.updateTuples(ctx, writes, nil)
+}
+
+// DeleteNetworkShare removes the sharing of a default project network with another project in the authorizer.
+func (f *FGA) DeleteNetworkShare(ctx context.Context, projectName string, networkName string) error {
+	deletions := []client.ClientTupleKeyWithoutCondition{
+		{
+			User:     ObjectProject(projectName).String(),
+			Relation: relationSharedWith,
+			Object:   ObjectNetwork(api.ProjectDefaultName, networkName).String(),
+		},
+	}
+
+	return f.updateTuples(ctx, nil, deletions)
 }
 
 // AddNetworkZone adds a network zone in the authorizer.
@@ -934,12 +1194,18 @@ func (f *FGA) DeleteStorageBucket(ctx context.Context, projectName string, stora
 	return f.updateTuples(ctx, nil, deletions)
 }
 
+// isOnline returns whether the OpenFGA connection is currently usable.
+func (f *FGA) isOnline() bool {
+	f.onlineMu.Lock()
+	defer f.onlineMu.Unlock()
+
+	return f.online
+}
+
 // updateTuples sends an object update to OpenFGA if it's currently online.
 func (f *FGA) updateTuples(ctx context.Context, writes []client.ClientTupleKey, deletions []client.ClientTupleKeyWithoutCondition) error {
 	// If offline, skip updating as a full sync will happen after connection.
-	f.onlineMu.Lock()
-	defer f.onlineMu.Unlock()
-	if !f.online {
+	if !f.isOnline() {
 		return nil
 	}
 
@@ -948,6 +1214,16 @@ func (f *FGA) updateTuples(ctx context.Context, writes []client.ClientTupleKey, 
 	}
 
 	return f.sendTuples(ctx, writes, deletions)
+}
+
+// isTupleConflict returns true when a write or deletion failed because the store already matched it.
+func isTupleConflict(err error) bool {
+	var apiErr openfga.FgaApiValidationError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	return apiErr.ResponseCode() == openfga.ERRORCODE_WRITE_FAILED_DUE_TO_INVALID_INPUT
 }
 
 // sendTuples directly sends the write/deletion tuples to OpenFGA.
@@ -984,12 +1260,22 @@ func (f *FGA) sendTuples(ctx context.Context, writes []client.ClientTupleKey, de
 
 	for _, write := range clientWriteResponse.Writes {
 		if write.Error != nil {
+			// Another writer may have added the tuple since we checked.
+			if isTupleConflict(write.Error) {
+				continue
+			}
+
 			return fmt.Errorf("Failed to write tuple to OpenFGA store (user: %q; relation: %q; object: %q): %w", write.TupleKey.User, write.TupleKey.Relation, write.TupleKey.Object, write.Error)
 		}
 	}
 
 	for _, deletion := range clientWriteResponse.Deletes {
 		if deletion.Error != nil {
+			// Another writer may have removed the tuple since we checked.
+			if isTupleConflict(deletion.Error) {
+				continue
+			}
+
 			return fmt.Errorf("Failed to delete tuple from OpenFGA store (user: %q; relation: %q; object: %q): %w", deletion.TupleKey.User, deletion.TupleKey.Relation, deletion.TupleKey.Object, deletion.Error)
 		}
 	}
@@ -1014,16 +1300,12 @@ func (f *FGA) projectObjects(ctx context.Context, projectName string) ([]string,
 	var allObjects []string
 	projectObjectString := ObjectProject(projectName).String()
 	for _, objectType := range objectTypes {
-		resp, err := f.client.ListObjects(ctx).Body(client.ClientListObjectsRequest{
-			User:     projectObjectString,
-			Relation: relationProject,
-			Type:     string(objectType),
-		}).Execute()
+		objectStrs, err := f.listObjects(ctx, projectObjectString, relationProject, objectType, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		allObjects = append(allObjects, resp.GetObjects()...)
+		allObjects = append(allObjects, objectStrs...)
 	}
 
 	return allObjects, nil
@@ -1076,65 +1358,49 @@ func (f *FGA) syncResources(ctx context.Context, resources Resources) error {
 	}
 
 	// List the certificates we have added to OpenFGA already.
-	certificatesResp, err := f.client.ListObjects(ctx).Body(client.ClientListObjectsRequest{
-		User:     ObjectServer().String(),
-		Relation: relationServer,
-		Type:     string(ObjectTypeCertificate),
-	}).Execute()
+	certificatesResp, err := f.listObjects(ctx, ObjectServer().String(), relationServer, ObjectTypeCertificate, nil)
 	if err != nil {
 		return err
 	}
 
 	// Compare with local certificates.
-	err = diffObjects(relationServer, certificatesResp.GetObjects(), resources.CertificateObjects)
+	err = diffObjects(relationServer, certificatesResp, resources.CertificateObjects)
 	if err != nil {
 		return err
 	}
 
 	// List the network integrations we have added to OpenFGA already.
-	networkIntegrationsResp, err := f.client.ListObjects(ctx).Body(client.ClientListObjectsRequest{
-		User:     ObjectServer().String(),
-		Relation: relationServer,
-		Type:     string(ObjectTypeNetworkIntegration),
-	}).Execute()
+	networkIntegrationsResp, err := f.listObjects(ctx, ObjectServer().String(), relationServer, ObjectTypeNetworkIntegration, nil)
 	if err != nil {
 		return err
 	}
 
 	// Compare with local network integrations.
-	err = diffObjects(relationServer, networkIntegrationsResp.GetObjects(), resources.NetworkIntegrationObjects)
+	err = diffObjects(relationServer, networkIntegrationsResp, resources.NetworkIntegrationObjects)
 	if err != nil {
 		return err
 	}
 
 	// List the storage pools we have added to OpenFGA already.
-	storagePoolsResp, err := f.client.ListObjects(ctx).Body(client.ClientListObjectsRequest{
-		User:     ObjectServer().String(),
-		Relation: relationServer,
-		Type:     string(ObjectTypeStoragePool),
-	}).Execute()
+	storagePoolsResp, err := f.listObjects(ctx, ObjectServer().String(), relationServer, ObjectTypeStoragePool, nil)
 	if err != nil {
 		return err
 	}
 
 	// Compare with local storage pools.
-	err = diffObjects(relationServer, storagePoolsResp.GetObjects(), resources.StoragePoolObjects)
+	err = diffObjects(relationServer, storagePoolsResp, resources.StoragePoolObjects)
 	if err != nil {
 		return err
 	}
 
 	// List the projects we have added to OpenFGA already.
-	projectsResp, err := f.client.ListObjects(ctx).Body(client.ClientListObjectsRequest{
-		User:     ObjectServer().String(),
-		Relation: relationServer,
-		Type:     string(ObjectTypeProject),
-	}).Execute()
+	projectsResp, err := f.listObjects(ctx, ObjectServer().String(), relationServer, ObjectTypeProject, nil)
 	if err != nil {
 		return err
 	}
 
 	// Compare with local projects.
-	remoteProjectObjectStrs := projectsResp.GetObjects()
+	remoteProjectObjectStrs := projectsResp
 	err = diffObjects(relationServer, remoteProjectObjectStrs, resources.ProjectObjects)
 	if err != nil {
 		return err
@@ -1172,6 +1438,121 @@ func (f *FGA) syncResources(ctx context.Context, resources Resources) error {
 	err = diffObjects(relationProject, remoteProjectResourceObjectStrs, localProjectObjects)
 	if err != nil {
 		return err
+	}
+
+	// Compose the local security tags and the instances using them.
+	localTagObjects := []Object{}
+	localTagInstances := map[string][]string{}
+	for instanceObject, tags := range resources.InstanceSecurityTags {
+		for _, tag := range tags {
+			tagObject := ObjectSecurityTag(tag)
+			if !slices.Contains(localTagObjects, tagObject) {
+				localTagObjects = append(localTagObjects, tagObject)
+			}
+
+			localTagInstances[tagObject.String()] = append(localTagInstances[tagObject.String()], instanceObject.String())
+		}
+	}
+
+	// List the security tags we have added to OpenFGA already.
+	remoteTagObjectStrs, err := f.securityTags(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Compare with local security tags.
+	err = diffObjects(relationServer, remoteTagObjectStrs, localTagObjects)
+	if err != nil {
+		return err
+	}
+
+	// Perform a per-tag diff of the tagged instances.
+	allTagObjectStrs := slices.Clone(remoteTagObjectStrs)
+	for _, localTagObject := range localTagObjects {
+		if !slices.Contains(allTagObjectStrs, localTagObject.String()) {
+			allTagObjectStrs = append(allTagObjectStrs, localTagObject.String())
+		}
+	}
+
+	for _, tagObjectStr := range allTagObjectStrs {
+		remoteInstanceStrs, err := f.listObjects(ctx, tagObjectStr, relationTag, ObjectTypeInstance, nil)
+		if err != nil {
+			return err
+		}
+
+		localInstanceStrs := localTagInstances[tagObjectStr]
+
+		for _, localInstanceStr := range localInstanceStrs {
+			if !slices.Contains(remoteInstanceStrs, localInstanceStr) {
+				writes = append(writes, client.ClientTupleKey{
+					User:     tagObjectStr,
+					Relation: relationTag,
+					Object:   localInstanceStr,
+				})
+			}
+		}
+
+		for _, remoteInstanceStr := range remoteInstanceStrs {
+			if !slices.Contains(localInstanceStrs, remoteInstanceStr) {
+				deletions = append(deletions, client.ClientTupleKeyWithoutCondition{
+					User:     tagObjectStr,
+					Relation: relationTag,
+					Object:   remoteInstanceStr,
+				})
+			}
+		}
+	}
+
+	// Compose the union of local and remote project names for the network share diff.
+	shareProjectNames := []string{}
+	for _, localProjectObject := range resources.ProjectObjects {
+		shareProjectNames = append(shareProjectNames, localProjectObject.Project())
+	}
+
+	for _, remoteProjectObjectStr := range remoteProjectObjectStrs {
+		remoteProjectObject, err := ObjectFromString(remoteProjectObjectStr)
+		if err != nil {
+			return err
+		}
+
+		if !slices.Contains(shareProjectNames, remoteProjectObject.Project()) {
+			shareProjectNames = append(shareProjectNames, remoteProjectObject.Project())
+		}
+	}
+
+	// Perform a per-project diff of the shared network objects.
+	for _, projectName := range shareProjectNames {
+		remoteShareStrs, err := f.listObjects(ctx, ObjectProject(projectName).String(), relationSharedWith, ObjectTypeNetwork, nil)
+		if err != nil {
+			return err
+		}
+
+		localShares := resources.NetworkShareObjects[projectName]
+
+		for _, localShare := range localShares {
+			if !slices.Contains(remoteShareStrs, localShare.String()) {
+				writes = append(writes, client.ClientTupleKey{
+					User:     ObjectProject(projectName).String(),
+					Relation: relationSharedWith,
+					Object:   localShare.String(),
+				})
+			}
+		}
+
+		for _, remoteShareStr := range remoteShareStrs {
+			remoteShare, err := ObjectFromString(remoteShareStr)
+			if err != nil {
+				return err
+			}
+
+			if !slices.Contains(localShares, remoteShare) {
+				deletions = append(deletions, client.ClientTupleKeyWithoutCondition{
+					User:     ObjectProject(projectName).String(),
+					Relation: relationSharedWith,
+					Object:   remoteShareStr,
+				})
+			}
+		}
 	}
 
 	// Perform any necessary writes and deletions against the OpenFGA server.

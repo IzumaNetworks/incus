@@ -16,21 +16,21 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	k7dctl "github.com/lxc/incus/v6/internal/server/instance/drivers/k7d"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	k7dctl "github.com/lxc/incus/v7/internal/server/instance/drivers/k7d"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const (
@@ -567,7 +567,7 @@ func (g *k7dGroup) registerChild(d *k7d, i int, cid uint64, r api.InstancesPost,
 	}
 	r.Config["volatile.uuid"] = m.UUID
 	args := db.InstanceArgs{Project: g.Project, Name: m.Name, Type: d.dbType, Architecture: d.architecture, Description: d.description, BaseImage: d.localConfig["volatile.base_image"], Config: r.Config, Devices: d.localDevices.Clone(), Profiles: d.profiles}
-	inst, lock, cleanup, err := instance.CreateInternal(d.state, args, op, true, true)
+	inst, lock, cleanup, err := instance.CreateInternal(d.state, args, op, true, true, false)
 	if err != nil {
 		return err
 	}
@@ -698,7 +698,7 @@ func (g *k7dGroup) cleanup(s *state.State, c *k7dctl.Client) error {
 				return err
 			}
 		} else {
-			if err = d.delete(true); err != nil {
+			if err = d.delete(true, true); err != nil {
 				return err
 			}
 		}

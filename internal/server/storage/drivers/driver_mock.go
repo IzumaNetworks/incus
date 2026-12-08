@@ -3,13 +3,13 @@ package drivers
 import (
 	"io"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 type mock struct {
@@ -38,14 +38,17 @@ func (d *mock) Info() Info {
 	}
 }
 
+// FillConfig populates the storage pool's missing config with default values.
 func (d *mock) FillConfig() error {
 	return nil
 }
 
+// Create is called during pool creation and is provided the function to create the underlying storage.
 func (d *mock) Create() error {
 	return nil
 }
 
+// Delete removes the storage pool from the storage device.
 func (d *mock) Delete(op *operations.Operation) error {
 	return nil
 }
@@ -81,7 +84,7 @@ func (d *mock) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Ope
 }
 
 // CreateVolumeFromBackup restores a backup tarball onto the storage device.
-func (d *mock) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+func (d *mock) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
 	return nil, nil, nil
 }
 
@@ -176,7 +179,7 @@ func (d *mock) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *mi
 
 // BackupVolume copies a volume (and optionally its snapshots) to a specified target path.
 // This driver does not support optimized backups.
-func (d *mock) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
+func (d *mock) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
 	return nil
 }
 
@@ -206,6 +209,11 @@ func (d *mock) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string, 
 	return nil, nil
 }
 
+// CanRestoreVolume checks whether a volume snapshot can be restored.
+func (d *mock) CanRestoreVolume(vol Volume, snapshotName string) error {
+	return nil
+}
+
 // RestoreVolume restores a volume from a snapshot.
 func (d *mock) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
 	return nil
@@ -214,4 +222,10 @@ func (d *mock) RestoreVolume(vol Volume, snapshotName string, op *operations.Ope
 // RenameVolumeSnapshot renames a volume snapshot.
 func (d *mock) RenameVolumeSnapshot(snapVol Volume, newSnapshotName string, op *operations.Operation) error {
 	return nil
+}
+
+// IsImageCloneSourceReady checks if the image clone source is ready.
+func (d *mock) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	// To not have unnecessary wait loops, we always pretend that the source is ready.
+	return true, nil
 }

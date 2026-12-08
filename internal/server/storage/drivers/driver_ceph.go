@@ -9,17 +9,17 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/migration"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/migration"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var (
@@ -33,15 +33,6 @@ type ceph struct {
 
 // load is used to run one-time action per-driver rather than per-pool.
 func (d *ceph) load() error {
-	// Register the patches.
-	d.patches = map[string]func() error{
-		"storage_lvm_skipactivation":                         nil,
-		"storage_missing_snapshot_records":                   nil,
-		"storage_delete_old_snapshot_records":                nil,
-		"storage_zfs_drop_block_volume_filesystem_extension": nil,
-		"storage_prefix_bucket_names_with_project":           nil,
-	}
-
 	// Done if previously loaded.
 	if cephLoaded {
 		return nil
@@ -102,6 +93,7 @@ func (d *ceph) Info() Info {
 		OptimizedImages:              true,
 		PreservesInodes:              false,
 		Remote:                       d.isRemote(),
+		NearLiveMigration:            false,
 		VolumeTypes:                  []VolumeType{VolumeTypeCustom, VolumeTypeImage, VolumeTypeContainer, VolumeTypeVM},
 		VolumeMultiNode:              d.isRemote(),
 		BlockBacking:                 true,
@@ -283,7 +275,24 @@ func (d *ceph) Delete(op *operations.Operation) error {
 	if util.IsTrue(d.config["volatile.pool.pristine"]) {
 		// Delete the osd pool.
 		if poolExists {
-			err := d.osdDeletePool()
+			// Confirm that the pool only contains our placeholder marker before destroying it.
+			// This protects against accidentally wiping a pool that is being shared with
+			// (or has since been reused by) another Incus instance.
+			images, err := d.rbdListPoolVolumes()
+			if err != nil {
+				return fmt.Errorf("Failed listing images in ceph %q osd pool while attempting to delete it: %w", d.config["ceph.osd.pool_name"], err)
+			}
+
+			placeholderName := d.getRBDVolumeName(d.getPlaceholderVolume(), "", false)
+			for _, image := range images {
+				if image == placeholderName {
+					continue
+				}
+
+				return fmt.Errorf("Refusing to delete ceph %q osd pool as it contains unexpected image %q", d.config["ceph.osd.pool_name"], image)
+			}
+
+			err = d.osdDeletePool()
 			if err != nil {
 				return err
 			}
@@ -360,8 +369,19 @@ func (d *ceph) Validate(config map[string]string) error {
 		//  shortdesc: Name of the OSD data pool
 		"ceph.osd.data_pool_name": validate.IsAny,
 
-		// gendoc:generate(entity=storage_ceph, group=common, key=ceph.rbd.clone_copy)
+		// gendoc:generate(entity=storage_ceph, group=common, key=ceph.rbd.backend)
 		//
+		// ---
+		//  type: string
+		//  scope: global
+		//  default: `krbd`
+		//  shortdesc: Whether to use the RBD kernel driver (`krbd`) or `librbd` through `qemu-nbd` (`librbd`)
+		"ceph.rbd.backend": validate.Optional(validate.IsOneOf("krbd", "librbd")),
+
+		// gendoc:generate(entity=storage_ceph, group=common, key=ceph.rbd.clone_copy)
+		// When disabled, new volumes are still cloned from their source but flattened in the
+		// background right after creation, so the source can only be fully removed once that
+		// has completed.
 		// ---
 		//  type: bool
 		//  scope: global
@@ -493,18 +513,8 @@ func (d *ceph) GetResources() (*api.ResourcesStoragePool, error) {
 	return &res, nil
 }
 
-// MigrationType returns the type of transfer methods to be used when doing migrations between pools in preference order.
+// MigrationTypes returns the type of transfer methods to be used when doing migrations between pools in preference order.
 func (d *ceph) MigrationTypes(contentType ContentType, refresh bool, copySnapshots bool, clusterMove bool, storageMove bool) []localMigration.Type {
-	var rsyncFeatures []string
-
-	// Do not pass compression argument to rsync if the associated
-	// config key, that is rsync.compression, is set to false.
-	if util.IsFalse(d.Config()["rsync.compression"]) {
-		rsyncFeatures = []string{"xattrs", "delete", "bidirectional"}
-	} else {
-		rsyncFeatures = []string{"xattrs", "delete", "compress", "bidirectional"}
-	}
-
 	if refresh {
 		var transportType migration.MigrationFSType
 
@@ -517,7 +527,7 @@ func (d *ceph) MigrationTypes(contentType ContentType, refresh bool, copySnapsho
 		return []localMigration.Type{
 			{
 				FSType:   transportType,
-				Features: rsyncFeatures,
+				Features: genericVFSMigrationFeatures(d.Config(), transportType),
 			},
 		}
 	}
@@ -529,7 +539,7 @@ func (d *ceph) MigrationTypes(contentType ContentType, refresh bool, copySnapsho
 			},
 			{
 				FSType:   migration.MigrationFSType_BLOCK_AND_RSYNC,
-				Features: rsyncFeatures,
+				Features: genericVFSMigrationFeatures(d.Config(), migration.MigrationFSType_BLOCK_AND_RSYNC),
 			},
 		}
 	}
@@ -540,7 +550,7 @@ func (d *ceph) MigrationTypes(contentType ContentType, refresh bool, copySnapsho
 		},
 		{
 			FSType:   migration.MigrationFSType_RSYNC,
-			Features: rsyncFeatures,
+			Features: genericVFSMigrationFeatures(d.Config(), migration.MigrationFSType_RSYNC),
 		},
 	}
 }

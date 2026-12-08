@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,21 +17,22 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // CreateVolume creates an empty volume and can optionally fill it by executing the supplied
@@ -76,27 +78,21 @@ func (d *ceph) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Ope
 		if volExists {
 			canRestore := true
 
-			// Check if the cached image volume is larger than the current pool volume.size setting
-			// (if so we won't be able to resize the snapshot to that the smaller size later).
+			// Check if the cached image volume is larger than the size the new image volume will be created
+			// with (if so we won't be able to resize the snapshot to that the smaller size later).
 			volSizeBytes, err := d.getVolumeSize(d.getRBDVolumeName(deletedVol, "", true))
 			if err != nil {
 				return err
 			}
 
-			poolVolSize := DefaultBlockSize
-			if vol.poolConfig["volume.size"] != "" {
-				poolVolSize = vol.poolConfig["volume.size"]
-			}
+			poolVolSize := vol.ConfigSize()
 
 			poolVolSizeBytes, err := units.ParseByteSizeString(poolVolSize)
 			if err != nil {
 				return err
 			}
 
-			// If the cached volume size is different than the pool volume size, then we can't use the
-			// deleted cached image volume and instead we will rename it to a random UUID so it can't
-			// be restored in the future and a new cached image volume will be created instead.
-			if volSizeBytes != poolVolSizeBytes {
+			if volSizeBytes > poolVolSizeBytes {
 				d.logger.Debug("Renaming deleted cached image volume so that regeneration is used", logger.Ctx{"fingerprint": vol.Name()})
 				randomVol := NewVolume(d, d.name, deletedVol.volType, deletedVol.contentType, strings.ReplaceAll(uuid.New().String(), "-", ""), deletedVol.config, deletedVol.poolConfig)
 				err = renameVolume(d.getRBDVolumeName(deletedVol, "", true), d.getRBDVolumeName(randomVol, "", true))
@@ -160,7 +156,8 @@ func (d *ceph) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Ope
 	RBDFilesystem := vol.ConfigBlockFilesystem()
 
 	if vol.contentType == ContentTypeFS {
-		_, err = makeFSType(devPath, RBDFilesystem, nil)
+		volCreateOptions := vol.ExpandedConfig("block.create_options")
+		_, err = makeFSType(devPath, RBDFilesystem, &mkfsOptions{ExtraArgs: volCreateOptions})
 		if err != nil {
 			return err
 		}
@@ -211,6 +208,25 @@ func (d *ceph) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Ope
 			err = genericRunFiller(d, vol, devPath, filler, allowUnsafeResize)
 			if err != nil {
 				return err
+			}
+
+			if vol.volType == VolumeTypeImage && IsContentBlock(vol.contentType) && filler.Size > 0 {
+				currentSizeBytes, err := BlockDiskSizeBytes(devPath)
+				if err != nil {
+					return err
+				}
+
+				if currentSizeBytes > filler.Size {
+					err = d.resizeVolume(vol, filler.Size, true)
+					if err != nil {
+						return err
+					}
+
+					err = d.rbdRefreshDevice(vol, devPath)
+					if err != nil {
+						return err
+					}
+				}
 			}
 
 			// Move the GPT alt header to end of disk if needed.
@@ -318,8 +334,8 @@ func (d *ceph) getVolumeSize(volumeName string) (int64, error) {
 }
 
 // CreateVolumeFromBackup re-creates a volume from its exported state.
-func (d *ceph) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
-	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
+func (d *ceph) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
 }
 
 // CreateVolumeFromCopy provides same-pool volume copying functionality.
@@ -338,7 +354,7 @@ func (d *ceph) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots boo
 			return err
 		}
 
-		defer func() { _ = d.rbdUnmapVolume(v, true) }()
+		defer logger.WarnOnError(func() error { return d.rbdUnmapVolume(v, true) }, "Failed to unmap volume")
 
 		if vol.contentType == ContentTypeFS {
 			// Re-generate the UUID. Do this first as ensuring permissions and setting quota can
@@ -391,67 +407,72 @@ func (d *ceph) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots boo
 
 	// Copy without snapshots.
 	if !copySnapshots || len(snapshots) == 0 {
-		// If lightweight clone mode isn't enabled, perform a full copy of the volume.
-		if util.IsFalse(d.config["ceph.rbd.clone_copy"]) {
-			_, err = subprocess.RunCommand(
-				"rbd",
-				"--id", d.config["ceph.user.name"],
-				"--cluster", d.config["ceph.cluster_name"],
-				"cp",
-				d.getRBDVolumeName(srcVol, "", true),
-				d.getRBDVolumeName(vol, "", true),
-			)
-			if err != nil {
-				return err
-			}
+		parentVol := srcVol
+		snapshotName := "readonly"
 
-			reverter.Add(func() { _ = d.DeleteVolume(vol, op) })
+		if srcVol.volType != VolumeTypeImage {
+			snapshotName = fmt.Sprintf("zombie_snapshot_%s", uuid.New().String())
 
-			_, err = d.rbdMapVolume(vol)
-			if err != nil {
-				return err
-			}
-
-			reverter.Add(func() { _ = d.rbdUnmapVolume(vol, true) })
-		} else {
-			parentVol := srcVol
-			snapshotName := "readonly"
-
-			if srcVol.volType != VolumeTypeImage {
-				snapshotName = fmt.Sprintf("zombie_snapshot_%s", uuid.New().String())
-
-				if srcVol.IsSnapshot() {
-					srcParentName, srcSnapOnlyName, _ := api.GetParentAndSnapshotName(srcVol.name)
-					snapshotName = fmt.Sprintf("snapshot_%s", srcSnapOnlyName)
-					parentVol = NewVolume(d, d.name, srcVol.volType, srcVol.contentType, srcParentName, nil, nil)
-				} else {
-					// Create snapshot.
-					err := d.rbdCreateVolumeSnapshot(srcVol, snapshotName)
-					if err != nil {
-						return err
-					}
-				}
-
-				// Protect volume so we can create clones of it.
-				err = d.rbdProtectVolumeSnapshot(parentVol, snapshotName)
+			if srcVol.IsSnapshot() {
+				srcParentName, srcSnapOnlyName, _ := api.GetParentAndSnapshotName(srcVol.name)
+				snapshotName = fmt.Sprintf("snapshot_%s", srcSnapOnlyName)
+				parentVol = NewVolume(d, d.name, srcVol.volType, srcVol.contentType, srcParentName, nil, nil)
+			} else {
+				// Create snapshot.
+				err := d.rbdCreateVolumeSnapshot(srcVol, snapshotName)
 				if err != nil {
 					return err
 				}
 
-				reverter.Add(func() { _ = d.rbdUnprotectVolumeSnapshot(parentVol, snapshotName) })
+				reverter.Add(func() { _ = d.rbdDeleteVolumeSnapshot(srcVol, snapshotName) })
 			}
 
-			err = d.rbdCreateClone(parentVol, snapshotName, vol)
+			// Protect volume so we can create clones of it.
+			err = d.rbdProtectVolumeSnapshot(parentVol, snapshotName)
 			if err != nil {
 				return err
 			}
 
-			reverter.Add(func() { _ = d.DeleteVolume(vol, op) })
+			reverter.Add(func() { _ = d.rbdUnprotectVolumeSnapshot(parentVol, snapshotName) })
 		}
+
+		err = d.rbdCreateClone(parentVol, snapshotName, vol)
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() { _ = d.DeleteVolume(vol, op) })
 
 		err = postCreateTasks(vol)
 		if err != nil {
 			return err
+		}
+
+		// Without lightweight clones, detach the copy from its source in the background.
+		if util.IsFalse(d.config["ceph.rbd.clone_copy"]) {
+			// Hold the lock until the flatten is done so a deletion waits for it.
+			unlock, err := locking.Lock(context.TODO(), d.flattenLockName(vol))
+			if err != nil {
+				return err
+			}
+
+			go func() {
+				defer unlock()
+
+				err := d.rbdFlattenVolume(vol)
+				if err != nil {
+					d.logger.Warn("Failed flattening volume", logger.Ctx{"volume": vol.name, "err": err})
+					return
+				}
+
+				// The source snapshot is only needed while clones depend on it.
+				if srcVol.volType != VolumeTypeImage {
+					err = d.rbdReleaseVolumeSnapshot(parentVol, snapshotName)
+					if err != nil {
+						d.logger.Warn("Failed releasing source snapshot", logger.Ctx{"volume": parentVol.name, "snapshot": snapshotName, "err": err})
+					}
+				}
+			}()
 		}
 
 		reverter.Success()
@@ -474,7 +495,7 @@ func (d *ceph) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots boo
 	lastSnap := ""
 
 	if len(snapshots) > 0 {
-		err := createParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
+		err := CreateParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
 		if err != nil {
 			return err
 		}
@@ -579,7 +600,7 @@ func (d *ceph) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vo
 	// Handle rbd migration.
 	if len(volTargetArgs.Snapshots) > 0 {
 		// Create the parent directory.
-		err := createParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
+		err := CreateParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
 		if err != nil {
 			return err
 		}
@@ -635,7 +656,7 @@ func (d *ceph) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vo
 		return err
 	}
 
-	defer func() { _ = d.rbdUnmapVolume(vol, true) }()
+	defer logger.WarnOnError(func() error { return d.rbdUnmapVolume(vol, true) }, "Failed to unmap volume")
 
 	// Re-generate the UUID.
 	err = d.generateUUID(vol.ConfigBlockFilesystem(), devPath)
@@ -664,8 +685,16 @@ func (d *ceph) DeleteVolume(vol Volume, op *operations.Operation) error {
 	}
 
 	if vol.volType == VolumeTypeImage {
+		// Lock the image volume so concurrent deletions of its clones can't race the cleanup.
+		unlock, err := locking.Lock(context.TODO(), OperationLockName("DeleteVolume", d.name, vol.volType, vol.contentType, vol.name))
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
+
 		// Unmount and unmap.
-		_, err := d.UnmountVolume(vol, false, op)
+		_, err = d.UnmountVolume(vol, false, op)
 		if err != nil {
 			return err
 		}
@@ -697,7 +726,7 @@ func (d *ceph) DeleteVolume(vol Volume, op *operations.Operation) error {
 			if hasReadonlySnapshot {
 				// Unprotect snapshot.
 				err := d.rbdUnprotectVolumeSnapshot(vol, "readonly")
-				if err != nil {
+				if err != nil && !isRBDNotFoundExitError(err) {
 					return err
 				}
 			}
@@ -710,22 +739,47 @@ func (d *ceph) DeleteVolume(vol Volume, op *operations.Operation) error {
 				"--pool", d.config["ceph.osd.pool_name"],
 				"snap",
 				"purge",
-				d.getRBDVolumeName(vol, "", false))
-			if err != nil {
+				d.getRBDVolumeName(vol, "", false),
+			)
+			if err != nil && !isRBDNotFoundExitError(err) {
 				return err
 			}
 
 			// Delete image.
 			err = d.rbdDeleteVolume(vol)
-			if err != nil {
+			if err != nil && !isRBDNotFoundExitError(err) {
 				return err
 			}
 		}
 	} else {
-		// Unmount and unmap.
-		_, err := d.UnmountVolume(vol, false, op)
+		// Wait for any background flatten of the volume to finish.
+		unlock, err := locking.Lock(context.TODO(), d.flattenLockName(vol))
 		if err != nil {
 			return err
+		}
+
+		defer unlock()
+
+		// Unmount and unmap.
+		_, err = d.UnmountVolume(vol, false, op)
+		if err != nil {
+			return err
+		}
+
+		// If the volume is a clone, lock its parent volume so concurrent deletions of sibling
+		// clones can't race the cleanup of the shared parent snapshot (this applies not only to
+		// image parents, but also to non-image volumes used as the source of a lightweight copy).
+		parent, err := d.rbdGetVolumeParent(vol)
+		if err == nil {
+			parentVol, _, err := d.parseParent(parent)
+			if err == nil {
+				unlock, err := locking.Lock(context.TODO(), OperationLockName("DeleteVolume", d.name, parentVol.volType, parentVol.contentType, parentVol.name))
+				if err != nil {
+					return err
+				}
+
+				defer unlock()
+			}
 		}
 
 		_, err = d.deleteVolume(vol)
@@ -762,10 +816,11 @@ func (d *ceph) DeleteVolume(vol Volume, op *operations.Operation) error {
 
 // hasVolume indicates whether a specific RBD volume exists on the storage pool.
 func (d *ceph) hasVolume(rbdVolumeName string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
 	defer cancel()
 
-	_, err := subprocess.RunCommandContext(ctx,
+	_, err := subprocess.RunCommandContext(
+		ctx,
 		"rbd",
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
@@ -774,10 +829,10 @@ func (d *ceph) hasVolume(rbdVolumeName string) (bool, error) {
 		rbdVolumeName,
 	)
 	if err != nil {
-		var runErr subprocess.RunError
-		if errors.As(err, &runErr) {
-			var exitError *exec.ExitError
-			if errors.As(runErr.Unwrap(), &exitError) {
+		runErr, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runErr.Unwrap())
+			if ok {
 				if exitError.ExitCode() == 2 {
 					return false, nil
 				}
@@ -795,12 +850,38 @@ func (d *ceph) HasVolume(vol Volume) (bool, error) {
 	return d.hasVolume(d.getRBDVolumeName(vol, "", false))
 }
 
+// IsImageCloneSourceReady reports whether the image volume's clone source is ready to be cloned
+// from. Instances are created by cloning the image volume's protected "readonly" snapshot (see
+// CreateVolumeFromCopy), which is only created and protected at the very end of CreateVolume, after
+// the (potentially slow) image unpack. On a shared pool a different cluster member may still be
+// unpacking the image, so the base volume existing is not sufficcient: the readonly snapshot must
+// also exist and be protected before a clone can succeed.
+func (d *ceph) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	ready, err := d.rbdSnapshotIsProtected(vol, "readonly")
+	if err != nil || !ready {
+		return false, err
+	}
+
+	// For VM block images the associated filesystem config volume carries its own readonly
+	// snapshot that is used as the clone source for the config volume, so it must be ready too.
+	if vol.IsVMBlock() {
+		fsVol := vol.NewVMBlockFilesystemVolume()
+
+		fsReady, err := d.rbdSnapshotIsProtected(fsVol, "readonly")
+		if err != nil || !fsReady {
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
 // FillVolumeConfig populate volume with default config.
 func (d *ceph) FillVolumeConfig(vol Volume) error {
 	// Copy volume.* configuration options from pool.
-	// Exclude 'block.filesystem' and 'block.mount_options'
-	// as this ones are handled below in this function and depends from volume type
-	err := d.fillVolumeConfig(&vol, "block.filesystem", "block.mount_options")
+	// Exclude 'block.filesystem', 'block.mount_options', and 'block.create_options'
+	// as these are handled below in this function and depend on the volume type
+	err := d.fillVolumeConfig(&vol, "block.filesystem", "block.mount_options", "block.create_options")
 	if err != nil {
 		return err
 	}
@@ -829,6 +910,11 @@ func (d *ceph) FillVolumeConfig(vol Volume) error {
 			// Unchangeable volume property: Set unconditionally.
 			vol.config["block.mount_options"] = "discard"
 		}
+
+		// Inherit filesystem creation options from pool if not set.
+		if vol.config["block.create_options"] == "" {
+			vol.config["block.create_options"] = d.config["volume.block.create_options"]
+		}
 	}
 
 	return nil
@@ -854,6 +940,15 @@ func (d *ceph) commonVolumeRules() map[string]func(value string) error {
 		//  default: same as `volume.block.mount_options`
 		//  shortdesc: Mount options for block-backed file system volumes
 		"block.mount_options": validate.IsAny,
+
+		// gendoc:generate(entity=storage_volume_ceph, group=common, key=block.create_options)
+		//
+		// ---
+		//  type: string
+		//  condition: block-based volume with content type `filesystem`
+		//  default: same as `volume.block.create_options`
+		//  shortdesc: Additional options to pass to the file system creation tool when formatting the volume
+		"block.create_options": validate.IsAny,
 	}
 }
 
@@ -916,7 +1011,7 @@ func (d *ceph) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: Size/quota of the storage volume
 
 	// gendoc:generate(entity=storage_volume_ceph, group=common, key=snapshots.expiry)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -924,7 +1019,7 @@ func (d *ceph) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: {{snapshot_expiry_format}}
 
 	// gendoc:generate(entity=storage_volume_ceph, group=common, key=snapshots.expiry.manual)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -971,7 +1066,16 @@ func (d *ceph) UpdateVolume(vol Volume, changedConfig map[string]string) error {
 		}
 	}
 
-	return nil
+	return d.updateVolume(vol, changedConfig)
+}
+
+// GetVolumeDiskSize returns the size in bytes of a block volume without mounting it.
+func (d *ceph) GetVolumeDiskSize(vol Volume) (int64, error) {
+	if vol.IsSnapshot() || !IsContentBlock(vol.contentType) {
+		return -1, ErrNotSupported
+	}
+
+	return d.getVolumeSize(d.getRBDVolumeName(vol, "", true))
 }
 
 // GetVolumeUsage returns the disk space used by the volume.
@@ -993,7 +1097,7 @@ func (d *ceph) GetVolumeUsage(vol Volume) (int64, error) {
 	// Running rbd du can be resource intensive, so users may want to miss disk usage
 	// data for stopped instances instead of dealing with the performance hit
 	if util.IsFalse(d.config["ceph.rbd.du"]) {
-		return -1, errors.New("Cannot get disk usage of unmounted volume when ceph.rbd.du is false")
+		return -1, ErrNotSupported
 	}
 
 	// If not mounted (or not mountable), query the usage from ceph directly.
@@ -1016,7 +1120,8 @@ func (d *ceph) GetVolumeUsage(vol Volume) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Second)
 	defer cancel()
 
-	jsonInfo, err := subprocess.RunCommandContext(ctx,
+	jsonInfo, err := subprocess.RunCommandContext(
+		ctx,
 		"rbd",
 		"du",
 		"--format", "json",
@@ -1079,7 +1184,7 @@ func (d *ceph) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, o
 	}
 
 	if ourMap {
-		defer func() { _ = d.rbdUnmapVolume(vol, true) }()
+		defer logger.WarnOnError(func() error { return d.rbdUnmapVolume(vol, true) }, "Failed to unmap volume")
 	}
 
 	oldSizeBytes, err := BlockDiskSizeBytes(devPath)
@@ -1092,10 +1197,21 @@ func (d *ceph) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, o
 		return nil
 	}
 
-	// Block image volumes cannot be resized because they have a readonly snapshot that doesn't get
-	// updated when the volume's size is changed, and this is what instances are created from.
-	// During initial volume fill allowUnsafeResize is enabled because snapshot hasn't been taken yet.
+	// Image volumes carry a readonly snapshot (the clone source for instances) that doesn't get
+	// updated when the volume's size is changed, so they cannot be resized in place.
+	// During initial volume fill allowUnsafeResize is enabled because the snapshot hasn't been taken
+	// yet. Otherwise: a cached image is only ever a clone source and instances are sized independently
+	// after cloning, so a request to *grow* the image is unnecessary and treated as a no-op. This is
+	// important because the image is also intentionally shrunk to its minimal content size after
+	// unpacking, so the size policy will routinely ask to grow it; regenerating instead would delete
+	// the readonly snapshot and race with concurrent clones during parallel instance creation. A
+	// request to *shrink* the image (e.g. the pool's volume.size was lowered) is reported as
+	// unsupported so EnsureImage regenerates the image at the smaller size.
 	if !allowUnsafeResize && vol.volType == VolumeTypeImage {
+		if sizeBytes > oldSizeBytes {
+			return nil
+		}
+
 		return ErrNotSupported
 	}
 
@@ -1126,9 +1242,24 @@ func (d *ceph) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, o
 			if err != nil {
 				return err
 			}
+
+			err = d.rbdRefreshDevice(vol, devPath)
+			if err != nil {
+				return err
+			}
 		} else if sizeBytes > oldSizeBytes {
+			// NBD devices don't reflect the new size until reconnected, preventing online growth.
+			if inUse && strings.HasPrefix(devPath, "/dev/nbd") {
+				return ErrInUse
+			}
+
 			// Grow block device first.
 			err = d.resizeVolume(vol, sizeBytes, false)
+			if err != nil {
+				return err
+			}
+
+			err = d.rbdRefreshDevice(vol, devPath)
 			if err != nil {
 				return err
 			}
@@ -1147,13 +1278,19 @@ func (d *ceph) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, o
 				return fmt.Errorf("Block volumes cannot be shrunk: %w", ErrCannotBeShrunk)
 			}
 
-			if inUse {
-				return ErrInUse // We don't allow online resizing of block volumes.
+			// NBD devices don't reflect the new size until reconnected, preventing online growth.
+			if inUse && strings.HasPrefix(devPath, "/dev/nbd") {
+				return ErrInUse
 			}
 		}
 
 		// Resize block device.
 		err = d.resizeVolume(vol, sizeBytes, allowUnsafeResize)
+		if err != nil {
+			return err
+		}
+
+		err = d.rbdRefreshDevice(vol, devPath)
 		if err != nil {
 			return err
 		}
@@ -1185,7 +1322,8 @@ func (d *ceph) GetVolumeDiskPath(vol Volume) (string, error) {
 func (d *ceph) ListVolumes() ([]Volume, error) {
 	vols := make(map[string]Volume)
 
-	cmd := exec.Command("rbd",
+	cmd := exec.Command(
+		"rbd",
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
@@ -1306,7 +1444,8 @@ func (d *ceph) MountVolume(vol Volume, op *operations.Operation) error {
 		reverter.Add(func() { _ = d.rbdUnmapVolume(vol, true) })
 	}
 
-	if vol.contentType == ContentTypeFS {
+	switch vol.contentType {
+	case ContentTypeFS:
 		mountPath := vol.MountPath()
 		if !linux.IsMountPoint(mountPath) {
 			err := vol.EnsureMountPath(false)
@@ -1323,7 +1462,16 @@ func (d *ceph) MountVolume(vol Volume, op *operations.Operation) error {
 				}
 			}
 
+			// VM config volumes are small and unmounted while stopped, so repair them when needed.
+			if vol.volType == VolumeTypeVM && !vol.mountReadOnly {
+				fsckIfErrors(volDevPath, fsType)
+			}
+
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
+			if vol.mountReadOnly {
+				mountFlags |= unix.MS_RDONLY
+			}
+
 			err = TryMount(volDevPath, mountPath, fsType, mountFlags, mountOptions)
 			if err != nil {
 				return err
@@ -1331,7 +1479,8 @@ func (d *ceph) MountVolume(vol Volume, op *operations.Operation) error {
 
 			d.logger.Debug("Mounted RBD volume", logger.Ctx{"volName": vol.name, "dev": volDevPath, "path": mountPath, "options": mountOptions})
 		}
-	} else if vol.contentType == ContentTypeBlock {
+
+	case ContentTypeBlock:
 		// For VMs, mount the filesystem volume.
 		if vol.IsVMBlock() {
 			fsVol := vol.NewVMBlockFilesystemVolume()
@@ -1424,8 +1573,20 @@ func (d *ceph) RenameVolume(vol Volume, newVolName string, op *operations.Operat
 		reverter := revert.New()
 		defer reverter.Fail()
 
-		err := d.rbdRenameVolume(vol, newVolName)
+		// Wait for any background flatten of the volume to finish.
+		unlock, err := locking.Lock(context.TODO(), d.flattenLockName(vol))
 		if err != nil {
+			return err
+		}
+
+		defer unlock()
+
+		err = d.rbdRenameVolume(vol, newVolName)
+		if err != nil {
+			if isRBDNotFoundExitError(err) {
+				return api.StatusErrorf(http.StatusNotFound, "Ceph RBD volume not found")
+			}
+
 			return err
 		}
 
@@ -1561,7 +1722,7 @@ func (d *ceph) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *lo
 		return err
 	}
 
-	defer func() { _ = d.rbdDeleteVolumeSnapshot(vol, runningSnapName) }()
+	defer logger.WarnOnError(func() error { return d.rbdDeleteVolumeSnapshot(vol, runningSnapName) }, "Failed to delete volume snapshot")
 
 	cur := d.getRBDVolumeName(vol, runningSnapName, true)
 
@@ -1574,8 +1735,8 @@ func (d *ceph) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *lo
 }
 
 // BackupVolume creates an exported version of a volume.
-func (d *ceph) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
-	return genericVFSBackupVolume(d, vol, writer, snapshots, op)
+func (d *ceph) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
+	return genericVFSBackupVolume(d, vol, writer, basePrefix, snapshots, op)
 }
 
 // CreateVolumeSnapshot creates a snapshot of a volume.
@@ -1594,12 +1755,12 @@ func (d *ceph) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) er
 		// of the underlying filesystem can be inconsistent or, in the worst case, empty.
 		unfreezeFS, err := d.filesystemFreeze(sourcePath)
 		if err == nil {
-			defer func() { _ = unfreezeFS() }()
+			defer logger.WarnOnError(unfreezeFS, "Failed to unfreeze filesystem")
 		}
 	}
 
 	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
+	err := CreateParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
 	if err != nil {
 		return err
 	}
@@ -1642,7 +1803,8 @@ func (d *ceph) DeleteVolumeSnapshot(snapVol Volume, op *operations.Operation) er
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
 		"info",
-		d.getRBDVolumeName(snapVol, "", false))
+		d.getRBDVolumeName(snapVol, "", false),
+	)
 	if err != nil {
 		return nil
 	}
@@ -1900,39 +2062,49 @@ func (d *ceph) RestoreVolume(vol Volume, snapshotName string, op *operations.Ope
 	}
 
 	if ourUnmount {
-		defer func() { _ = d.MountVolume(vol, op) }()
+		defer logger.WarnOnError(func() error { return d.MountVolume(vol, op) }, "Failed to mount volume")
 	}
 
-	_, err = subprocess.RunCommand(
-		"rbd",
-		"--id", d.config["ceph.user.name"],
-		"--cluster", d.config["ceph.cluster_name"],
-		"--pool", d.config["ceph.osd.pool_name"],
-		"snap",
-		"rollback",
-		"--snap", fmt.Sprintf("snapshot_%s", snapshotName),
-		d.getRBDVolumeName(vol, "", false))
-	if err != nil {
-		return err
+	vols := []Volume{vol}
+	if vol.IsVMBlock() {
+		vols = append(vols, vol.NewVMBlockFilesystemVolume())
 	}
 
-	snapVol, err := vol.NewSnapshot(snapshotName)
-	if err != nil {
-		return err
-	}
+	for _, v := range vols {
+		_, err = subprocess.RunCommand(
+			"rbd",
+			"--id", d.config["ceph.user.name"],
+			"--cluster", d.config["ceph.cluster_name"],
+			"--pool", d.config["ceph.osd.pool_name"],
+			"snap",
+			"rollback",
+			"--snap", fmt.Sprintf("snapshot_%s", snapshotName),
+			d.getRBDVolumeName(v, "", false),
+		)
+		if err != nil {
+			return err
+		}
 
-	// Map the RBD volume.
-	devPath, err := d.rbdMapVolume(snapVol)
-	if err != nil {
-		return err
-	}
+		if v.contentType != ContentTypeFS || !renegerateFilesystemUUIDNeeded(v.ConfigBlockFilesystem()) {
+			continue
+		}
 
-	defer func() { _ = d.rbdUnmapVolume(snapVol, true) }()
+		// Give the restored filesystem a new UUID.
+		devPath, err := d.rbdMapVolume(v)
+		if err != nil {
+			return err
+		}
 
-	// Re-generate the UUID.
-	err = d.generateUUID(snapVol.ConfigBlockFilesystem(), devPath)
-	if err != nil {
-		return err
+		err = d.generateUUID(v.ConfigBlockFilesystem(), devPath)
+		if err != nil {
+			_ = d.rbdUnmapVolume(v, true)
+			return err
+		}
+
+		err = d.rbdUnmapVolume(v, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1951,6 +2123,10 @@ func (d *ceph) RenameVolumeSnapshot(snapVol Volume, newSnapshotName string, op *
 
 	err := d.rbdRenameVolumeSnapshot(parentVol, oldSnapOnlyName, newSnapOnlyName)
 	if err != nil {
+		if isRBDNotFoundExitError(err) {
+			return api.StatusErrorf(http.StatusNotFound, "Ceph RBD volume snapshot not found")
+		}
+
 		return err
 	}
 
@@ -1979,4 +2155,36 @@ func (d *ceph) RenameVolumeSnapshot(snapVol Volume, newSnapshotName string, op *
 
 	reverter.Success()
 	return nil
+}
+
+// ActivateTask allows running a function while the volume is active (but not mounted).
+func (d *ceph) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+	// Prevent concurrent mounting actions.
+	unlock, err := vol.MountLock()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// Activate RBD volume if needed.
+	activated, volDevPath, err := d.getRBDMappedDevPath(vol, true)
+	if err != nil {
+		return err
+	}
+
+	if !activated {
+		return errors.New("Volume is already active, can't run exclusive activation task")
+	}
+
+	// Run the task.
+	taskErr := task(volDevPath, op)
+
+	// Deactivate the volume.
+	err = d.rbdUnmapVolume(vol, true)
+	if err != nil {
+		return err
+	}
+
+	return taskErr
 }

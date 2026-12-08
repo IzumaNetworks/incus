@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,24 +16,26 @@ import (
 	"github.com/kballard/go-shellquote"
 	ociSpecs "github.com/opencontainers/runtime-spec/specs-go"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/locking"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	"github.com/lxc/incus/v6/internal/server/task"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	"github.com/lxc/incus/v7/internal/server/task"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Helper functions
@@ -43,7 +46,7 @@ func instanceCreateAsEmpty(s *state.State, args db.InstanceArgs, op *operations.
 	defer reverter.Fail()
 
 	// Create the instance record.
-	inst, instOp, cleanup, err := instance.CreateInternal(s, args, op, true, true)
+	inst, instOp, cleanup, err := instance.CreateInternal(s, args, op, true, true, false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed creating instance record: %w", err)
 	}
@@ -61,7 +64,7 @@ func instanceCreateAsEmpty(s *state.State, args db.InstanceArgs, op *operations.
 		return nil, fmt.Errorf("Failed creating instance: %w", err)
 	}
 
-	reverter.Add(func() { _ = inst.Delete(true) })
+	reverter.Add(func() { _ = inst.Delete(true, true) })
 
 	err = inst.UpdateBackupFile()
 	if err != nil {
@@ -165,7 +168,7 @@ func instanceCreateFromImage(ctx context.Context, s *state.State, img *api.Image
 	args.BaseImage = img.Fingerprint
 
 	// Create the instance.
-	inst, instOp, cleanup, err := instance.CreateInternal(s, args, op, true, true)
+	inst, instOp, cleanup, err := instance.CreateInternal(s, args, op, true, true, false)
 	if err != nil {
 		return fmt.Errorf("Failed creating instance record: %w", err)
 	}
@@ -204,81 +207,19 @@ func instanceCreateFromImage(ctx context.Context, s *state.State, img *api.Image
 		return fmt.Errorf("Failed creating instance from image: %w", err)
 	}
 
-	reverter.Add(func() { _ = inst.Delete(true) })
+	reverter.Add(func() { _ = inst.Delete(true, true) })
 
-	// If dealing with an OCI image, parse the configuration.
+	// If dealing with an OCI image, parse the configuration and refresh the backup file.
 	if args.Type == instancetype.Container && inst.LocalConfig()["image.type"] == "oci" {
-		// Reset the config to the post-generation one.
-		args.Config = inst.LocalConfig()
-		expandedConfig := inst.ExpandedConfig()
-
-		// Mount the instance.
-		_, err = pool.MountInstance(inst, nil)
+		err = instanceApplyOCIConfig(inst, pool, nil, instOp)
 		if err != nil {
 			return err
 		}
 
-		// Parse the OCI config.
-		data, err := os.ReadFile(filepath.Join(inst.Path(), "config.json"))
+		err = inst.UpdateBackupFile()
 		if err != nil {
 			return err
 		}
-
-		var config ociSpecs.Spec
-		err = json.Unmarshal([]byte(data), &config)
-		if err != nil {
-			return err
-		}
-
-		// Unmount the instance.
-		err = pool.UnmountInstance(inst, nil)
-		if err != nil {
-			return err
-		}
-
-		// Update the config for the environment variables.
-		args.Config["volatile.container.oci"] = "true"
-		for _, env := range config.Process.Env {
-			fields := strings.SplitN(env, "=", 2)
-			if len(fields) != 2 {
-				return fmt.Errorf("Bad OCI environment variable: %s", env)
-			}
-
-			key := fmt.Sprintf("environment.%s", fields[0])
-			value := fields[1]
-
-			_, ok := expandedConfig[key]
-			if !ok {
-				args.Config[key] = value
-			}
-		}
-
-		// Set the entrypoint configuration options.
-		if len(config.Process.Args) > 0 && expandedConfig["oci.entrypoint"] == "" {
-			args.Config["oci.entrypoint"] = shellquote.Join(config.Process.Args...)
-		}
-
-		if config.Process.Cwd != "" && expandedConfig["oci.cwd"] == "" {
-			args.Config["oci.cwd"] = config.Process.Cwd
-		}
-
-		if expandedConfig["oci.uid"] == "" {
-			args.Config["oci.uid"] = fmt.Sprintf("%d", config.Process.User.UID)
-		}
-
-		if expandedConfig["oci.gid"] == "" {
-			args.Config["oci.gid"] = fmt.Sprintf("%d", config.Process.User.GID)
-		}
-
-		err = inst.Update(args, false)
-		if err != nil {
-			return err
-		}
-	}
-
-	err = inst.UpdateBackupFile()
-	if err != nil {
-		return err
 	}
 
 	reverter.Success()
@@ -324,7 +265,96 @@ func instanceCheckCapability(inst instance.Instance, capability string) error {
 	return checker.CheckCapability(capability)
 }
 
-func instanceRebuildFromImage(ctx context.Context, s *state.State, r *http.Request, inst instance.Instance, img *api.Image, op *operations.Operation) error {
+// ociDefaults returns the instance config keys derived from an OCI config.
+func ociDefaults(spec *ociSpecs.Spec) map[string]string {
+	defaults := map[string]string{}
+	if spec == nil {
+		return defaults
+	}
+
+	if len(spec.Process.Args) > 0 {
+		defaults["oci.entrypoint"] = shellquote.Join(spec.Process.Args...)
+	}
+
+	if spec.Process.Cwd != "" {
+		defaults["oci.cwd"] = spec.Process.Cwd
+	}
+
+	defaults["oci.uid"] = fmt.Sprintf("%d", spec.Process.User.UID)
+	defaults["oci.gid"] = fmt.Sprintf("%d", spec.Process.User.GID)
+
+	return defaults
+}
+
+// instanceOCISpec returns the OCI config of the instance's image, nil for a non-OCI instance.
+func instanceOCISpec(inst instance.Instance, pool storagePools.Pool) (*ociSpecs.Spec, error) {
+	_, err := pool.MountInstance(inst, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	spec, err := instance.OCISpec(inst.Path())
+	if err != nil {
+		_ = pool.UnmountInstance(inst, nil)
+		return nil, err
+	}
+
+	err = pool.UnmountInstance(inst, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return spec, nil
+}
+
+// instanceApplyOCIConfig sets the config keys derived from the instance's OCI image that aren't set yet.
+// Keys still holding the values of the previous image are refreshed so only user overrides survive a rebuild.
+func instanceApplyOCIConfig(inst instance.Instance, pool storagePools.Pool, previous map[string]string, instOp *operationlock.InstanceOperation) error {
+	spec, err := instanceOCISpec(inst, pool)
+	if err != nil {
+		return err
+	}
+
+	config := maps.Clone(inst.LocalConfig())
+	profileConfig := db.ExpandInstanceConfig(nil, inst.Profiles())
+
+	if spec != nil {
+		config["volatile.container.oci"] = "true"
+	}
+
+	// Drop the keys copied from the previous image, they get set again from the new one below.
+	for key, value := range previous {
+		if config[key] == value {
+			delete(config, key)
+		}
+	}
+
+	// Set the missing keys from the image.
+	for key, value := range ociDefaults(spec) {
+		if config[key] == "" && profileConfig[key] == "" {
+			config[key] = value
+		}
+	}
+
+	args := db.InstanceArgs{
+		Architecture: inst.Architecture(),
+		Config:       config,
+		Description:  inst.Description(),
+		Devices:      inst.LocalDevices(),
+		Ephemeral:    inst.IsEphemeral(),
+		Profiles:     inst.Profiles(),
+		Project:      inst.Project().Name,
+		Type:         inst.Type(),
+		Snapshot:     inst.IsSnapshot(),
+	}
+
+	// Release the exclusive lock, as Update takes the instance operation lock itself.
+	instOp.Done(nil)
+
+	return inst.Update(args, false)
+}
+
+func instanceRebuildFromImage(ctx context.Context, s *state.State, r *http.Request, inst instance.Instance, img *api.Image, instOp *operationlock.InstanceOperation, op *operations.Operation) error {
 	// Validate the type of the image matches the type of the instance.
 	imgType, err := instancetype.New(img.Type)
 	if err != nil {
@@ -345,9 +375,38 @@ func instanceRebuildFromImage(ctx context.Context, s *state.State, r *http.Reque
 		return err
 	}
 
+	// Record the config keys derived from the current OCI image so they can be refreshed.
+	var previous map[string]string
+	if inst.Type() == instancetype.Container && inst.LocalConfig()["image.type"] == "oci" {
+		pool, err := storagePools.LoadByInstance(s, inst)
+		if err != nil {
+			return err
+		}
+
+		spec, err := instanceOCISpec(inst, pool)
+		if err != nil {
+			logger.Warn("Failed reading the OCI config of the instance being rebuilt", logger.Ctx{"instance": inst.Name(), "project": inst.Project().Name, "err": err})
+		} else {
+			previous = ociDefaults(spec)
+		}
+	}
+
 	err = inst.Rebuild(img, op)
 	if err != nil {
 		return fmt.Errorf("Failed rebuilding instance from image: %w", err)
+	}
+
+	// Set any missing config derived from the OCI image.
+	if inst.Type() == instancetype.Container && img.Properties["type"] == "oci" {
+		pool, err := storagePools.LoadByInstance(s, inst)
+		if err != nil {
+			return err
+		}
+
+		err = instanceApplyOCIConfig(inst, pool, previous, instOp)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -360,6 +419,23 @@ func instanceRebuildFromEmpty(inst instance.Instance, op *operations.Operation) 
 	}
 
 	return nil
+}
+
+// instanceDropImageMetadata removes a VM's metadata image directory, invalidating
+// any dirty bitmaps inherited from another instance or from a backup.
+func instanceDropImageMetadata(pool storagePools.Pool, inst instance.Instance, op *operations.Operation) error {
+	if inst.Type() != instancetype.VM {
+		return nil
+	}
+
+	_, err := pool.MountInstance(inst, op)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = pool.UnmountInstance(inst, op) }()
+
+	return os.RemoveAll(instanceDrivers.ImageMetadataDir(inst.Path()))
 }
 
 // instanceCreateAsCopyOpts options for copying an instance.
@@ -394,7 +470,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 	// If we are not in refresh mode, then create a new instance as we are in copy mode.
 	if !opts.refresh {
 		// Create the instance.
-		inst, instOp, cleanup, err = instance.CreateInternal(s, opts.targetInstance, op, true, false)
+		inst, instOp, cleanup, err = instance.CreateInternal(s, opts.targetInstance, op, true, false, true)
 		if err != nil {
 			return nil, fmt.Errorf("Failed creating instance record: %w", err)
 		}
@@ -455,7 +531,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 			// Delete extra snapshots first.
 			for _, deleteTargetSnapIndex := range deleteTargetSnapshotIndexes {
-				err := targetSnaps[deleteTargetSnapIndex].Delete(true)
+				err := targetSnaps[deleteTargetSnapIndex].Delete(true, true)
 				if err != nil {
 					return nil, err
 				}
@@ -474,8 +550,40 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			}
 		}
 
+		var snapInstOps []*operationlock.InstanceOperation
+		defer func() {
+			for _, snapInstOp := range snapInstOps {
+				snapInstOp.Done(nil)
+			}
+		}()
+
+		// Snapshots may not be allowed in the target project.
+		if len(snapshots) > 0 {
+			p := inst.Project()
+			err = project.AllowSnapshotCreation(&p)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		instDevices := inst.LocalDevices()
 		for _, srcSnap := range snapshots {
 			snapLocalDevices := srcSnap.LocalDevices().Clone()
+
+			// The snapshots refer to the dependent volumes of the new instance rather than the source's.
+			for devName, dev := range snapLocalDevices {
+				if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
+					continue
+				}
+
+				instDev, ok := instDevices[devName]
+				if !ok {
+					continue
+				}
+
+				dev["source"] = instDev["source"]
+				dev["pool"] = instDev["pool"]
+			}
 
 			// Load snap root disk from expanded devices (in case it doesn't have its own root disk).
 			snapExpandedRootDiskDevKey, snapExpandedRootDiskDev, err := internalInstance.GetRootDiskDevice(srcSnap.ExpandedDevices().CloneNative())
@@ -506,10 +614,10 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 					"path": "/",
 					"pool": instRootDiskDevice["pool"],
 				}
-			} else { //nolint:staticcheck // (keep the empty branch for the comment)
-				// Snapshot has multiple root disk devices, we can't automatically fix this so
-				// leave alone so we don't prevent copy.
 			}
+
+			// If the snapshot has multiple root disk devices, we can't automatically fix this so
+			// leave alone so we don't prevent copy.
 
 			fields := strings.SplitN(srcSnap.Name(), internalInstance.SnapshotDelimiter, 2)
 			newSnapName := fmt.Sprintf("%s/%s", inst.Name(), fields[1])
@@ -528,14 +636,22 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				CreationDate: srcSnap.CreationDate(),
 			}
 
+			// The snapshot config comes from the source, check it against the project.
+			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return project.AllowSnapshotImport(tx, snapInstArgs.Project, snapInstArgs)
+			})
+			if err != nil {
+				return nil, err
+			}
+
 			// Create the snapshots.
-			_, snapInstOp, cleanup, err := instance.CreateInternal(s, snapInstArgs, op, true, false)
+			_, snapInstOp, cleanup, err := instance.CreateInternal(s, snapInstArgs, op, true, false, false)
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating instance snapshot record %q: %w", newSnapName, err)
 			}
 
 			reverter.Add(cleanup)
-			defer snapInstOp.Done(err)
+			snapInstOps = append(snapInstOps, snapInstOp)
 		}
 	}
 
@@ -556,7 +672,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			return nil, fmt.Errorf("Create instance from copy: %w", err)
 		}
 
-		reverter.Add(func() { _ = inst.Delete(true) })
+		reverter.Add(func() { _ = inst.Delete(true, true) })
 
 		if opts.applyTemplateTrigger {
 			// Trigger the templates on next start.
@@ -565,6 +681,12 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				return nil, err
 			}
 		}
+	}
+
+	// Drop any metadata image inherited from the source instance.
+	err = instanceDropImageMetadata(pool, inst, op)
+	if err != nil {
+		return nil, err
 	}
 
 	err = inst.UpdateBackupFile()
@@ -615,22 +737,23 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 
 		l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
 
+		// One instance's failure must not cost the others their snapshot.
 		snapshotName, err := instance.NextSnapshotName(s, inst, "snap%d")
 		if err != nil {
 			l.Error("Error retrieving next snapshot name", logger.Ctx{"err": err})
-			return err
+			continue
 		}
 
 		expiry, err := internalInstance.GetExpiry(time.Now(), inst.ExpandedConfig()["snapshots.expiry"])
 		if err != nil {
 			l.Error("Error getting snapshots.expiry date")
-			return err
+			continue
 		}
 
 		err = inst.Snapshot(snapshotName, expiry, false)
 		if err != nil {
 			l.Error("Error creating snapshot", logger.Ctx{"snapshot": snapshotName, "err": err})
-			return err
+			continue
 		}
 	}
 
@@ -652,10 +775,11 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Ins
 			continue // Deletion of this snapshot is already running, skip.
 		}
 
-		err = snapshot.Delete(true)
+		err = snapshot.Delete(true, true)
 		instSnapshotsPruneRunning.Delete(snapshot.ID())
 		if err != nil {
-			return fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err)
+			logger.Error("Failed to delete expired instance snapshot", logger.Ctx{"project": snapshot.Project().Name, "snapshot": snapshot.Name(), "err": err})
+			continue
 		}
 
 		logger.Debug("Deleted instance snapshot", logger.Ctx{"project": snapshot.Project().Name, "snapshot": snapshot.Name()})
@@ -742,10 +866,18 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 		}
 
 		// Get list of instances on the local member that are due to have snapshots creating.
-		filter := dbCluster.InstanceFilter{Node: &s.ServerName}
-
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.InstanceList(ctx, func(dbInst db.InstanceArgs, p api.Project) error {
+			// Only load the instances that may have a schedule.
+			instanceIDs, err := tx.GetLocalInstanceIDsWithConfig(ctx, "snapshots.schedule")
+			if err != nil {
+				return err
+			}
+
+			if len(instanceIDs) == 0 {
+				return nil
+			}
+
+			return tx.InstanceListByID(ctx, func(dbInst db.InstanceArgs, p api.Project) error {
 				err = project.AllowSnapshotCreation(&p)
 				if err != nil {
 					return nil
@@ -776,7 +908,7 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 				instances = append(instances, inst)
 
 				return nil
-			}, filter)
+			}, instanceIDs)
 		})
 		if err != nil {
 			logger.Error("Failed getting instance snapshot schedule info", logger.Ctx{"err": err})
@@ -853,9 +985,9 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 }
 
 // getSourceImageFromInstanceSource returns the image to use for an instance source.
-func getSourceImageFromInstanceSource(ctx context.Context, s *state.State, tx *db.ClusterTx, project string, source api.InstanceSource, imageRef *string, instType string) (*api.Image, error) {
+func getSourceImageFromInstanceSource(ctx context.Context, s *state.State, tx *db.ClusterTx, projectName string, source api.InstanceSource, imageRef *string, instType string) (*api.Image, error) {
 	// Resolve the image.
-	sourceImageRefUpdate, err := instance.ResolveImage(ctx, tx, project, source)
+	sourceImageRefUpdate, err := instance.ResolveImage(ctx, tx, projectName, source)
 	if err != nil {
 		return nil, err
 	}
@@ -877,12 +1009,57 @@ func getSourceImageFromInstanceSource(ctx context.Context, s *state.State, tx *d
 	}
 
 	// Check if image has an entry in the database.
-	_, sourceImage, err := tx.GetImageByFingerprintPrefix(ctx, sourceImageHash, dbCluster.ImageFilter{Project: &project})
+	_, sourceImage, err := tx.GetImageByFingerprintPrefix(ctx, sourceImageHash, dbCluster.ImageFilter{Project: &projectName})
 	if err != nil {
 		return nil, err
 	}
 
 	return sourceImage, nil
+}
+
+// checkAttachedAccess checks that the caller may view newly attached profiles and custom volumes.
+func checkAttachedAccess(s *state.State, r *http.Request, projectName string, profiles []string, curProfiles []string, devices map[string]map[string]string, curDevices map[string]map[string]string) error {
+	for _, name := range profiles {
+		if slices.Contains(curProfiles, name) {
+			continue
+		}
+
+		profileProject, err := project.ProfileProject(s.DB.Cluster, projectName)
+		if err != nil {
+			return err
+		}
+
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProfile(profileProject.Name, name), auth.EntitlementCanView)
+		if err != nil {
+			return err
+		}
+	}
+
+	for name, dev := range devices {
+		if dev["type"] != "disk" || dev["pool"] == "" || dev["source"] == "" {
+			continue
+		}
+
+		cur := curDevices[name]
+		if cur != nil && cur["pool"] == dev["pool"] && cur["source"] == dev["source"] {
+			continue
+		}
+
+		volProject, err := project.StorageVolumeProject(s.DB.Cluster, projectName, db.StoragePoolVolumeTypeCustom)
+		if err != nil {
+			return err
+		}
+
+		volName, _, _ := api.GetParentAndSnapshotName(dev["source"])
+		location := storageVolumeAuthLocation(r.Context(), s, dev["pool"], volProject, volName, db.StoragePoolVolumeTypeCustom)
+
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(volProject, dev["pool"], db.StoragePoolVolumeTypeNameCustom, volName, location), auth.EntitlementCanView)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // instanceOperationLock acquires a lock for operating on an instance and returns the unlock function.

@@ -9,9 +9,9 @@ import (
 	"github.com/cowsql/go-cowsql/client"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/util"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/util"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 // Set the cluster.https_address config key to the given address, and insert the
@@ -29,7 +29,7 @@ func setRaftRole(t *testing.T, database *db.Node, address string) client.NodeSto
 		return err
 	}))
 
-	store := client.NewNodeStore(database.DB(), "main", "raft_nodes", "address")
+	store := client.NewNodeStore(database.DB, "main", "raft_nodes", "address")
 	return store
 }
 

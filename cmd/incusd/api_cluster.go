@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,37 +19,37 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/mux"
+	cowsqlcluster "github.com/cowsql/go-cowsql/cluster"
+	cowsqldb "github.com/cowsql/go-cowsql/cluster/db"
+	"github.com/cowsql/go-cowsql/cluster/membership"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/filter"
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/certificate"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterConfig "github.com/lxc/incus/v6/internal/server/cluster/config"
-	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	instanceDrivers "github.com/lxc/incus/v6/internal/server/instance/drivers"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/revert"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/filter"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/revert"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var clusterCmd = APIEndpoint{
@@ -110,8 +113,14 @@ var clusterNodeStateCmd = APIEndpoint{
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Cluster"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterGet(d *Daemon, r *http.Request) response.Response {
@@ -149,13 +158,13 @@ func clusterGet(d *Daemon, r *http.Request) response.Response {
 		return left.Description < right.Description
 	})
 
-	cluster := api.Cluster{
+	clusterInfo := api.Cluster{
 		ServerName:   serverName,
 		Enabled:      serverName != "",
 		MemberConfig: memberConfig,
 	}
 
-	return response.SyncResponseETag(true, cluster, cluster)
+	return response.SyncResponseETag(true, clusterInfo, clusterInfo)
 }
 
 // Fetch information about all node-specific configuration keys set on the
@@ -252,10 +261,16 @@ func clusterGetMemberConfig(ctx context.Context, clusterDB *db.Cluster) ([]api.C
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
+//	  "202":
+//	    $ref: "#/responses/Operation"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -317,14 +332,14 @@ func clusterPutBootstrap(d *Daemon, r *http.Request, req api.ClusterPut) respons
 		// Start clustering tasks
 		d.startClusterTasks()
 
-		err := cluster.Bootstrap(s, d.gateway, req.ServerName)
+		err := membership.Bootstrap(d.gateway, req.ServerName)
 		if err != nil {
 			d.stopClusterTasks()
 			return err
 		}
 
 		// Restart the networks.
-		err = networkStartup(s)
+		err = networkStartup(d.State)
 		if err != nil {
 			return err
 		}
@@ -585,6 +600,52 @@ func clusterPutJoin(d *Daemon, r *http.Request, req api.ClusterPut) response.Res
 
 		d.events.SetLocalLocation(d.serverName)
 
+		// Apply the cluster's global configuration locally so it's in effect during member initialization.
+		clusterServer, _, err := client.GetServer()
+		if err != nil {
+			return fmt.Errorf("Failed to retrieve cluster configuration: %w", err)
+		}
+
+		globalConfigValues := map[string]string{}
+		for key, value := range clusterServer.Config {
+			_, ok := clusterConfig.ConfigSchema[key]
+			if ok {
+				globalConfigValues[key] = value
+			}
+		}
+
+		var joinGlobalConfig *clusterConfig.Config
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			joinGlobalConfig, err = clusterConfig.Load(ctx, tx)
+			if err != nil {
+				return err
+			}
+
+			_, err = joinGlobalConfig.Patch(globalConfigValues)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Failed to apply cluster configuration: %w", err)
+		}
+
+		d.globalConfigMu.Lock()
+		oldGlobalConfig := d.globalConfig
+		d.globalConfig = joinGlobalConfig
+		d.globalConfigMu.Unlock()
+
+		reverter.Add(func() {
+			d.globalConfigMu.Lock()
+			d.globalConfig = oldGlobalConfig
+			d.globalConfigMu.Unlock()
+
+			_ = d.setupLinstor()
+		})
+
+		// Reset the Linstor client so it picks up the new configuration.
+		_ = d.setupLinstor()
+
 		// Create all storage pools and networks.
 		err = clusterInitMember(localClient, client, req.MemberConfig)
 		if err != nil {
@@ -662,19 +723,6 @@ func clusterPutJoin(d *Daemon, r *http.Request, req api.ClusterPut) response.Res
 			return fmt.Errorf("Failed request to add member: %w", err)
 		}
 
-		// Update our TLS configuration using the returned cluster certificate.
-		err = internalUtil.WriteCert(s.OS.VarDir, "cluster", []byte(req.ClusterCertificate), info.PrivateKey, nil)
-		if err != nil {
-			return fmt.Errorf("Failed to save cluster certificate: %w", err)
-		}
-
-		networkCert, err := internalUtil.LoadClusterCert(s.OS.VarDir)
-		if err != nil {
-			return fmt.Errorf("Failed to parse cluster certificate: %w", err)
-		}
-
-		s.Endpoints.NetworkUpdateCert(networkCert)
-
 		// Add trusted certificates of other members to local trust store.
 		trustedCerts, err := client.GetCertificates()
 		if err != nil {
@@ -722,15 +770,21 @@ func clusterPutJoin(d *Daemon, r *http.Request, req api.ClusterPut) response.Res
 		// Client and metric type certificates from the cluster we are joining will not be added until later.
 		s.UpdateCertificateCache()
 
-		// Update local setup and possibly join the raft dqlite cluster.
-		nodes := make([]db.RaftNode, len(info.RaftNodes))
-		for i, node := range info.RaftNodes {
-			nodes[i].ID = node.ID
-			nodes[i].Address = node.Address
-			nodes[i].Role = db.RaftRole(node.Role)
+		// Update local setup and possibly join the raft cowsql cluster.
+		nodes := make([]cowsqldb.RaftNode, len(info.RaftNodes))
+		for i, raftNode := range info.RaftNodes {
+			nodes[i].ID = raftNode.ID
+			nodes[i].Address = raftNode.Address
+			nodes[i].Role = db.RaftRole(raftNode.Role)
+			nodes[i].Name = raftNode.Name
 		}
 
-		err = cluster.Join(s, d.gateway, networkCert, serverCert, req.ServerName, nodes)
+		keypair, err := tls.X509KeyPair(info.PublicKey, info.PrivateKey)
+		if err != nil {
+			return err
+		}
+
+		err = membership.Join[cluster.ClusterResources](d.gateway, keypair, req.ServerName, nodes)
 		if err != nil {
 			return err
 		}
@@ -784,7 +838,15 @@ func clusterPutJoin(d *Daemon, r *http.Request, req api.ClusterPut) response.Res
 
 		changes := util.CloneMap(currentClusterConfig.Dump())
 
-		err = doApi10UpdateTriggers(d, nil, changes, nodeConfig, currentClusterConfig)
+		// OVN/OVS setup is handled explicitly below with error tolerance, since
+		// the joining node may not have OVS/OVN available locally.
+		delete(changes, "network.ovn.northbound_connection")
+		delete(changes, "network.ovn.ca_cert")
+		delete(changes, "network.ovn.client_cert")
+		delete(changes, "network.ovn.client_key")
+
+		// Apply remaining configuration changes.
+		err = doAPI10UpdateTriggers(d, nil, changes, nodeConfig, currentClusterConfig)
 		if err != nil {
 			return err
 		}
@@ -800,7 +862,7 @@ func clusterPutJoin(d *Daemon, r *http.Request, req api.ClusterPut) response.Res
 
 		// Start up networks so any post-join changes can be applied now that we have a Node ID.
 		logger.Debug("Starting networks after cluster join")
-		err = networkStartup(s)
+		err = networkStartup(d.State)
 		if err != nil {
 			logger.Errorf("Failed starting networks: %v", err)
 		}
@@ -891,7 +953,7 @@ func clusterPutDisable(d *Daemon, r *http.Request, req api.ClusterPut) response.
 	s.Events.SendLifecycle(request.ProjectParam(r), lifecycle.ClusterDisabled.Event(req.ServerName, requestor, nil))
 
 	// Stop database cluster connection.
-	d.gateway.Kill()
+	d.gateway.Cancel()
 
 	go func() {
 		<-r.Context().Done() // Wait until request has finished.
@@ -903,7 +965,7 @@ func clusterPutDisable(d *Daemon, r *http.Request, req api.ClusterPut) response.
 
 		if d.systemdSocketActivated {
 			logger.Info("Exiting daemon following removal from cluster")
-			os.Exit(0)
+			os.Exit(0) // nolint:revive
 		} else {
 			logger.Info("Restarting daemon following removal from cluster")
 			err = localUtil.ReplaceDaemon()
@@ -921,11 +983,11 @@ func clusterPutDisable(d *Daemon, r *http.Request, req api.ClusterPut) response.
 
 		// Send the response before replacing the daemon process.
 		f, ok := w.(http.Flusher)
-		if ok {
-			f.Flush()
-		} else {
+		if !ok {
 			return errors.New("http.ResponseWriter is not type http.Flusher")
 		}
+
+		f.Flush()
 
 		return nil
 	})
@@ -963,6 +1025,7 @@ func clusterInitMember(d incus.InstanceServer, client incus.InstanceServer, memb
 		delete(post.Config, "zfs.pool_name")
 
 		// Apply the node-specific config supplied by the user.
+		nodeSpecificConfig := db.NodeSpecificStorageConfig(pool.Driver)
 		for _, config := range memberConfig {
 			if config.Entity != "storage-pool" {
 				continue
@@ -972,7 +1035,7 @@ func clusterInitMember(d incus.InstanceServer, client incus.InstanceServer, memb
 				continue
 			}
 
-			if !slices.Contains(db.NodeSpecificStorageConfig, config.Key) {
+			if !slices.Contains(nodeSpecificConfig, config.Key) {
 				logger.Warnf("Ignoring config key %q for storage pool %q", config.Key, config.Name)
 				continue
 			}
@@ -1051,7 +1114,7 @@ func clusterInitMember(d incus.InstanceServer, client incus.InstanceServer, memb
 						continue
 					}
 
-					if !db.IsNodeSpecificNetworkConfig(config.Key) {
+					if !db.IsNodeSpecificNetworkConfig(network.Type, config.Key) {
 						logger.Warnf("Ignoring config key %q for network %q in project %q", config.Key, config.Name, p.Name)
 						continue
 					}
@@ -1064,7 +1127,7 @@ func clusterInitMember(d incus.InstanceServer, client incus.InstanceServer, memb
 		}
 	}
 
-	err = d.ApplyServerPreseed(api.InitPreseed{Server: data})
+	err = d.ApplyServerPreseed(api.InitPreseed{InitLocalPreseed: data})
 	if err != nil {
 		return fmt.Errorf("Failed to initialize storage pools and networks: %w", err)
 	}
@@ -1119,7 +1182,7 @@ func clusterAcceptMember(client incus.InstanceServer, name string, address strin
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -1144,13 +1207,17 @@ func clusterAcceptMember(client incus.InstanceServer, name string, address strin
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/cluster/members/server01",
-//                "/1.0/cluster/members/server02"
-//              ]
+//            example:
+//              - /1.0/cluster/members/server01
+//              - /1.0/cluster/members/server02
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -1168,7 +1235,7 @@ func clusterAcceptMember(client incus.InstanceServer, name string, address strin
 //	    name: filter
 //	    description: Collection filter
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: API endpoints
@@ -1193,8 +1260,14 @@ func clusterAcceptMember(client incus.InstanceServer, name string, address strin
 //	          description: List of cluster members
 //	          items:
 //	            $ref: "#/definitions/ClusterMember"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodesGet(d *Daemon, r *http.Request) response.Response {
@@ -1259,7 +1332,7 @@ func clusterNodesGet(d *Daemon, r *http.Request) response.Response {
 
 		members = make([]api.ClusterMember, 0, len(nodes))
 		for i := range nodes {
-			member, err := nodes[i].ToAPI(ctx, tx, args)
+			member, err := db.APINodeInfo{NodeInfo: nodes[i]}.ToAPI(ctx, tx, args)
 			if err != nil {
 				return err
 			}
@@ -1332,6 +1405,10 @@ var clusterNodesPostMu sync.Mutex // Used to prevent races when creating cluster
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodesPost(d *Daemon, r *http.Request) response.Response {
@@ -1366,21 +1443,76 @@ func clusterNodesPost(d *Daemon, r *http.Request) response.Response {
 	// retrieving remote operations.
 	onlineNodeAddresses := make([]any, 0)
 
+	// Get cluster database state.
+	leaderAddress, err := s.Cluster.LeaderAddress()
+	if err != nil {
+		return response.InternalError(err)
+	}
+
+	var raftNodes []db.RaftNode
+	err = s.DB.Node.Transaction(r.Context(), func(ctx context.Context, tx *db.NodeTx) error {
+		raftNodes, err = tx.GetRaftNodes(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed loading RAFT nodes: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Get global cluster state.
+		failureDomains, err := tx.GetFailureDomainsNames(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed loading failure domains names: %w", err)
+		}
+
+		memberFailureDomains, err := tx.GetNodesFailureDomains(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed loading member failure domains: %w", err)
+		}
+
+		maxVersion, err := tx.GetNodeMaxVersion(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed getting max member version: %w", err)
+		}
+
 		// Get the nodes.
 		members, err := tx.GetNodes(ctx)
 		if err != nil {
 			return fmt.Errorf("Failed getting cluster members: %w", err)
 		}
 
+		args := db.NodeInfoArgs{
+			LeaderAddress:        leaderAddress,
+			FailureDomains:       failureDomains,
+			MemberFailureDomains: memberFailureDomains,
+			OfflineThreshold:     s.GlobalConfig.OfflineThreshold(),
+			MaxMemberVersion:     maxVersion,
+			RaftNodes:            raftNodes,
+		}
+
 		// Filter to online members.
 		for _, member := range members {
+			memberInfo, err := db.APINodeInfo{NodeInfo: member}.ToAPI(ctx, tx, args)
+			if err != nil {
+				return err
+			}
+
 			// Verify if a node with the same name already exists in the cluster.
 			if member.Name == req.ServerName {
 				return fmt.Errorf("The cluster already has a member with name: %s", req.ServerName)
 			}
 
-			if member.State == db.ClusterMemberStateEvacuated || member.IsOffline(s.GlobalConfig.OfflineThreshold()) {
+			// Skip servers that are offline.
+			if slices.Contains([]int{db.ClusterMemberStateEvacuated, db.ClusterMemberStateEvacuating, db.ClusterMemberStateRestoring}, member.State) || member.IsOffline(s.GlobalConfig.OfflineThreshold()) {
+				continue
+			}
+
+			// Only include servers that have a one of the database roles.
+			if !slices.Contains(memberInfo.Roles, "database") && !slices.Contains(memberInfo.Roles, "database-standby") {
 				continue
 			}
 
@@ -1475,6 +1607,12 @@ func clusterNodesPost(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Cluster member
@@ -1496,14 +1634,20 @@ func clusterNodesPost(d *Daemon, r *http.Request) response.Response {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/ClusterMember"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodeGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1557,7 +1701,7 @@ func clusterNodeGet(d *Daemon, r *http.Request) response.Response {
 			RaftNodes:            raftNodes,
 		}
 
-		memberInfo, err = member.ToAPI(ctx, tx, args)
+		memberInfo, err = db.APINodeInfo{NodeInfo: member}.ToAPI(ctx, tx, args)
 		if err != nil {
 			return err
 		}
@@ -1583,6 +1727,11 @@ func clusterNodeGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: cluster
 //	    description: Cluster member configuration
@@ -1596,6 +1745,10 @@ func clusterNodeGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -1616,6 +1769,11 @@ func clusterNodePatch(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: cluster
 //	    description: Cluster member configuration
@@ -1629,6 +1787,10 @@ func clusterNodePatch(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -1638,8 +1800,8 @@ func clusterNodePut(d *Daemon, r *http.Request) response.Response {
 }
 
 // updateClusterNode is shared between clusterNodePut and clusterNodePatch.
-func updateClusterNode(s *state.State, gateway *cluster.Gateway, r *http.Request, isPatch bool) response.Response {
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+func updateClusterNode(s *state.State, gateway cowsqlcluster.Gateway, r *http.Request, isPatch bool) response.Response {
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1694,7 +1856,7 @@ func updateClusterNode(s *state.State, gateway *cluster.Gateway, r *http.Request
 			RaftNodes:            raftNodes,
 		}
 
-		memberInfo, err = member.ToAPI(ctx, tx, args)
+		memberInfo, err = db.APINodeInfo{NodeInfo: member}.ToAPI(ctx, tx, args)
 		if err != nil {
 			return err
 		}
@@ -1733,38 +1895,40 @@ func updateClusterNode(s *state.State, gateway *cluster.Gateway, r *http.Request
 	}
 
 	// Prevent assigning all nodes the 'database-client' role.
-	clientNodes := 0
-	nodesCount := 0
-	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		nodesCount, err = tx.GetNodesCount(ctx)
-		if err != nil {
-			return fmt.Errorf("Failed loading nodes count: %w", err)
-		}
-
-		nodes, err := tx.GetNodes(ctx)
-		if err != nil {
-			return fmt.Errorf("Failed loading nodes: %w", err)
-		}
-
-		for _, n := range nodes {
-			// Ignore the node currently being updated.
-			if n.Name == member.Name {
-				continue
+	if slices.Contains(req.Roles, string(db.ClusterRoleDatabaseClient)) {
+		clientNodes := 1
+		nodesCount := 0
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			nodesCount, err = tx.GetNodesCount(ctx)
+			if err != nil {
+				return fmt.Errorf("Failed loading nodes count: %w", err)
 			}
 
-			if slices.Contains(n.Roles, db.ClusterRoleDatabaseClient) {
-				clientNodes += 1
+			nodes, err := tx.GetNodes(ctx)
+			if err != nil {
+				return fmt.Errorf("Failed loading nodes: %w", err)
 			}
+
+			for _, n := range nodes {
+				// Ignore the node currently being updated.
+				if n.Name == member.Name {
+					continue
+				}
+
+				if slices.Contains(n.Roles, string(db.ClusterRoleDatabaseClient)) {
+					clientNodes++
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			return response.SmartError(err)
 		}
 
-		return nil
-	})
-	if err != nil {
-		return response.SmartError(err)
-	}
-
-	if clientNodes+1 >= nodesCount {
-		return response.BadRequest(errors.New("Assigning the 'database-client' role to all nodes is not allowed"))
+		if clientNodes >= nodesCount {
+			return response.BadRequest(errors.New("Assigning the 'database-client' role to all nodes is not allowed"))
+		}
 	}
 
 	// Convert the roles.
@@ -1837,8 +2001,13 @@ func updateClusterNode(s *state.State, gateway *cluster.Gateway, r *http.Request
 	}
 
 	// If cluster roles changed, then distribute the info to all members.
-	if s.Endpoints != nil && clusterRolesChanged(member.Roles, newRoles) {
-		cluster.NotifyHeartbeat(s, gateway)
+	memberRoles := make([]db.ClusterRole, 0, len(member.Roles))
+	for _, r := range member.Roles {
+		memberRoles = append(memberRoles, db.ClusterRole(r))
+	}
+
+	if s.Endpoints != nil && clusterRolesChanged(memberRoles, newRoles) {
+		membership.NotifyHeartbeat(gateway)
 	}
 
 	requestor := request.CreateRequestor(r)
@@ -1927,6 +2096,11 @@ func clusterValidateConfig(config map[string]string) error {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: cluster
 //	    description: Cluster member rename request
@@ -1940,12 +2114,16 @@ func clusterValidateConfig(config map[string]string) error {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodePost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	memberName, err := url.PathUnescape(mux.Vars(r)["name"])
+	memberName, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2000,6 +2178,12 @@ func clusterNodePost(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -2007,6 +2191,10 @@ func clusterNodePost(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
@@ -2022,7 +2210,7 @@ func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
 		pending = 0
 	}
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2119,11 +2307,11 @@ func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
 
 			// Send the response before replacing the daemon process.
 			f, ok := w.(http.Flusher)
-			if ok {
-				f.Flush()
-			} else {
+			if !ok {
 				return errors.New("http.ResponseWriter is not type http.Flusher")
 			}
+
+			f.Flush()
 
 			return nil
 		})
@@ -2163,7 +2351,7 @@ func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
 
 	// First check that the node is clear from containers and images and
 	// make it leave the database cluster, if it's part of it.
-	address, err := cluster.Leave(s, d.gateway, name, force == 1, pending == 1)
+	address, err := membership.Leave[cluster.ClusterResources](d.gateway, name, force == 1, pending == 1)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2228,14 +2416,14 @@ func clusterNodeDelete(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Remove node from the database
-	err = cluster.Purge(s.DB.Cluster, name, pending == 1)
+	err = membership.Purge[cluster.ClusterResources](d.gateway, name, pending == 1)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed to remove member from database: %w", err))
 	}
 
 	err = rebalanceMemberRoles(s, d.gateway, r, nil)
 	if err != nil {
-		logger.Warnf("Failed to rebalance dqlite nodes: %v", err)
+		logger.Warnf("Failed to rebalance cowsql nodes: %v", err)
 	}
 
 	// If this leader node removed itself, just disable clustering.
@@ -2305,13 +2493,13 @@ func internalClusterPostAccept(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(errors.New("Unable to find leader address"))
 		}
 
-		url := &url.URL{
+		redirectURL := &url.URL{
 			Scheme: "https",
 			Path:   "/internal/cluster/accept",
 			Host:   leader,
 		}
 
-		return response.SyncResponseRedirect(url.String())
+		return response.SyncResponseRedirect(redirectURL.String())
 	}
 
 	// Get lock now we are on leader.
@@ -2330,20 +2518,55 @@ func internalClusterPostAccept(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	nodes, err := cluster.Accept(s, d.gateway, req.Name, req.Address, req.Schema, req.API, req.Architecture)
+	joinerCert, err := localtls.GetRemoteCertificate("https://"+req.Address, version.UserAgent)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	var serverCert *dbCluster.Certificate
+	err = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		serverCert, err = dbCluster.GetCertificate(ctx, tx.Tx(), localtls.CertFingerprint(joinerCert))
+		if err != nil {
+			return fmt.Errorf("Failed to find server certificate for member %q: %w", req.Name, err)
+		}
+
+		if serverCert.Type != certificate.TypeServer || serverCert.Name != req.Name {
+			return errors.New("Joiner certificate metadata does not match")
+		}
+
+		return nil
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	certBlock, _ := pem.Decode([]byte(serverCert.Certificate))
+	if certBlock == nil {
+		return response.SmartError(errors.New("Invalid server certificate"))
+	}
+
+	publicKeyx509, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	nodes, err := membership.Accept(d.gateway, publicKeyx509, req.Name, req.Address, req.Schema, req.API, req.Architecture)
 	if err != nil {
 		return response.BadRequest(err)
 	}
 
 	accepted := internalClusterPostAcceptResponse{
 		RaftNodes:  make([]internalRaftNode, len(nodes)),
+		PublicKey:  s.Endpoints.NetworkPublicKey(),
 		PrivateKey: s.Endpoints.NetworkPrivateKey(),
 	}
 
-	for i, node := range nodes {
-		accepted.RaftNodes[i].ID = node.ID
-		accepted.RaftNodes[i].Address = node.Address
-		accepted.RaftNodes[i].Role = int(node.Role)
+	for i, raftNode := range nodes {
+		accepted.RaftNodes[i].ID = raftNode.ID
+		accepted.RaftNodes[i].Address = raftNode.Address
+		accepted.RaftNodes[i].Role = int(raftNode.Role)
+		accepted.RaftNodes[i].Name = raftNode.Name
 	}
 
 	return response.SyncResponse(true, accepted)
@@ -2363,10 +2586,11 @@ type internalClusterPostAcceptRequest struct {
 // A Response for the /internal/cluster/accept endpoint.
 type internalClusterPostAcceptResponse struct {
 	RaftNodes  []internalRaftNode `json:"raft_nodes" yaml:"raft_nodes"`
+	PublicKey  []byte             `json:"public_key" yaml:"public_key"`
 	PrivateKey []byte             `json:"private_key" yaml:"private_key"`
 }
 
-// Represent a node that is part of the dqlite raft cluster.
+// Represent a node that is part of the cowsql raft cluster.
 type internalRaftNode struct {
 	ID      uint64 `json:"id" yaml:"id"`
 	Address string `json:"address" yaml:"address"`
@@ -2379,6 +2603,11 @@ type internalRaftNode struct {
 func internalClusterPostRebalance(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
+	// The cluster database isn't available until startup completes.
+	if s.DB.Cluster == nil {
+		return response.Unavailable(errors.New("Daemon is starting up"))
+	}
+
 	// Redirect all requests to the leader, which is the one with with
 	// up-to-date knowledge of what nodes are part of the raft cluster.
 	localClusterAddress := s.LocalConfig.ClusterAddress()
@@ -2390,13 +2619,13 @@ func internalClusterPostRebalance(d *Daemon, r *http.Request) response.Response 
 
 	if localClusterAddress != leader {
 		logger.Debugf("Redirect cluster rebalance request to %s", leader)
-		url := &url.URL{
+		redirectURL := &url.URL{
 			Scheme: "https",
 			Path:   "/internal/cluster/rebalance",
 			Host:   leader,
 		}
 
-		return response.SyncResponseRedirect(url.String())
+		return response.SyncResponseRedirect(redirectURL.String())
 	}
 
 	// Get lock now we are on leader.
@@ -2411,15 +2640,15 @@ func internalClusterPostRebalance(d *Daemon, r *http.Request) response.Response 
 	return response.SyncResponse(true, nil)
 }
 
-// Check if there's a dqlite node whose role should be changed, and post a
+// Check if there's a cowsql node whose role should be changed, and post a
 // change role request if so.
-func rebalanceMemberRoles(s *state.State, gateway *cluster.Gateway, r *http.Request, unavailableMembers []string) error {
+func rebalanceMemberRoles(s *state.State, gateway cowsqlcluster.Gateway, r *http.Request, unavailableMembers []string) error {
 	if s.ShutdownCtx.Err() != nil {
 		return nil
 	}
 
 again:
-	address, nodes, err := cluster.Rebalance(s, gateway, unavailableMembers)
+	address, nodes, err := membership.Rebalance(gateway, unavailableMembers, []string{string(db.ClusterRoleDatabaseClient)})
 	if err != nil {
 		return err
 	}
@@ -2430,20 +2659,20 @@ again:
 	}
 
 	// Process demotions of offline nodes immediately.
-	for _, node := range nodes {
-		if node.Address != address {
+	for _, member := range nodes {
+		if member.Address != address {
 			continue
 		}
 
 		reachable := cluster.HasConnectivity(s.Endpoints.NetworkCert(), s.ServerCert(), address, true)
 
-		if node.Role != db.RaftSpare {
+		if member.Role != db.RaftSpare {
 			if !reachable {
 				// The server isn't ready to be promoted yet, try again next time.
 				return nil
 			}
 
-			logger.Info("Promoting cluster member", logger.Ctx{"name": node.Name, "role": node.Role})
+			logger.Info("Promoting cluster member", logger.Ctx{"name": member.Name, "role": member.Role})
 			break
 		}
 
@@ -2452,11 +2681,11 @@ again:
 			break
 		}
 
-		logger.Info("Demoting cluster member", logger.Ctx{"name": node.Name, "role": node.Role})
+		logger.Info("Demoting cluster member", logger.Ctx{"name": member.Name, "role": member.Role})
 
-		err := gateway.DemoteOfflineNode(node.ID)
+		err := gateway.DemoteOfflineNode(member.ID)
 		if err != nil {
-			return fmt.Errorf("Failed to demote cluster member %q: %w", node.Name, err)
+			return fmt.Errorf("Failed to demote cluster member %q: %w", member.Name, err)
 		}
 
 		goto again
@@ -2473,7 +2702,7 @@ again:
 
 // Check if there are nodes not part of the raft configuration and add them in
 // case.
-func upgradeNodesWithoutRaftRole(s *state.State, gateway *cluster.Gateway) error {
+func upgradeNodesWithoutRaftRole(s *state.State, gateway cowsqlcluster.Gateway) error {
 	if s.ShutdownCtx.Err() != nil {
 		return nil
 	}
@@ -2492,19 +2721,19 @@ func upgradeNodesWithoutRaftRole(s *state.State, gateway *cluster.Gateway) error
 		return err
 	}
 
-	return cluster.UpgradeMembersWithoutRole(gateway, members)
+	return membership.UpgradeMembersWithoutRole(gateway, members)
 }
 
 // Post a change role request to the member with the given address. The nodes
 // slice contains details about all members, including the one being changed.
-func changeMemberRole(s *state.State, r *http.Request, address string, nodes []db.RaftNode) error {
+func changeMemberRole(s *state.State, r *http.Request, address string, nodes []cowsqldb.RaftNode) error {
 	post := &internalClusterPostAssignRequest{}
-	for _, node := range nodes {
+	for _, raftNode := range nodes {
 		post.RaftNodes = append(post.RaftNodes, internalRaftNode{
-			ID:      node.ID,
-			Address: node.Address,
-			Role:    int(node.Role),
-			Name:    node.Name,
+			ID:      raftNode.ID,
+			Address: raftNode.Address,
+			Role:    int(raftNode.Role),
+			Name:    raftNode.Name,
 		})
 	}
 
@@ -2522,7 +2751,7 @@ func changeMemberRole(s *state.State, r *http.Request, address string, nodes []d
 }
 
 // Try to handover the role of this member to another one.
-func handoverMemberRole(s *state.State, gateway *cluster.Gateway) error {
+func handoverMemberRole(s *state.State, gateway cowsqlcluster.Gateway) error {
 	// If we aren't clustered, there's nothing to do.
 	if !s.ServerClustered {
 		return nil
@@ -2537,44 +2766,93 @@ func handoverMemberRole(s *state.State, gateway *cluster.Gateway) error {
 
 	logCtx := logger.Ctx{"address": localClusterAddress}
 
-	// Find the cluster leader.
-findLeader:
-	leader, err := s.Cluster.LeaderAddress()
-	if err != nil {
-		return err
-	}
-
-	if leader == "" {
-		return errors.New("No leader address found")
-	}
-
-	if leader == localClusterAddress {
-		logger.Info("Transferring leadership", logCtx)
-		err := gateway.TransferLeadership()
-		if err != nil {
-			return fmt.Errorf("Failed to transfer leadership: %w", err)
+	// Retry for a while on transient errors (leader changes, unreachable
+	// leader or another configuration change in progress), as leaving
+	// without a successful handover can cost the cluster its quorum.
+	// Individual attempts can be slow (each internal call has its own
+	// timeout), so bound the retries by time rather than count to avoid
+	// hanging shutdown when the cluster has lost quorum.
+	var err error
+	deadline := time.Now().Add(30 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		if i > 0 {
+			time.Sleep(time.Second)
 		}
 
-		goto findLeader
+		// Find the cluster leader, which may change between attempts.
+		var leader string
+		leader, err = s.Cluster.LeaderAddress()
+		if err != nil {
+			continue
+		}
+
+		if leader == "" {
+			err = errors.New("No leader address found")
+			continue
+		}
+
+		if leader == localClusterAddress {
+			logger.Info("Transferring leadership", logCtx)
+			ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Second)
+
+			err = gateway.TransferLeadership(ctx)
+			cancel()
+			if err != nil {
+				err = fmt.Errorf("Failed to transfer leadership: %w", err)
+
+				// Give up when there is nobody to hand over to.
+				if errors.Is(err, membership.ErrNoOnlineVoter) {
+					return err
+				}
+
+				continue
+			}
+
+			leader, err = s.Cluster.LeaderAddress()
+			if err != nil {
+				continue
+			}
+
+			if leader == "" || leader == localClusterAddress {
+				err = errors.New("No leader address found")
+				continue
+			}
+		}
+
+		logger.Info("Handing over cluster member role", logCtx)
+		var client incus.InstanceServer
+		client, err = cluster.Connect(leader, s.Endpoints.NetworkCert(), s.ServerCert(), nil, true)
+		if err != nil {
+			err = fmt.Errorf("Failed handing over cluster member role: %w", err)
+			continue
+		}
+
+		// Bound the request so an unresponsive leader can't hang shutdown.
+		httpClient, httpErr := client.GetHTTPClient()
+		if httpErr == nil {
+			httpClient.Timeout = 10 * time.Second
+		}
+
+		_, _, err = client.RawQuery("POST", "/internal/cluster/handover", post, "")
+		if err == nil {
+			return nil
+		}
+
+		// Give up right away on errors that won't resolve by retrying.
+		// The errors come back from the leader as text, usually wrapped in extra context and with
+		// inconsistent capitalization ("Not leader", "503 not leader", "not leader (10250)"), so
+		// case-insensitive substring matching is the best we can do.
+		errText := strings.ToLower(err.Error())
+		if !membership.IsClusterBusyErr(err) && !strings.Contains(errText, "not leader") && !strings.Contains(errText, "unable to connect") && !strings.Contains(errText, "client.timeout") {
+			return err
+		}
 	}
 
-	logger.Info("Handing over cluster member role", logCtx)
-	client, err := cluster.Connect(leader, s.Endpoints.NetworkCert(), s.ServerCert(), nil, true)
-	if err != nil {
-		return fmt.Errorf("Failed handing over cluster member role: %w", err)
-	}
-
-	_, _, err = client.RawQuery("POST", "/internal/cluster/handover", post, "")
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
-// Used to assign a new role to a the local dqlite node.
+// Used to assign a new role to a the local cowsql node.
 func internalClusterPostAssign(d *Daemon, r *http.Request) response.Response {
-	s := d.State()
 	req := internalClusterPostAssignRequest{}
 
 	// Parse the request
@@ -2588,15 +2866,15 @@ func internalClusterPostAssign(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(errors.New("No raft members provided"))
 	}
 
-	nodes := make([]db.RaftNode, len(req.RaftNodes))
-	for i, node := range req.RaftNodes {
-		nodes[i].ID = node.ID
-		nodes[i].Address = node.Address
-		nodes[i].Role = db.RaftRole(node.Role)
-		nodes[i].Name = node.Name
+	nodes := make([]cowsqldb.RaftNode, len(req.RaftNodes))
+	for i, raftNode := range req.RaftNodes {
+		nodes[i].ID = raftNode.ID
+		nodes[i].Address = raftNode.Address
+		nodes[i].Role = db.RaftRole(raftNode.Role)
+		nodes[i].Name = raftNode.Name
 	}
 
-	err = cluster.Assign(s, d.gateway, nodes)
+	err = membership.Assign(d.gateway, nodes)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2612,6 +2890,12 @@ type internalClusterPostAssignRequest struct {
 // Used to to transfer the responsibilities of a member to another one.
 func internalClusterPostHandover(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
+
+	// The cluster database isn't available until startup completes.
+	if s.DB.Cluster == nil {
+		return response.Unavailable(errors.New("Daemon is starting up"))
+	}
+
 	req := internalClusterPostHandoverRequest{}
 
 	// Parse the request
@@ -2640,20 +2924,20 @@ func internalClusterPostHandover(d *Daemon, r *http.Request) response.Response {
 
 	if localClusterAddress != leader {
 		logger.Debugf("Redirect handover request to %s", leader)
-		url := &url.URL{
+		redirectURL := &url.URL{
 			Scheme: "https",
 			Path:   "/internal/cluster/handover",
 			Host:   leader,
 		}
 
-		return response.SyncResponseRedirect(url.String())
+		return response.SyncResponseRedirect(redirectURL.String())
 	}
 
 	// Get lock now we are on leader.
 	d.clusterMembershipMutex.Lock()
 	defer d.clusterMembershipMutex.Unlock()
 
-	target, nodes, err := cluster.Handover(s, d.gateway, req.Address)
+	target, nodes, err := membership.Handover(d.gateway, req.Address)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2671,8 +2955,8 @@ func internalClusterPostHandover(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Demote the member that is handing over.
-	for i, node := range nodes {
-		if node.Address == req.Address {
+	for i, raftNode := range nodes {
+		if raftNode.Address == req.Address {
 			nodes[i].Role = db.RaftSpare
 		}
 	}
@@ -2720,7 +3004,7 @@ func clusterCheckStoragePoolsMatch(ctx context.Context, clusterDB *db.Cluster, r
 					return fmt.Errorf("Mismatching driver for storage pool %s", name)
 				}
 				// Exclude the keys which are node-specific.
-				exclude := db.NodeSpecificStorageConfig
+				exclude := db.NodeSpecificStorageConfig(pool.Driver)
 				err = localUtil.CompareConfigs(pool.Config, reqPool.Config, exclude)
 				if err != nil {
 					return fmt.Errorf("Mismatching config for storage pool %s: %w", name, err)
@@ -2777,8 +3061,8 @@ func clusterCheckNetworksMatch(ctx context.Context, clusterDB *db.Cluster, reqNe
 					}
 
 					// Exclude the keys which are node-specific.
-					networkConfigWithoutNodeSpecific := db.StripNodeSpecificNetworkConfig(network.Config)
-					reqNetworkConfigwithoutNodeSpecific := db.StripNodeSpecificNetworkConfig(reqNetwork.Config)
+					networkConfigWithoutNodeSpecific := db.StripNodeSpecificNetworkConfig(network.Type, network.Config)
+					reqNetworkConfigwithoutNodeSpecific := db.StripNodeSpecificNetworkConfig(reqNetwork.Type, reqNetwork.Config)
 					err = localUtil.CompareConfigs(networkConfigWithoutNodeSpecific, reqNetworkConfigwithoutNodeSpecific, nil)
 					if err != nil {
 						return fmt.Errorf("Mismatching config for network %q in project %q: %w", network.Name, networkProjectName, err)
@@ -2801,18 +3085,18 @@ func clusterCheckNetworksMatch(ctx context.Context, clusterDB *db.Cluster, reqNe
 func internalClusterRaftNodeDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	address, err := url.PathUnescape(mux.Vars(r)["address"])
+	address, err := pathVar(r, "address")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	err = cluster.RemoveRaftNode(d.gateway, address)
+	err = membership.RemoveRaftNode(d.gateway, address)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
 	err = rebalanceMemberRoles(s, d.gateway, r, nil)
-	if err != nil && !errors.Is(err, cluster.ErrNotLeader) {
+	if err != nil && !errors.Is(err, membership.ErrNotLeader) {
 		logger.Warn("Could not rebalance cluster member roles after raft member removal", logger.Ctx{"err": err})
 	}
 
@@ -2828,6 +3112,12 @@ func internalClusterRaftNodeDelete(d *Daemon, r *http.Request) response.Response
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Cluster member state
@@ -2849,12 +3139,18 @@ func internalClusterRaftNodeDelete(d *Daemon, r *http.Request) response.Response
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/ClusterMemberState"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodeStateGet(d *Daemon, r *http.Request) response.Response {
-	memberName, err := url.PathUnescape(mux.Vars(r)["name"])
+	memberName, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2887,6 +3183,11 @@ func clusterNodeStateGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Cluster member name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: cluster
 //	    description: Cluster member state
@@ -2900,10 +3201,14 @@ func clusterNodeStateGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterNodeStatePost(d *Daemon, r *http.Request) response.Response {
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2923,106 +3228,48 @@ func clusterNodeStatePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	// Validate the overrides.
-	if req.Action == "evacuate" && req.Mode != "" {
-		// Use the validator from the instance logic.
-		validator := internalInstance.InstanceConfigKeysAny["cluster.evacuate"]
-		err = validator(req.Mode)
+	// Handling of evacuation mode.
+	if req.Action == "evacuate" {
+		// Validate the mode if provided.
+		if req.Mode != "" {
+			validator := internalInstance.InstanceConfigKeysAny["cluster.evacuate"]
+			err = validator(req.Mode)
+			if err != nil {
+				return response.BadRequest(err)
+			}
+		}
+
+		// Get a count of the cluster members.
+		var serverCount int
+
+		err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			nodes, err := tx.GetNodes(ctx)
+			if err != nil {
+				return fmt.Errorf("Failed getting cluster members: %w", err)
+			}
+
+			serverCount = len(nodes)
+
+			return nil
+		})
 		if err != nil {
-			return response.BadRequest(err)
+			return response.InternalError(err)
+		}
+
+		// Handle single node clusters.
+		if serverCount == 1 {
+			if req.Mode == "" || req.Mode == "auto" {
+				req.Mode = "stop"
+			} else if req.Mode != "stop" {
+				return response.BadRequest(fmt.Errorf("Can't perform %q evacuation on a single node cluster", req.Mode))
+			}
 		}
 	}
 
-	if req.Action == "evacuate" {
-		stopFunc := func(inst instance.Instance, action string) error {
-			l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
-
-			if action == "force-stop" {
-				// Handle forced shutdown.
-				err = inst.Stop(false)
-				if err != nil && !errors.Is(err, instanceDrivers.ErrInstanceIsStopped) {
-					return fmt.Errorf("Failed to force stop instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
-				}
-			} else if action == "stateful-stop" {
-				// Handle stateful stop.
-				err = inst.Stop(true)
-				if err != nil && !errors.Is(err, instanceDrivers.ErrInstanceIsStopped) {
-					return fmt.Errorf("Failed to stateful stop instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
-				}
-			} else {
-				// Get the shutdown timeout for the instance.
-				timeout := inst.ExpandedConfig()["boot.host_shutdown_timeout"]
-				val, err := strconv.Atoi(timeout)
-				if err != nil {
-					val = evacuateHostShutdownDefaultTimeout
-				}
-
-				// Start with a clean shutdown.
-				err = inst.Shutdown(time.Duration(val) * time.Second)
-				if err != nil {
-					l.Warn("Failed shutting down instance, forcing stop", logger.Ctx{"err": err})
-
-					// Fallback to forced stop.
-					err = inst.Stop(false)
-					if err != nil && !errors.Is(err, instanceDrivers.ErrInstanceIsStopped) {
-						return fmt.Errorf("Failed to stop instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
-					}
-				}
-			}
-
-			// Mark the instance as RUNNING in volatile so its state can be properly restored.
-			err = inst.VolatileSet(map[string]string{"volatile.last_state.power": instance.PowerStateRunning})
-			if err != nil {
-				l.Warn("Failed to set instance state to RUNNING", logger.Ctx{"err": err})
-			}
-
-			return nil
-		}
-
-		migrateFunc := func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, live bool, startInstance bool, metadata map[string]any, op *operations.Operation) error {
-			// Migrate the instance.
-			req := api.InstancePost{
-				Migration: true,
-				Live:      live,
-			}
-
-			err := migrateInstance(ctx, s, inst, req, sourceMemberInfo, targetMemberInfo, "", op)
-			if err != nil {
-				return fmt.Errorf("Failed to migrate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
-			}
-
-			if !startInstance || live {
-				return nil
-			}
-
-			// Start it back up on target.
-			dest, err := cluster.Connect(targetMemberInfo.Address, s.Endpoints.NetworkCert(), s.ServerCert(), r, true)
-			if err != nil {
-				return fmt.Errorf("Failed to connect to destination %q for instance %q in project %q: %w", targetMemberInfo.Address, inst.Name(), inst.Project().Name, err)
-			}
-
-			dest = dest.UseProject(inst.Project().Name)
-
-			if metadata != nil && op != nil {
-				metadata["evacuation_progress"] = fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)
-				_ = op.UpdateMetadata(metadata)
-			}
-
-			startOp, err := dest.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "start"}, "")
-			if err != nil {
-				return err
-			}
-
-			err = startOp.Wait()
-			if err != nil {
-				return err
-			}
-
-			return nil
-		}
-
+	switch req.Action {
+	case "evacuate":
 		run := func(op *operations.Operation) error {
-			return evacuateClusterMember(context.Background(), s, op, name, req.Mode, stopFunc, migrateFunc)
+			return evacuateClusterMember(context.Background(), s, op, name, req.Mode, evacuateStopInstance, evacuateMigrateInstance(r))
 		}
 
 		op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.ClusterMemberEvacuate, nil, nil, run, nil, nil, r)
@@ -3031,8 +3278,12 @@ func clusterNodeStatePost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		return operations.OperationResponse(op)
-	} else if req.Action == "restore" {
-		return restoreClusterMember(d, r)
+	case "restore":
+		if req.Mode != "" && req.Mode != "skip" {
+			return response.BadRequest(fmt.Errorf("Invalid restore mode %q", req.Mode))
+		}
+
+		return restoreClusterMember(d, r, req.Mode == "skip")
 	}
 
 	return response.BadRequest(fmt.Errorf("Unknown action %q", req.Action))

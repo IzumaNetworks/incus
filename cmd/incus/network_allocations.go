@@ -1,181 +1,284 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"os"
-	"sort"
+	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdNetworkListAllocations struct {
 	global  *cmdGlobal
 	network *cmdNetwork
+	lister  *listable[networkListAllocationsRowData]
 
-	flagFormat      string
-	flagProject     string
 	flagAllProjects bool
-	flagColumns     string
+	flagSummary     bool
 }
 
-type networkAllocationColumn struct {
-	Name string
-	Data func(api.NetworkAllocations) string
+type networkListAllocationsRowData struct {
+	api.NetworkAllocations
+	subnet      string
+	allocations []netip.Addr
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkListAllocations) Command() *cobra.Command {
+var cmdNetworkListAllocationsUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdNetworkListAllocations) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list-allocations")
+	cmd.Use = cli.U("list-allocations", cmdNetworkListAllocationsUsage...)
 	cmd.Short = i18n.G("List network allocations in use")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List network allocations in use
-Default column layout: uatnm
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List network allocations in use"))
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or csv
-format.
+	c.lister.init(cmd, "uaNtnm", map[rune]listColumn[networkListAllocationsRowData]{
+		'a': {i18n.G("ADDRESS"), i18n.G("Address/subnet"), c.addressColumnData},
+		'c': {i18n.G("ALLOCATED"), i18n.G("Allocated addresses (individual)"), c.allocationsColumnData},
+		'C': {i18n.G("ALLOCATED"), i18n.G("Allocated addresses (ranges)"), c.allocationRangesColumnData},
+		'e': {i18n.G("PROJECT"), i18n.G("Project of the network"), c.projectColumnData},
+		'm': {i18n.G("MAC ADDRESS"), i18n.G("MAC address"), c.macAddressColumnData},
+		'n': {i18n.G("NAT"), i18n.G("Whether the network performs NAT"), c.natColumnData},
+		'N': {i18n.G("NETWORK"), i18n.G("Network"), c.networkColumnData},
+		's': {i18n.G("SUBNET"), i18n.G("Subnet"), c.subnetColumnData},
+		't': {i18n.G("TYPE"), i18n.G("Type"), c.typeColumnData},
+		'u': {i18n.G("USED BY"), i18n.G("Reference"), c.usedByColumnData},
+	}, projectToggle)
 
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
+	// Column adjustments need to be performed pre-parsing.
+	c.lister.preCheck(func() error {
+		if c.flagSummary {
+			if c.lister.columnsSpecified() {
+				return errors.New(i18n.G("The --summary flag cannot be used with custom columns (-c)"))
+			}
 
-Commas between consecutive shorthand chars are optional.
+			return c.lister.adjustDefaultColumns("NsC")
+		}
 
-Pre-defined column shorthand chars:
-  u - Used by
-  a - Address
-  t - Type
-  n - NAT
-  m - Mac Address`))
+		return nil
+	})
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.MaximumNArgs(1)
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().StringVarP(&c.flagProject, "project", "p", api.ProjectDefaultName, i18n.G("Run again a specific project"))
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("Run against all projects"))
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultNetworkAllocationColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
+	cli.AddBoolFlag(cmd.Flags(), &c.flagSummary, "summary", i18n.G("Show a summary of used IP ranges per subnet"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllProjects, "all-projects", i18n.G("Run against all projects"))
 
 	return cmd
 }
 
-const defaultNetworkAllocationColumns = "uatnm"
-
-func (c *cmdNetworkListAllocations) parseColumns() ([]networkAllocationColumn, error) {
-	columnsShorthandMap := map[rune]networkAllocationColumn{
-		'u': {i18n.G("USED BY"), c.usedByColumnData},
-		'a': {i18n.G("ADDRESS"), c.addressColumnData},
-		't': {i18n.G("TYPE"), c.typeColumnData},
-		'n': {i18n.G("NAT"), c.natColumnData},
-		'm': {i18n.G("MAC ADDRESS"), c.macAddressColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []networkAllocationColumn{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
-}
-
-func (c *cmdNetworkListAllocations) usedByColumnData(alloc api.NetworkAllocations) string {
+func (c *cmdNetworkListAllocations) usedByColumnData(alloc networkListAllocationsRowData) string {
 	return alloc.UsedBy
 }
 
-func (c *cmdNetworkListAllocations) addressColumnData(alloc api.NetworkAllocations) string {
+func (c *cmdNetworkListAllocations) addressColumnData(alloc networkListAllocationsRowData) string {
 	return alloc.Address
 }
 
-func (c *cmdNetworkListAllocations) typeColumnData(alloc api.NetworkAllocations) string {
+func (c *cmdNetworkListAllocations) projectColumnData(alloc networkListAllocationsRowData) string {
+	return alloc.Project
+}
+
+func (c *cmdNetworkListAllocations) networkColumnData(alloc networkListAllocationsRowData) string {
+	return alloc.Network
+}
+
+func (c *cmdNetworkListAllocations) subnetColumnData(alloc networkListAllocationsRowData) string {
+	return alloc.subnet
+}
+
+func (c *cmdNetworkListAllocations) typeColumnData(alloc networkListAllocationsRowData) string {
 	return alloc.Type
 }
 
-func (c *cmdNetworkListAllocations) natColumnData(alloc api.NetworkAllocations) string {
-	strNat := "NO"
-	if alloc.NAT {
-		strNat = "YES"
-	}
-
-	return strNat
+func (c *cmdNetworkListAllocations) natColumnData(alloc networkListAllocationsRowData) string {
+	return yesNo(alloc.NAT)
 }
 
-func (c *cmdNetworkListAllocations) macAddressColumnData(alloc api.NetworkAllocations) string {
+func (c *cmdNetworkListAllocations) macAddressColumnData(alloc networkListAllocationsRowData) string {
 	return alloc.Hwaddr
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkListAllocations) Run(_ *cobra.Command, args []string) error {
-	remote := ""
-	if len(args) > 0 {
-		remote = args[0]
+func (c *cmdNetworkListAllocations) allocationsColumnData(alloc networkListAllocationsRowData) string {
+	addrs := make([]string, len(alloc.allocations))
+	for i, allocation := range sortIPs(alloc.allocations) {
+		addrs[i] = allocation.String()
 	}
 
-	resources, err := c.global.parseServers(remote)
+	return strings.Join(addrs, "\n")
+}
+
+func (c *cmdNetworkListAllocations) allocationRangesColumnData(alloc networkListAllocationsRowData) string {
+	return strings.Join(compactRanges(alloc.allocations), "\n")
+}
+
+func (c *cmdNetworkListAllocations) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkListAllocationsUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	server := resource.server.UseProject(c.flagProject)
+	d := parsed[0].RemoteServer
+
+	if c.global.flagProject != "" && c.flagAllProjects {
+		return errors.New(i18n.G("Can't specify --project with --all-projects"))
+	}
+
+	err = c.lister.toggle(projectToggle, c.flagAllProjects)
+	if err != nil {
+		return err
+	}
 
 	var addresses []api.NetworkAllocations
 	if c.flagAllProjects {
-		addresses, err = server.GetNetworkAllocationsAllProjects()
+		addresses, err = d.GetNetworkAllocationsAllProjects()
 		if err != nil {
 			return err
 		}
 	} else {
-		addresses, err = server.GetNetworkAllocations()
+		addresses, err = d.GetNetworkAllocations()
 		if err != nil {
 			return err
 		}
 	}
 
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
+	// Networks in different projects can share a name.
+	type networkKey struct {
+		project string
+		name    string
 	}
 
-	data := [][]string{}
-	for _, address := range addresses {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(address))
+	networks := map[networkKey]map[netip.Prefix]*networkListAllocationsRowData{}
+	var allocations []networkListAllocationsRowData
+	for _, allocation := range addresses {
+		row := networkListAllocationsRowData{NetworkAllocations: allocation}
+		if allocation.Type == "network" {
+			prefix, err := netip.ParsePrefix(allocation.Address)
+			if err != nil {
+				return fmt.Errorf(i18n.G("Invalid subnet %q for network %q: %w"), allocation.Address, allocation.Network, err)
+			}
+
+			row.subnet = prefix.Masked().String()
+			key := networkKey{project: allocation.Project, name: allocation.Network}
+			network, ok := networks[key]
+			if ok {
+				network[prefix] = &row
+			} else {
+				networks[key] = map[netip.Prefix]*networkListAllocationsRowData{prefix: &row}
+			}
+		} else {
+			allocations = append(allocations, row)
+		}
+	}
+
+	external := netip.Prefix{}
+	if c.lister.hasAnyColumn("scC") {
+		// Do a second pass to set subnets and sub-allocations.
+	out:
+		for i := range allocations {
+			allocation := &allocations[i]
+			network, ok := networks[networkKey{project: allocation.Project, name: allocation.Network}]
+			if !ok {
+				return fmt.Errorf(i18n.G("Allocation %q from unknown network %q"), allocation.Address, allocation.Network)
+			}
+
+			prefix, err := netip.ParsePrefix(allocation.Address)
+			if err != nil {
+				return fmt.Errorf(i18n.G("Invalid allocation %q for network %q: %w"), allocation.Address, allocation.Network, err)
+			}
+
+			if !prefix.IsSingleIP() {
+				return fmt.Errorf(i18n.G("Invalid allocation %q for network %q: %w"), allocation.Address, allocation.Network, i18n.G("Expected single IP"))
+			}
+
+			allocationIP := prefix.Addr()
+			for subnet, subnetAllocation := range network {
+				if subnet.Contains(allocationIP) && subnet.Bits() <= prefix.Bits() {
+					subnetAllocation.allocations = append(subnetAllocation.allocations, allocationIP)
+					allocation.subnet = subnet.Masked().String()
+					continue out
+				}
+			}
+
+			allocation.subnet = "(external)"
+
+			// When --summary is specified, if no matching subnet was found, put the
+			// allocation under the zero prefix.
+			if c.flagSummary {
+				ext, ok := network[external]
+				if ok {
+					ext.allocations = append(ext.allocations, allocationIP)
+				} else {
+					network[external] = &networkListAllocationsRowData{
+						NetworkAllocations: api.NetworkAllocations{Network: allocation.Network, Project: allocation.Project},
+						subnet:             "(external)",
+						allocations:        []netip.Addr{allocationIP},
+					}
+				}
+			}
+		}
+	}
+
+	rows := allocations
+	if c.flagSummary {
+		// When --summary is specified, ignore non-network allocations.
+		rows = nil
+	}
+
+	for _, network := range networks {
+		for _, allocation := range network {
+			rows = append(rows, *allocation)
+		}
+	}
+
+	return c.lister.run(rows, addresses)
+}
+
+func compactRanges(addrs []netip.Addr) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+
+	unmapped := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		unmapped = append(unmapped, a.Unmap())
+	}
+
+	addrs = sortIPs(unmapped)
+	var ranges []string
+	start, prev := addrs[0], addrs[0]
+
+	flush := func() {
+		if start == prev {
+			ranges = append(ranges, start.String())
+		} else {
+			ranges = append(ranges, start.String()+"-"+prev.String())
+		}
+	}
+
+	for _, a := range addrs[1:] {
+		if a != prev.Next() {
+			flush()
+			start = a
 		}
 
-		data = append(data, line)
+		prev = a
 	}
 
-	sort.Sort(cli.SortColumnsNaturally(data))
+	flush()
 
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
+	return ranges
+}
 
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, addresses)
+func sortIPs(addrs []netip.Addr) []netip.Addr {
+	slices.SortFunc(addrs, func(a, b netip.Addr) int { return a.Compare(b) })
+	return slices.Compact(addrs)
 }

@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"strings"
 
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 	"github.com/spf13/cobra"
 
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 type cmdForkGroup struct {
@@ -23,7 +25,7 @@ func (c *cmdForkGroup) Command() *cobra.Command {
 	}
 	cmd.PersistentFlags().StringVar(&c.target, "target", "", i18n.G("Member that hosts the group (required on a cluster)"))
 	prepare := &cobra.Command{
-		Use:     usage("prepare", i18n.G("[<remote>:]<group> <instance>...")),
+		Use:     cli.U("prepare", u.Group.Remote(), u.Instance.List(1)),
 		Short:   i18n.G("Start stopped k7d VMs as a group on one member"),
 		Long:    i18n.G("Prepare the group before loading workloads. Each VM gets a network index in the order given."),
 		Example: "  incus fork-group prepare source server worker1 worker2 --target member1",
@@ -31,7 +33,7 @@ func (c *cmdForkGroup) Command() *cobra.Command {
 		RunE:    c.run,
 	}
 	fork := &cobra.Command{
-		Use:     usage("fork", i18n.G("[<remote>:]<source-group> <new-group> <new-instance>...")),
+		Use:     cli.U("fork", u.Group.Remote(), u.NewName(u.Group), u.NewName(u.Instance).List(1)),
 		Short:   i18n.G("Live-fork a prepared group onto an isolated network"),
 		Long:    i18n.G("Give one child instance name for each source VM, in the order used to prepare the source group."),
 		Example: "  incus fork-group fork source copy copy-server copy-worker1 copy-worker2 --target member1",
@@ -39,7 +41,7 @@ func (c *cmdForkGroup) Command() *cobra.Command {
 		RunE:    c.run,
 	}
 	remove := &cobra.Command{
-		Use:     usage("delete", i18n.G("[<remote>:]<group>")),
+		Use:     cli.U("delete", u.Group.Remote()),
 		Short:   i18n.G("Delete a child group or dissolve a prepared source group"),
 		Long:    i18n.G("Deleting a child group removes its instances and network. Deleting a prepared source group requires deleting its children first. Incus stops the source VMs and keeps their instances and disks."),
 		Example: "  incus fork-group delete copy --target member1",

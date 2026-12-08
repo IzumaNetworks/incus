@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"io/fs"
 
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/network"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/network"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type nicP2P struct {
@@ -24,7 +24,7 @@ func (d *nicP2P) CanHotPlug() bool {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
+func (d *nicP2P) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -45,6 +45,21 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 		//  default: kernel assigned
 		//  shortdesc: The Maximum Transmit Unit (MTU) of the new interface
 		"mtu",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=queue.discipline)
+		//
+		// ---
+		//  type: string
+		//  shortdesc: The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set
+		"queue.discipline",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=queue.discipline.attach)
+		//
+		// ---
+		//  type: string
+		//  default: `queue`
+		//  shortdesc: Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)
+		"queue.discipline.attach",
 
 		// gendoc:generate(entity=devices, group=nic_p2p, key=queue.tx.length)
 		//
@@ -73,14 +88,14 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 		//
 		// ---
 		//  type: string
-		//  shortdesc: I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)
+		//  shortdesc: I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)
 		"limits.ingress",
 
 		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.egress)
 		//
 		// ---
 		//  type: string
-		//  shortdesc: I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)
+		//  shortdesc: I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)
 		"limits.egress",
 
 		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.max)
@@ -89,6 +104,54 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 		//  type: string
 		//  shortdesc: I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)
 		"limits.max",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.ingress.burst)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`
+		"limits.ingress.burst",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.egress.burst)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`
+		"limits.egress.burst",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.max.burst)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)
+		"limits.max.burst",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.ingress.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`
+		"limits.ingress.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.egress.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`
+		"limits.egress.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.max.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)
+		"limits.max.bucket",
 
 		// gendoc:generate(entity=devices, group=nic_p2p, key=limits.priority)
 		//
@@ -111,11 +174,12 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 		//  shortdesc: Comma-delimited list of IPv6 static routes to add on host to NIC
 		"ipv6.routes",
 
-		// gendoc:generate(entity=devices, group=nic_p2p, key=boot.priotiry)
+		// gendoc:generate(entity=devices, group=nic_p2p, key=boot.priority)
 		//
 		// ---
-		//  type: integer
-		//  shortdesc: Boot priority for VMs (higher value boots first)
+		//  type: string
+		//  default: `skip`
+		//  shortdesc: Boot priority for VMs (higher value boots first), `skip` to skip
 		"boot.priority",
 
 		// gendoc:generate(entity=devices, group=nic_p2p, key=io.bus)
@@ -125,9 +189,37 @@ func (d *nicP2P) validateConfig(instConf instance.ConfigReader) error {
 		//  default: `virtio`
 		//  shortdesc: Override the bus for the device (can be `virtio` or `usb`) (VM only)
 		"io.bus",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=attached)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is plugged in or not
+		"attached",
+
+		// gendoc:generate(entity=devices, group=nic_p2p, key=connected)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is connected to the host network
+		"connected",
 	}
 
 	err := d.config.Validate(nicValidationRules([]string{}, optionalFields, instConf))
+	if err != nil {
+		return err
+	}
+
+	err = nicValidateBurstLimits(d.config, true)
+	if err != nil {
+		return err
+	}
+
+	err = nicValidateQdisc(d.config, instConf.Type())
 	if err != nil {
 		return err
 	}
@@ -152,11 +244,16 @@ func (d *nicP2P) UpdatableFields(oldDevice Type) []string {
 		return []string{}
 	}
 
-	return []string{"limits.ingress", "limits.egress", "limits.max", "limits.priority", "ipv4.routes", "ipv6.routes"}
+	return []string{"limits.ingress", "limits.egress", "limits.max", "limits.ingress.burst", "limits.egress.burst", "limits.max.burst", "limits.ingress.bucket", "limits.egress.bucket", "limits.max.bucket", "limits.priority", "queue.discipline", "queue.discipline.attach", "ipv4.routes", "ipv6.routes", "connected", "boot.priority"}
 }
 
 // Start is run when the device is added to a running instance or instance is starting up.
 func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
+	// Ignore detached NICs.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil, nil
+	}
+
 	err := d.validateEnvironment()
 	if err != nil {
 		return nil, err
@@ -173,24 +270,20 @@ func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
 
 	// Create veth pair and configure the peer end with custom hwaddr and mtu if supplied.
 	if d.inst.Type() == instancetype.Container {
-		if saveData["host_name"] == "" {
-			saveData["host_name"], err = d.generateHostName("veth", d.config["hwaddr"])
-			if err != nil {
-				return nil, err
-			}
+		err = d.generateAndPersistHostName(saveData, "veth")
+		if err != nil {
+			return nil, err
 		}
 
-		peerName, mtu, err = networkCreateVethPair(saveData["host_name"], d.config)
+		peerName, mtu, err = networkCreateVethPair(saveData["host_name"], nil, d.config)
 	} else if d.inst.Type() == instancetype.VM {
-		if saveData["host_name"] == "" {
-			saveData["host_name"], err = d.generateHostName("tap", d.config["hwaddr"])
-			if err != nil {
-				return nil, err
-			}
+		err = d.generateAndPersistHostName(saveData, "tap")
+		if err != nil {
+			return nil, err
 		}
 
 		peerName = saveData["host_name"] // VMs use the host_name to link to the TAP FD.
-		mtu, err = networkCreateTap(saveData["host_name"], d.config)
+		mtu, err = networkCreateTap(saveData["host_name"], nil, d.config)
 	}
 
 	if err != nil {
@@ -209,7 +302,7 @@ func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
 	networkVethFillFromVolatile(d.config, saveData)
 
 	// Apply host-side routes to veth interface.
-	err = networkNICRouteAdd(d.config["host_name"], append(util.SplitNTrimSpace(d.config["ipv4.routes"], ",", -1, true), util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)...)
+	err = networkNICRouteAdd(d.config["host_name"], "", "", append(util.SplitNTrimSpace(d.config["ipv4.routes"], ",", -1, true), util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +325,7 @@ func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
 		{Key: "flags", Value: "up"},
 		{Key: "link", Value: peerName},
 		{Key: "hwaddr", Value: d.config["hwaddr"]},
+		{Key: "connected", Value: d.config["connected"]},
 	}
 
 	if d.config["io.bus"] == "usb" {
@@ -270,10 +364,10 @@ func (d *nicP2P) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 	networkVethFillFromVolatile(oldConfig, v)
 
 	// Remove old host-side routes from veth interface.
-	networkNICRouteDelete(oldConfig["host_name"], append(util.SplitNTrimSpace(oldConfig["ipv4.routes"], ",", -1, true), util.SplitNTrimSpace(oldConfig["ipv6.routes"], ",", -1, true)...)...)
+	networkNICRouteDelete(oldConfig["host_name"], "", "", append(util.SplitNTrimSpace(oldConfig["ipv4.routes"], ",", -1, true), util.SplitNTrimSpace(oldConfig["ipv6.routes"], ",", -1, true)...)...)
 
 	// Apply host-side routes to veth interface.
-	err = networkNICRouteAdd(d.config["host_name"], append(util.SplitNTrimSpace(d.config["ipv4.routes"], ",", -1, true), util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)...)
+	err = networkNICRouteAdd(d.config["host_name"], "", "", append(util.SplitNTrimSpace(d.config["ipv4.routes"], ",", -1, true), util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)...)
 	if err != nil {
 		return err
 	}
@@ -284,7 +378,7 @@ func (d *nicP2P) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		return err
 	}
 
-	return nil
+	return d.setNICLink()
 }
 
 // Stop is run when the device is removed from the instance.
@@ -302,6 +396,13 @@ func (d *nicP2P) Stop() (*deviceConfig.RunConfig, error) {
 	}
 
 	return &runConf, nil
+}
+
+// Remove is run when the device is removed from the instance or the instance is deleted.
+func (d *nicP2P) Remove(cleanupDependencies bool) error {
+	d.removeStaleHostInterface()
+
+	return nil
 }
 
 // postStop is run after the device is removed from the instance.

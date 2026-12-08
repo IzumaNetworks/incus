@@ -6,7 +6,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // GetOperationUUIDs returns a list of operation uuids.
@@ -88,14 +88,6 @@ func (r *ProtocolIncus) GetOperation(uuid string) (*api.Operation, string, error
 // GetOperationWait returns an Operation entry for the provided uuid once it's complete or hits the timeout.
 func (r *ProtocolIncus) GetOperationWait(uuid string, timeout int) (*api.Operation, string, error) {
 	op := api.Operation{}
-
-	// Unset the response header timeout so that the request does not time out.
-	transport, err := r.getUnderlyingHTTPTransport()
-	if err != nil {
-		return nil, "", err
-	}
-
-	transport.ResponseHeaderTimeout = 0
 
 	// Fetch the raw value
 	etag, err := r.queryStruct("GET", fmt.Sprintf("/operations/%s/wait?timeout=%d", url.PathEscape(uuid), timeout), nil, "", &op)

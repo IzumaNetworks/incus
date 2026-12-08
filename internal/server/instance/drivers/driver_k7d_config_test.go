@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/shared/api"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // isK7dUnsupported reports an errK7dUnsupported error.

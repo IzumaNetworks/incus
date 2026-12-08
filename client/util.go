@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/shared/proxy"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	"github.com/lxc/incus/v7/shared/proxy"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 // tlsHTTPClient creates an HTTP client with a specified Transport Layer Security (TLS) configuration.
@@ -57,7 +57,7 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 			}
 
 			// Setup TLS
-			if resetName {
+			if resetName || config.ServerName == "" {
 				hostName, _, err := net.SplitHostPort(addr)
 				if err != nil {
 					hostName = addr
@@ -69,8 +69,10 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 			tlsConn := tls.Client(conn, config)
 
-			// Validate the connection
-			err = tlsConn.Handshake()
+			// Bound the handshake as neither net/http nor the websocket dialer do it for us.
+			handshakeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err = tlsConn.HandshakeContext(handshakeCtx)
+			cancel()
 			if err != nil {
 				_ = conn.Close()
 				return nil, err
@@ -118,8 +120,19 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 		conn, err := tlsDial(network, addr, transport.TLSClientConfig, false)
 		if err != nil {
-			// We may have gotten redirected to a non-Incus machine
-			return tlsDial(network, addr, transport.TLSClientConfig, true)
+			// On certificate verification failure, we may have gotten redirected to a
+			// non-Incus machine, retry with the dialed address as the server name.
+			var certVerifyErr *tls.CertificateVerificationError
+			hostnameErr := x509.HostnameError{}
+			if errors.As(err, &certVerifyErr) || errors.As(err, &hostnameErr) {
+				conn, retryErr := tlsDial(network, addr, transport.TLSClientConfig, true)
+				if retryErr == nil {
+					return conn, nil
+				}
+			}
+
+			// Return the initial error as the retry error may be misleading.
+			return nil, err
 		}
 
 		return conn, nil

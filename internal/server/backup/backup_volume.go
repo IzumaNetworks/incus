@@ -6,13 +6,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // VolumeBackup represents a custom volume backup.
@@ -26,10 +26,10 @@ type VolumeBackup struct {
 }
 
 // NewVolumeBackup instantiates a new VolumeBackup struct.
-func NewVolumeBackup(state *state.State, projectName, poolName, volumeName string, ID int, name string, creationDate, expiryDate time.Time, volumeOnly, optimizedStorage bool) *VolumeBackup {
+func NewVolumeBackup(s *state.State, projectName, poolName, volumeName string, ID int, name string, creationDate, expiryDate time.Time, volumeOnly, optimizedStorage bool) *VolumeBackup {
 	return &VolumeBackup{
 		CommonBackup: CommonBackup{
-			state:            state,
+			state:            s,
 			id:               ID,
 			name:             name,
 			creationDate:     creationDate,
@@ -96,7 +96,7 @@ func (b *VolumeBackup) Rename(newName string) error {
 
 	// Rename the database record.
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.RenameVolumeBackup(ctx, b.name, newName)
+		return tx.RenameVolumeBackup(ctx, b.id, newName)
 	})
 	if err != nil {
 		return err
@@ -129,7 +129,7 @@ func (b *VolumeBackup) Delete() error {
 
 	// Remove the database record.
 	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.DeleteStoragePoolVolumeBackup(ctx, b.name)
+		return tx.DeleteStoragePoolVolumeBackup(ctx, b.id)
 	})
 	if err != nil {
 		return err
@@ -147,10 +147,4 @@ func (b *VolumeBackup) Render() *api.StorageVolumeBackup {
 		VolumeOnly:       b.volumeOnly,
 		OptimizedStorage: b.optimizedStorage,
 	}
-}
-
-// Upload pushes the backup to external storage.
-func (b *VolumeBackup) Upload(req *api.BackupTarget) error {
-	backupPath := internalUtil.VarPath("backups", "custom", b.poolName, project.StorageVolume(b.projectName, b.name))
-	return b.upload(backupPath, req)
 }

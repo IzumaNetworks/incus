@@ -5,55 +5,77 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/shared/api"
-	config "github.com/lxc/incus/v6/shared/cliconfig"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/termios"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	incus "github.com/lxc/incus/v7/client"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	config "github.com/lxc/incus/v7/shared/cliconfig"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/termios"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Date layout to be used throughout the client.
-const (
-	dateLayout       = "2006/01/02 15:04 MST"
-	dateLayoutSecond = "2006/01/02 15:04:05 MST"
-)
+const dateLayout = "2006/01/02 15:04 MST"
 
-// Batch operations.
-type batchResult struct {
-	err  error
-	name string
+// bufferedWriter accumulates writes until Flush is called, then becomes a
+// direct pass-through to the underlying writer.
+type bufferedWriter struct {
+	mu      sync.Mutex
+	buf     []byte
+	out     io.Writer
+	flushed bool
 }
 
-func runBatch(names []string, action func(name string) error) []batchResult {
-	chResult := make(chan batchResult, len(names))
+func (b *bufferedWriter) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	for _, name := range names {
-		go func(name string) {
-			chResult <- batchResult{action(name), name}
-		}(name)
+	if b.flushed {
+		return b.out.Write(p)
 	}
 
-	results := []batchResult{}
-	for range names {
-		results = append(results, <-chResult)
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *bufferedWriter) Flush() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.flushed {
+		return nil
 	}
 
-	return results
+	b.flushed = true
+
+	_, err := b.out.Write(b.buf)
+	b.buf = nil
+	return err
+}
+
+func (b *bufferedWriter) Close() error {
+	return nil
 }
 
 // Add a device to an instance.
@@ -127,8 +149,8 @@ func parseDeviceOverrides(deviceOverrideArgs []string) (map[string]map[string]st
 	return deviceMap, nil
 }
 
-// IsAliasesSubset returns true if the first array is completely contained in the second array.
-func IsAliasesSubset(a1 []api.ImageAlias, a2 []api.ImageAlias) bool {
+// isAliasesSubset returns true if the first array is completely contained in the second array.
+func isAliasesSubset(a1 []api.ImageAlias, a2 []api.ImageAlias) bool {
 	set := make(map[string]any)
 	for _, alias := range a2 {
 		set[alias.Name] = nil
@@ -144,8 +166,8 @@ func IsAliasesSubset(a1 []api.ImageAlias, a2 []api.ImageAlias) bool {
 	return true
 }
 
-// GetCommonAliases returns the common aliases between a list of aliases and all the existing ones.
-func GetCommonAliases(client incus.InstanceServer, aliases ...api.ImageAlias) ([]api.ImageAliasesEntry, error) {
+// getCommonAliases returns the common aliases between a list of aliases and all the existing ones.
+func getCommonAliases(client incus.InstanceServer, aliases ...api.ImageAlias) ([]api.ImageAliasesEntry, error) {
 	if len(aliases) == 0 {
 		return nil, nil
 	}
@@ -155,7 +177,7 @@ func GetCommonAliases(client incus.InstanceServer, aliases ...api.ImageAlias) ([
 		names[i] = alias.Name
 	}
 
-	// 'GetExistingAliases' which is using 'sort.SearchStrings' requires sorted slice
+	// 'getExistingAliases' which is using 'sort.SearchStrings' requires sorted slice
 	sort.Strings(names)
 
 	resp, err := client.GetImageAliases()
@@ -163,7 +185,7 @@ func GetCommonAliases(client incus.InstanceServer, aliases ...api.ImageAlias) ([
 		return nil, err
 	}
 
-	return GetExistingAliases(names, resp), nil
+	return getExistingAliases(names, resp), nil
 }
 
 // Create the specified image aliases, updating those that already exist.
@@ -185,7 +207,7 @@ func ensureImageAliases(client incus.InstanceServer, aliases []api.ImageAlias, f
 	}
 
 	// Delete existing aliases that match provided ones
-	for _, alias := range GetExistingAliases(names, resp) {
+	for _, alias := range getExistingAliases(names, resp) {
 		err := client.DeleteImageAlias(alias.Name)
 		if err != nil {
 			return fmt.Errorf(i18n.G("Failed to remove alias %s: %w"), alias.Name, err)
@@ -206,8 +228,8 @@ func ensureImageAliases(client incus.InstanceServer, aliases []api.ImageAlias, f
 	return nil
 }
 
-// GetExistingAliases returns the intersection between a list of aliases and all the existing ones.
-func GetExistingAliases(aliases []string, allAliases []api.ImageAliasesEntry) []api.ImageAliasesEntry {
+// getExistingAliases returns the intersection between a list of aliases and all the existing ones.
+func getExistingAliases(aliases []string, allAliases []api.ImageAliasesEntry) []api.ImageAliasesEntry {
 	existing := []api.ImageAliasesEntry{}
 	for _, alias := range allAliases {
 		name := alias.Name
@@ -224,7 +246,7 @@ func GetExistingAliases(aliases []string, allAliases []api.ImageAliasesEntry) []
 // aliases=[a1, a2], image aliases=[a1] - image will be deleted
 // aliases=[a1], image aliases=[a1, a2] - image will be preserved.
 func deleteImagesByAliases(client incus.InstanceServer, aliases []api.ImageAlias) error {
-	existingAliases, err := GetCommonAliases(client, aliases...)
+	existingAliases, err := getCommonAliases(client, aliases...)
 	if err != nil {
 		return fmt.Errorf(i18n.G("Error retrieving aliases: %w"), err)
 	}
@@ -257,7 +279,7 @@ func deleteImagesByAliases(client incus.InstanceServer, aliases []api.ImageAlias
 		// 2. If image with 'foo' and 'bar' aliases already exists and new image is published
 		//    with alias 'foo'. Old image should be kept with alias 'bar'
 		//    and new image will have 'foo' alias.
-		if image != nil && IsAliasesSubset(image.Aliases, aliases) {
+		if image != nil && isAliasesSubset(image.Aliases, aliases) {
 			op, err := client.DeleteImage(alias.Target)
 			if err != nil {
 				return err
@@ -273,45 +295,53 @@ func deleteImagesByAliases(client incus.InstanceServer, aliases []api.ImageAlias
 	return nil
 }
 
-func getConfig(args ...string) (map[string]string, error) {
-	if len(args) == 2 && !strings.Contains(args[0], "=") {
-		if args[1] == "-" && !termios.IsTerminal(getStdinFd()) {
-			buf, err := io.ReadAll(os.Stdin)
-			if err != nil {
-				return nil, fmt.Errorf(i18n.G("Can't read from stdin: %w"), err)
-			}
-
-			args[1] = string(buf[:])
-		}
-
-		return map[string]string{args[0]: args[1]}, nil
-	}
-
+// kvToMap converts a parsed KV list to a KV map.
+func kvToMap(p *u.Parsed) (map[string]string, error) {
 	values := map[string]string{}
 
-	for _, arg := range args {
-		fields := strings.SplitN(arg, "=", 2)
-		if len(fields) != 2 {
-			return nil, fmt.Errorf(i18n.G("Invalid key=value configuration: %s"), arg)
-		}
+	stdinRead := false
+	for _, kv := range p.List {
+		key := kv.StringList[0]
+		value := kv.StringList[1]
+		if value == "-" && !termios.IsTerminal(getStdinFd()) {
+			if stdinRead {
+				return nil, errors.New(i18n.G("Cannot read the stdin twice"))
+			}
 
-		if fields[1] == "-" && !termios.IsTerminal(getStdinFd()) {
 			buf, err := io.ReadAll(os.Stdin)
 			if err != nil {
 				return nil, fmt.Errorf(i18n.G("Can't read from stdin: %w"), err)
 			}
 
-			fields[1] = string(buf[:])
+			value = string(buf[:])
 		}
 
-		values[fields[0]] = fields[1]
+		values[key] = value
 	}
 
 	return values, nil
 }
 
-func readEnvironmentFile(path string) (map[string]string, error) {
-	content, err := os.ReadFile(path)
+// settable abstracts commands that set something.
+type settable interface {
+	set(cmd *cobra.Command, parsed []*u.Parsed) error
+}
+
+// unsetKey reparses the last argument passed to an `unset` command to make it suitable for `set`
+// commands.
+func unsetKey(s settable, cmd *cobra.Command, parsed []*u.Parsed) error {
+	last := len(parsed) - 1
+	args := make([]string, len(parsed[last].StringList))
+	for i, arg := range parsed[last].StringList {
+		args[i] = arg + "="
+	}
+
+	parsed[last], _ = u.KV.List(1).Parse(u.Config{}, nil, &args)
+	return s.set(cmd, parsed)
+}
+
+func readEnvironmentFile(p string) (map[string]string, error) {
+	content, err := os.ReadFile(p)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.G("Can't read from environment file: %w"), err)
 	}
@@ -324,60 +354,39 @@ func readEnvironmentFile(path string) (map[string]string, error) {
 
 	// Iterate over the lines.
 	for _, line := range lines {
-		if line == "" {
+		// Strip surrounding whitespace and skip empty lines and comments.
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
-		pieces := strings.SplitN(line, "=", 2)
-		value := ""
-		if len(pieces) > 1 {
-			value = pieces[1]
+		key, value, _ := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
 		}
 
-		envMap[pieces[0]] = value
+		// Strip a single pair of matching surrounding quotes from the value.
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 {
+			first := value[0]
+			last := value[len(value)-1]
+			if (first == '"' || first == '\'') && first == last {
+				value = value[1 : len(value)-1]
+			}
+		}
+
+		envMap[key] = value
 	}
 
 	return envMap, nil
-}
-
-func usage(name string, args ...string) string {
-	if len(args) == 0 {
-		return name
-	}
-
-	return name + " " + args[0]
-}
-
-// instancesExist iterates over a list of instances (or snapshots) and checks that they exist.
-func instancesExist(resources []remoteResource) error {
-	for _, resource := range resources {
-		// Handle snapshots.
-		if instance.IsSnapshot(resource.name) {
-			parent, snap, _ := api.GetParentAndSnapshotName(resource.name)
-
-			_, _, err := resource.server.GetInstanceSnapshot(parent, snap)
-			if err != nil {
-				return fmt.Errorf(i18n.G("Failed checking instance snapshot exists \"%s:%s\": %w"), resource.remote, resource.name, err)
-			}
-
-			continue
-		}
-
-		_, _, err := resource.server.GetInstance(resource.name)
-		if err != nil {
-			return fmt.Errorf(i18n.G("Failed checking instance exists \"%s:%s\": %w"), resource.remote, resource.name, err)
-		}
-	}
-
-	return nil
 }
 
 // structHasField checks if specified struct includes field with given name.
 func structHasField(typ reflect.Type, field string) bool {
 	var parent reflect.Type
 
-	for i := range typ.NumField() {
-		fieldType := typ.Field(i)
+	for fieldType := range typ.Fields() {
 		yaml := fieldType.Tag.Get("yaml")
 
 		if yaml == ",inline" {
@@ -428,37 +437,6 @@ func getServerSupportedFilters(filters []string, clientFilters []string, singleV
 	return supportedFilters, unsupportedFilters
 }
 
-// guessImage checks that the image name (provided by the user) is correct given an instance remote and image remote.
-func guessImage(conf *config.Config, d incus.InstanceServer, instRemote string, imgRemote string, imageRef string) (string, string) {
-	if instRemote != imgRemote {
-		return imgRemote, imageRef
-	}
-
-	fields := strings.SplitN(imageRef, "/", 2)
-	_, ok := conf.Remotes[fields[0]]
-	if !ok {
-		return imgRemote, imageRef
-	}
-
-	_, _, err := d.GetImageAlias(imageRef)
-	if err == nil {
-		return imgRemote, imageRef
-	}
-
-	_, _, err = d.GetImage(imageRef)
-	if err == nil {
-		return imgRemote, imageRef
-	}
-
-	if len(fields) == 1 {
-		fmt.Fprintf(os.Stderr, i18n.G("The local image '%q' couldn't be found, trying '%q:' instead.")+"\n", imageRef, fields[0])
-		return fields[0], "default"
-	}
-
-	fmt.Fprintf(os.Stderr, i18n.G("The local image '%q' couldn't be found, trying '%q:%q' instead.")+"\n", imageRef, fields[0], fields[1])
-	return fields[0], fields[1]
-}
-
 // getImgInfo returns an image server and image info for the given image name (given by a user)
 // an image remote and an instance remote.
 func getImgInfo(d incus.InstanceServer, conf *config.Config, imgRemote string, instRemote string, imageRef string, source *api.InstanceSource) (incus.ImageServer, *api.Image, error) {
@@ -500,98 +478,13 @@ func getImgInfo(d incus.InstanceServer, conf *config.Config, imgRemote string, i
 	return imgRemoteServer, imgInfo, nil
 }
 
-// Spawn the editor with a temporary YAML file for editing configs.
-func textEditor(inPath string, inContent []byte) ([]byte, error) {
-	var f *os.File
-	var err error
-	var path string
-
-	// Detect the text editor to use
-	editor := os.Getenv("VISUAL")
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-		if editor == "" {
-			for _, p := range []string{"editor", "vi", "emacs", "nano"} {
-				_, err := exec.LookPath(p)
-				if err == nil {
-					editor = p
-					break
-				}
-			}
-			if editor == "" {
-				return []byte{}, errors.New(i18n.G("No text editor found, please set the EDITOR environment variable"))
-			}
-		}
-	}
-
-	if inPath == "" {
-		// If provided input, create a new file
-		f, err = os.CreateTemp("", "incus_editor_")
-		if err != nil {
-			return []byte{}, err
-		}
-
-		reverter := revert.New()
-		defer reverter.Fail()
-
-		reverter.Add(func() {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		})
-
-		err = os.Chmod(f.Name(), 0o600)
-		if err != nil {
-			return []byte{}, err
-		}
-
-		_, err = f.Write(inContent)
-		if err != nil {
-			return []byte{}, err
-		}
-
-		err = f.Close()
-		if err != nil {
-			return []byte{}, err
-		}
-
-		path = fmt.Sprintf("%s.yaml", f.Name())
-		err = os.Rename(f.Name(), path)
-		if err != nil {
-			return []byte{}, err
-		}
-
-		reverter.Success()
-		reverter.Add(func() { _ = os.Remove(path) })
-	} else {
-		path = inPath
-	}
-
-	cmdParts := strings.Fields(editor)
-	cmd := exec.Command(cmdParts[0], append(cmdParts[1:], path)...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	err = cmd.Run()
-	if err != nil {
-		return []byte{}, err
-	}
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return []byte{}, err
-	}
-
-	return content, nil
-}
-
 // removeElementsFromSlice returns a slice equivalent to removing the given elements from the given list.
 // Elements not present in the list are ignored.
 func removeElementsFromSlice[T comparable](list []T, elements ...T) []T {
-	for i := len(elements) - 1; i >= 0; i-- {
-		element := elements[i]
+	for i, element := range slices.Backward(elements) {
 		match := false
-		for j := len(list) - 1; j >= 0; j-- {
-			if element == list[j] {
+		for j, l := range slices.Backward(list) {
+			if element == l {
 				match = true
 				list = slices.Delete(list, j, j+1)
 				break
@@ -644,13 +537,13 @@ func sshfsMount(ctx context.Context, sftpConn net.Conn, entity string, relPath s
 		case <-ctx.Done():
 		}
 
-		cancel()                                  // Prevents error output when the io.Copy functions finish.
+		cancel()                                  // Prevents error output when the util.SafeCopy functions finish.
 		_ = sshfsCmd.Process.Signal(os.Interrupt) // This will cause sshfs to unmount.
 		_ = stdin.Close()
 	}()
 
 	go func() {
-		_, err := io.Copy(stdin, sftpConn)
+		_, err := util.SafeCopy(stdin, sftpConn)
 		if ctx.Err() == nil {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, i18n.G("I/O copy from instance to sshfs failed: %v")+"\n", err)
@@ -661,7 +554,7 @@ func sshfsMount(ctx context.Context, sftpConn net.Conn, entity string, relPath s
 		cancel() // Ask sshfs to end.
 	}()
 
-	_, err = io.Copy(sftpConn, stdout)
+	_, err = util.SafeCopy(sftpConn, stdout)
 	if err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, i18n.G("I/O copy from sshfs to instance failed: %v")+"\n", err)
 	}
@@ -678,19 +571,19 @@ func sshfsMount(ctx context.Context, sftpConn net.Conn, entity string, relPath s
 	return sftpConn.Close()
 }
 
-// sshSFTPServer runs an SSH server listening on a random port of 127.0.0.1.
-// It provides an unauthenticated SFTP server connected to the instance's filesystem.
-func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), entity string, authNone bool, authUser string, listenAddr string) error {
-	randString := func(length int) string {
-		chars := []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0987654321")
-		randStr := make([]rune, length)
-		for i := range randStr {
-			randStr[i] = chars[rand.Intn(len(chars))]
-		}
-
-		return string(randStr)
+func randString(length int) string {
+	chars := []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0987654321")
+	randStr := make([]rune, length)
+	for i := range randStr {
+		randStr[i] = chars[rand.Intn(len(chars))]
 	}
 
+	return string(randStr)
+}
+
+// sshSFTPServer runs an SSH server listening on a random port of 127.0.0.1.
+// It provides an unauthenticated SFTP server connected to the instance's filesystem.
+func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), authNone bool, authUser string, listenAddr string) error {
 	// Setup an SSH SFTP server.
 	sshConfig := &ssh.ServerConfig{}
 
@@ -754,7 +647,7 @@ func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), entit
 		go func() {
 			fmt.Printf(i18n.G("SSH client connected %q")+"\n", nConn.RemoteAddr())
 			defer fmt.Printf(i18n.G("SSH client disconnected %q")+"\n", nConn.RemoteAddr())
-			defer func() { _ = nConn.Close() }()
+			defer logger.WarnOnError(nConn.Close, "Failed to close connection")
 
 			// Before use, a handshake must be performed on the incoming net.Conn.
 			_, chans, reqs, err := ssh.NewServerConn(nConn, sshConfig)
@@ -804,7 +697,7 @@ func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), entit
 
 				// Handle each channel in its own go routine.
 				go func() {
-					defer func() { _ = channel.Close() }()
+					defer logger.WarnOnError(channel.Close, "Failed to close channel")
 
 					// Connect to the instance's SFTP server.
 					sftpConn, err := sftpConn()
@@ -813,12 +706,12 @@ func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), entit
 						return
 					}
 
-					defer func() { _ = sftpConn.Close() }()
+					defer logger.WarnOnError(sftpConn.Close, "Failed to close SFTP connection")
 
 					// Copy SFTP data between client and remote instance.
 					ctx, cancel := context.WithCancel(ctx)
 					go func() {
-						_, err := io.Copy(channel, sftpConn)
+						_, err := util.SafeCopy(channel, sftpConn)
 						if ctx.Err() == nil {
 							if err != nil {
 								fmt.Fprintf(os.Stderr, i18n.G("I/O copy from instance to SSH failed: %v")+"\n", err)
@@ -826,16 +719,16 @@ func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), entit
 								fmt.Printf(i18n.G("Instance disconnected for client %q")+"\n", nConn.RemoteAddr())
 							}
 						}
-						cancel() // Prevents error output when other io.Copy finishes.
+						cancel() // Prevents error output when other util.SafeCopy finishes.
 						_ = channel.Close()
 					}()
 
-					_, err = io.Copy(sftpConn, channel)
+					_, err = util.SafeCopy(sftpConn, channel)
 					if err != nil && ctx.Err() == nil {
 						fmt.Fprintf(os.Stderr, i18n.G("I/O copy from SSH to instance failed: %v")+"\n", err)
 					}
 
-					cancel() // Prevents error output when other io.Copy finishes.
+					cancel() // Prevents error output when other util.SafeCopy finishes.
 					_ = sftpConn.Close()
 				}()
 			}
@@ -843,20 +736,299 @@ func sshSFTPServer(ctx context.Context, sftpConn func() (net.Conn, error), entit
 	}
 }
 
-func makeJsonable(data any) any {
-	switch x := data.(type) {
-	case map[any]any:
-		newData := map[string]any{}
-		for k, v := range x {
-			newData[k.(string)] = makeJsonable(v)
+// formatRemote formats a remote object.
+func formatRemote(conf *config.Config, p *u.Parsed) string {
+	if p.RemoteName == conf.DefaultRemote {
+		return p.RemoteObject.String
+	}
+
+	return p.RemoteName + ":" + p.RemoteObject.String
+}
+
+// normalizePath normalizes a path and return whether it looks like a directory.
+func normalizePath(p string) (string, bool) {
+	// The SFTP server expects a `/` separated path starting with `/`, so use
+	// the slash-only "path" logic regardless of the client platform.
+	p = "/" + p
+	return path.Clean(p), strings.HasSuffix(p, "/")
+}
+
+// isStdin returns whether the provided path looks like stdin.
+func isStdin(p string) bool {
+	return slices.Contains([]string{"-", "/dev/stdin", "/dev/fd/0"}, p)
+}
+
+// createLocalFile opens a file like os.OpenFile, refusing to follow a symlink out of its directory.
+func createLocalFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	root, err := os.OpenRoot(filepath.Dir(name))
+	if err != nil {
+		return nil, err
+	}
+
+	defer logger.WarnOnError(root.Close, "Failed to close directory")
+
+	return root.OpenFile(filepath.Base(name), flag, perm)
+}
+
+// isStdout returns whether the provided path looks like stdout.
+func isStdout(p string) bool {
+	return slices.Contains([]string{"-", "/dev/stdout", "/dev/fd/1"}, p)
+}
+
+// parseMode parses a mode supported by GNU `chmod` into an `fs.FileMode`. It takes a reference
+// mode, a umask, and whether the target is a directory as arguments to properly compute the
+// resulting mode in case a symbolic mode expression is given, to almost fully conform to `chmod`.
+// Where the function differs from `chmod` is in its handling of suid and sgid bits removal: `chmod`
+// explicitly requires adding a 0 in front of a 4-character octal permission to actually remove
+// those bits on directories only: `chmod 00755 dir` vs `chmod 0755 file`. We don’t.
+func parseMode(m string, mode fs.FileMode, umask fs.FileMode, isDir bool) (fs.FileMode, error) {
+	// If the mode can be parsed as an integer, reuse our shared parser.
+	_, err := strconv.ParseUint(m, 8, 12)
+	if err == nil {
+		return util.ParseMode(m)
+	}
+
+	for _, modeSpec := range strings.Split(m, ",") {
+		var user, group, others bool
+		base := fs.FileMode(0)
+		index := -1
+	out:
+		for i, r := range modeSpec {
+			switch r {
+			case 'u':
+				user = true
+			case 'g':
+				group = true
+			case 'o':
+				others = true
+			case 'a':
+				user = true
+				group = true
+				others = true
+			case '+':
+				base = mode
+				fallthrough
+			case '-', '=':
+				index = i
+				break out
+			default:
+				return fs.FileMode(0), fmt.Errorf(i18n.G("Unknown character %c in %s; expected one of “u”, “g”, “o”, “a”, “-”, “+” or “=”"), r, modeSpec)
+			}
 		}
 
-		return newData
-	case []any:
-		for i, v := range x {
-			x[i] = makeJsonable(v)
+		if index == -1 {
+			return fs.FileMode(0), fmt.Errorf(i18n.G("Unexpected mode %s; expected a “-”, “+” or “=” modifier"), modeSpec)
+		}
+
+		modifier := modeSpec[index]
+		currentUmask := fs.FileMode(0)
+		userSpec := true
+		if !user && !group && !others {
+			user = true
+			group = true
+			others = true
+			currentUmask = umask
+			userSpec = false
+		}
+
+		rest := modeSpec[index+1:]
+
+		// If the rest of the current mode specifier can be parsed as an integer, and no user specifier
+		// was provided, reuse our shared parser. This also ignores the umask.
+		_, err := strconv.ParseUint(rest, 8, 12)
+		if err == nil && !userSpec {
+			base, _ = util.ParseMode(rest)
+			currentUmask = 0
+		} else if len(rest) == 1 && slices.Contains([]byte{'u', 'g', 'o'}, rest[0]) {
+			switch rest[0] {
+			case 'u':
+				base = (mode & 0o700) >> 6
+			case 'g':
+				base = (mode & 0o070) >> 3
+			case 'o':
+				base = mode & 0o007
+			}
+
+			base = base * 0o111
+		} else {
+			for _, r := range rest {
+				switch r {
+				case 'r':
+					base |= 0o444
+				case 'w':
+					base |= 0o222
+				case 'x':
+					base |= 0o111
+				case 'X':
+					if isDir || base&0o111 != 0 {
+						base |= 0o111
+					}
+
+				case 's':
+					if user {
+						base |= fs.ModeSetuid
+					}
+
+					if group {
+						base |= fs.ModeSetgid
+					}
+
+				case 't':
+					if others {
+						base |= fs.ModeSticky
+					}
+
+				default:
+					return fs.FileMode(0), fmt.Errorf(i18n.G("Unknown character %c in %s; expected one of “r”, “w”, “x”, “X”, “s” or “t”"), r, modeSpec)
+				}
+			}
+		}
+
+		base &^= currentUmask
+		if user {
+			switch modifier {
+			case '-':
+				mode &^= base & 0o700
+			case '=':
+				mode &^= 0o700
+				fallthrough
+			case '+':
+				mode |= base & 0o700
+			}
+		}
+
+		if group {
+			switch modifier {
+			case '-':
+				mode &^= base & 0o070
+			case '=':
+				mode &^= 0o070
+				fallthrough
+			case '+':
+				mode |= base & 0o070
+			}
+		}
+
+		if others {
+			switch modifier {
+			case '-':
+				mode &^= base & 0o007
+			case '=':
+				mode &^= 0o007
+				fallthrough
+			case '+':
+				mode |= base & 0o007
+			}
+		}
+
+		mask7000 := fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+		// This check is necessary to properly handle the `=` case.
+		if base&mask7000 != 0 {
+			switch modifier {
+			case '-':
+				mode &^= base & mask7000
+			case '=':
+				mode &^= mask7000
+				fallthrough
+			case '+':
+				mode |= base & mask7000
+			}
 		}
 	}
 
-	return data
+	return mode, nil
+}
+
+// parsePristineMode parses a mode supported by GNU `chmod` into an `fs.FileMode` for a new file.
+// This DOES NOT take into account any umask, making file creation commands as predictable as
+// possible.
+func parsePristineMode(m string) (fs.FileMode, error) {
+	return parseMode(m, fs.FileMode(0), fs.FileMode(0), false)
+}
+
+// randName returns a random name.
+func randName(prefix string, length int, suffix string) string {
+	return prefix + randString(length) + suffix
+}
+
+// nbdListen sets up the local NBD listener, defaulting to a private unix socket.
+func nbdListen(conf *config.Config, address string) (net.Listener, error) {
+	if address != "" {
+		// Anything with a path separator is a unix socket path.
+		if strings.ContainsAny(address, `/\`) {
+			// Clear the socket of a previous run.
+			info, err := os.Lstat(address)
+			if err == nil && info.Mode()&os.ModeSocket != 0 {
+				_ = os.Remove(address)
+			}
+
+			return net.Listen("unix", address)
+		}
+
+		return net.Listen("tcp", address)
+	}
+
+	// Same fallback as the console on Windows.
+	if runtime.GOOS == "windows" {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+
+	if conf.ConfigDir == "" {
+		return nil, errors.New(i18n.G("No configuration directory available, an address must be specified"))
+	}
+
+	err := os.MkdirAll(conf.ConfigPath("sockets"), 0o700)
+	if err != nil {
+		return nil, err
+	}
+
+	// Generate a random file name.
+	f, err := os.CreateTemp(conf.ConfigPath("sockets"), "*.nbd")
+	if err != nil {
+		return nil, err
+	}
+
+	_ = f.Close()
+
+	err = os.Remove(f.Name())
+	if err != nil {
+		return nil, err
+	}
+
+	return net.Listen("unix", f.Name())
+}
+
+// nbdProxy relays the traffic between a local NBD client and the server.
+func nbdProxy(conn net.Conn, connect func() (net.Conn, error)) {
+	defer func() { _ = conn.Close() }()
+
+	fmt.Printf(i18n.G("NBD client connected %q")+"\n", conn.RemoteAddr())
+	defer fmt.Printf(i18n.G("NBD client disconnected %q")+"\n", conn.RemoteAddr())
+
+	// Get a connection to the server.
+	nbdConn, err := connect()
+	if err != nil {
+		fmt.Printf(i18n.G("NBD connection failed: %v")+"\n", err)
+		return
+	}
+
+	defer func() { _ = nbdConn.Close() }()
+
+	// Proxy the traffic.
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		_, _ = util.SafeCopy(nbdConn, conn)
+		_ = nbdConn.Close()
+		_ = conn.Close()
+	})
+
+	wg.Go(func() {
+		_, _ = util.SafeCopy(conn, nbdConn)
+		_ = nbdConn.Close()
+		_ = conn.Close()
+	})
+
+	wg.Wait()
 }

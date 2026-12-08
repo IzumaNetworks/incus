@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	"github.com/lxc/incus/v6/shared/api"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // CreateStorageVolumeSnapshot creates a new storage volume snapshot attached to a given
@@ -97,16 +97,17 @@ func (c *ClusterTx) GetStorageVolumeSnapshotWithID(ctx context.Context, snapshot
 	args := StorageVolumeArgs{}
 	q := `
 SELECT
-	volumes.id,
-	volumes.name,
-	volumes.creation_date,
+	storage_volumes_snapshots.id,
+	printf('%s/%s', storage_volumes.name, storage_volumes_snapshots.name),
+	storage_volumes_snapshots.creation_date,
 	storage_pools.name,
-	volumes.type,
+	storage_volumes.type,
 	projects.name
-FROM storage_volumes_all AS volumes
-JOIN projects ON projects.id=volumes.project_id
-JOIN storage_pools ON storage_pools.id=volumes.storage_pool_id
-WHERE volumes.id=?
+FROM storage_volumes_snapshots
+JOIN storage_volumes ON storage_volumes.id=storage_volumes_snapshots.storage_volume_id
+JOIN projects ON projects.id=storage_volumes.project_id
+JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id
+WHERE storage_volumes_snapshots.id=?
 `
 	arg1 := []any{snapshotID}
 	outfmt := []any{&args.ID, &args.Name, &args.CreationDate, &args.PoolName, &args.Type, &args.ProjectName}
@@ -120,10 +121,6 @@ WHERE volumes.id=?
 		return args, err
 	}
 
-	if !strings.Contains(args.Name, internalInstance.SnapshotDelimiter) {
-		return args, errors.New("Volume is not a snapshot")
-	}
-
 	args.TypeName = StoragePoolVolumeTypeNames[args.Type]
 
 	return args, nil
@@ -133,11 +130,11 @@ WHERE volumes.id=?
 func (c *ClusterTx) GetStorageVolumeSnapshotExpiry(ctx context.Context, volumeID int64) (time.Time, error) {
 	var expiry time.Time
 
-	query := "SELECT expiry_date FROM storage_volumes_snapshots WHERE id=?"
+	stmt := "SELECT expiry_date FROM storage_volumes_snapshots WHERE id=?"
 	inargs := []any{volumeID}
 	outargs := []any{&expiry}
 
-	err := dbQueryRowScan(ctx, c, query, inargs, outargs)
+	err := dbQueryRowScan(ctx, c, stmt, inargs, outargs)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return expiry, api.StatusErrorf(http.StatusNotFound, "Storage pool volume snapshot not found")

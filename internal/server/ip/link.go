@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // Link represents base arguments for link device.
@@ -97,11 +98,9 @@ func LinkByName(name string) (LinkInfo, error) {
 
 	if link.Attrs().ParentIndex != 0 {
 		parentLink, err := netlink.LinkByIndex(link.Attrs().ParentIndex)
-		if err != nil {
-			return LinkInfo{}, err
+		if err == nil {
+			parent = parentLink.Attrs().Name
 		}
-
-		parent = parentLink.Attrs().Name
 	}
 
 	if link.Attrs().MasterIndex != 0 {
@@ -283,6 +282,44 @@ func (l *Link) SetVfVlan(vf string, vlan string) error {
 	}, vfInt, vlanInt)
 }
 
+// SetVfNodeGUID changes the Infiniband node GUID for the specified vf.
+func (l *Link) SetVfNodeGUID(vf string, guid string) error {
+	vfInt, err := strconv.Atoi(vf)
+	if err != nil {
+		return err
+	}
+
+	nodeGUID, err := net.ParseMAC(guid)
+	if err != nil {
+		return err
+	}
+
+	return netlink.LinkSetVfNodeGUID(&netlink.GenericLink{
+		LinkAttrs: netlink.LinkAttrs{
+			Name: l.Name,
+		},
+	}, vfInt, nodeGUID)
+}
+
+// SetVfPortGUID changes the Infiniband port GUID for the specified vf.
+func (l *Link) SetVfPortGUID(vf string, guid string) error {
+	vfInt, err := strconv.Atoi(vf)
+	if err != nil {
+		return err
+	}
+
+	portGUID, err := net.ParseMAC(guid)
+	if err != nil {
+		return err
+	}
+
+	return netlink.LinkSetVfPortGUID(&netlink.GenericLink{
+		LinkAttrs: netlink.LinkAttrs{
+			Name: l.Name,
+		},
+	}, vfInt, portGUID)
+}
+
 // SetVfSpoofchk turns packet spoof checking on or off for the specified VF.
 func (l *Link) SetVfSpoofchk(vf string, on bool) error {
 	vfInt, err := strconv.Atoi(vf)
@@ -297,12 +334,32 @@ func (l *Link) SetVfSpoofchk(vf string, on bool) error {
 	}, vfInt, on)
 }
 
+// SetVfTrusted turns trusted on or off for the specified VF.
+func (l *Link) SetVfTrusted(vf string, on bool) error {
+	vfInt, err := strconv.Atoi(vf)
+	if err != nil {
+		return err
+	}
+
+	return netlink.LinkSetVfTrust(&netlink.GenericLink{
+		LinkAttrs: netlink.LinkAttrs{
+			Name: l.Name,
+		},
+	}, vfInt, on)
+}
+
 // VirtFuncInfo holds information about vf.
 type VirtFuncInfo struct {
 	VF         int
 	Address    net.HardwareAddr
 	VLAN       int
 	SpoofCheck bool
+	// The value is an uint32 because drivers may not support this property.
+	// In that case, the kernel assigns -1 to this value, which we can check
+	// for by comparing with ^uint32(0), as these are the same bits as the
+	// two's complement representation of -1.
+	// https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/core/rtnetlink.c?h=linux-6.18.y#n1513
+	Trusted uint32
 }
 
 // GetVFInfo returns info about virtual function.
@@ -319,6 +376,7 @@ func (l *Link) GetVFInfo(vfID int) (VirtFuncInfo, error) {
 				Address:    vf.Mac,
 				VLAN:       vf.Vlan,
 				SpoofCheck: vf.Spoofchk,
+				Trusted:    vf.Trust,
 			}, nil
 		}
 	}
@@ -361,6 +419,28 @@ func (l *Link) BridgeVLANDelete(vid string, self bool) error {
 			Name: l.Name,
 		},
 	}, uint16(vidInt), false, false, self, !self)
+}
+
+// BridgeFDBAdd adds a static forwarding database entry for the bridge port.
+func (l *Link) BridgeFDBAdd(mac net.HardwareAddr, vid string) error {
+	vidInt, err := strconv.Atoi(vid)
+	if err != nil {
+		return err
+	}
+
+	link, err := linkByName(l.Name)
+	if err != nil {
+		return err
+	}
+
+	return netlink.NeighSet(&netlink.Neigh{
+		LinkIndex:    link.Attrs().Index,
+		Family:       unix.AF_BRIDGE,
+		State:        unix.NUD_NOARP,
+		Flags:        unix.NTF_MASTER,
+		HardwareAddr: mac,
+		Vlan:         vidInt,
+	})
 }
 
 // BridgeLinkSetIsolated sets bridge 'isolated' attribute on a port.

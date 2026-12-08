@@ -2,18 +2,22 @@ package zone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/miekg/dns"
 
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
+// AddRecord adds a new DNS record to the network zone.
 func (d *zone) AddRecord(req api.NetworkZoneRecordsPost) error {
 	// Validate.
 	err := d.validateName(req.Name)
@@ -59,9 +63,13 @@ func (d *zone) AddRecord(req api.NetworkZoneRecordsPost) error {
 		return err
 	}
 
+	// Notify the DNS peers of the zone change.
+	d.state.DNS.NotifyZone(d.info.Name)
+
 	return nil
 }
 
+// GetRecords returns all DNS records configured on the network zone.
 func (d *zone) GetRecords() ([]api.NetworkZoneRecord, error) {
 	s := d.state
 
@@ -97,6 +105,7 @@ func (d *zone) GetRecords() ([]api.NetworkZoneRecord, error) {
 	return records, nil
 }
 
+// GetRecord returns the DNS record with the given name from the network zone.
 func (d *zone) GetRecord(name string) (*api.NetworkZoneRecord, error) {
 	var record *api.NetworkZoneRecord
 
@@ -132,6 +141,7 @@ func (d *zone) GetRecord(name string) (*api.NetworkZoneRecord, error) {
 	return record, nil
 }
 
+// UpdateRecord updates the configuration of the named DNS record in the network zone.
 func (d *zone) UpdateRecord(name string, req api.NetworkZoneRecordPut, clientType request.ClientType) error {
 	s := d.state
 
@@ -186,9 +196,15 @@ func (d *zone) UpdateRecord(name string, req api.NetworkZoneRecordPut, clientTyp
 		return err
 	}
 
+	// Notify the DNS peers of the zone change.
+	if clientType == request.ClientTypeNormal {
+		s.DNS.NotifyZone(d.info.Name)
+	}
+
 	return nil
 }
 
+// DeleteRecord removes the named DNS record from the network zone.
 func (d *zone) DeleteRecord(name string) error {
 	s := d.state
 
@@ -221,6 +237,9 @@ func (d *zone) DeleteRecord(name string) error {
 		return err
 	}
 
+	// Notify the DNS peers of the zone change.
+	s.DNS.NotifyZone(d.info.Name)
+
 	return nil
 }
 
@@ -243,6 +262,11 @@ func (d *zone) validateEntries(info api.NetworkZoneRecordPut) error {
 	for _, entry := range info.Entries {
 		if entry.TTL == 0 {
 			entry.TTL = 300
+		}
+
+		// The parser only reads one line, so the entry must fit on it.
+		if strings.ContainsAny(entry.Type+entry.Value, "\r\n") || strings.ContainsFunc(entry.Type, unicode.IsSpace) {
+			return errors.New("Bad zone record entry: line breaks aren't allowed")
 		}
 
 		_, err := dns.NewRR(fmt.Sprintf("record %d IN %s %s", entry.TTL, entry.Type, entry.Value))

@@ -17,14 +17,14 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/response"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/ws"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/response"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 const (
@@ -42,6 +42,10 @@ var execCmd = APIEndpoint{
 }
 
 func execPost(d *Daemon, r *http.Request) response.Response {
+	if d.Features != nil && !d.Features["exec"] {
+		return response.Forbidden(errors.New("Command execution has been disabled by configuration"))
+	}
+
 	post := api.InstanceExecPost{}
 
 	buf, err := io.ReadAll(r.Body)
@@ -66,40 +70,40 @@ func execPost(d *Daemon, r *http.Request) response.Response {
 
 	osSetEnv(&post, env)
 
-	ws := &execWs{}
-	ws.fds = map[int]string{}
+	webSocket := &execWs{}
+	webSocket.fds = map[int]string{}
 
-	ws.conns = map[int]*websocket.Conn{}
-	ws.conns[execWSControl] = nil
-	ws.conns[0] = nil // This is used for either TTY or Stdin.
+	webSocket.conns = map[int]*websocket.Conn{}
+	webSocket.conns[execWSControl] = nil
+	webSocket.conns[0] = nil // This is used for either TTY or Stdin.
 	if !post.Interactive {
-		ws.conns[execWSStdout] = nil
-		ws.conns[execWSStderr] = nil
+		webSocket.conns[execWSStdout] = nil
+		webSocket.conns[execWSStderr] = nil
 	}
 
-	ws.requiredConnectedCtx, ws.requiredConnectedDone = context.WithCancel(context.Background())
-	ws.interactive = post.Interactive
+	webSocket.requiredConnectedCtx, webSocket.requiredConnectedDone = context.WithCancel(context.Background())
+	webSocket.interactive = post.Interactive
 
-	for i := range ws.conns {
-		ws.fds[i], err = internalUtil.RandomHexString(32)
+	for i := range webSocket.conns {
+		webSocket.fds[i], err = internalUtil.RandomHexString(32)
 		if err != nil {
 			return response.InternalError(err)
 		}
 	}
 
-	ws.command = post.Command
-	ws.env = env
+	webSocket.command = post.Command
+	webSocket.env = env
 
-	ws.width = post.Width
-	ws.height = post.Height
+	webSocket.width = post.Width
+	webSocket.height = post.Height
 
-	ws.cwd = post.Cwd
-	ws.uid = post.User
-	ws.gid = post.Group
+	webSocket.cwd = post.Cwd
+	webSocket.uid = post.User
+	webSocket.gid = post.Group
 
 	resources := map[string][]api.URL{}
 
-	op, err := operations.OperationCreate(nil, "", operations.OperationClassWebsocket, operationtype.CommandExec, resources, ws.Metadata(), ws.Do, nil, ws.Connect, r)
+	op, err := operations.OperationCreate(nil, "", operations.OperationClassWebsocket, operationtype.CommandExec, resources, webSocket.Metadata(), webSocket.Do, nil, webSocket.Connect, r)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -108,6 +112,33 @@ func execPost(d *Daemon, r *http.Request) response.Response {
 	op.SetEventServer(d.events)
 
 	return operations.OperationResponse(op)
+}
+
+// execProcess is a started exec command.
+type execProcess interface {
+	Pid() int
+	Wait() (int, error)
+	Kill() error
+}
+
+// cmdProcess wraps an exec.Cmd as an execProcess.
+type cmdProcess struct {
+	cmd *exec.Cmd
+}
+
+// Pid returns the process ID.
+func (p *cmdProcess) Pid() int {
+	return p.cmd.Process.Pid
+}
+
+// Wait waits for the command to exit and returns its exit status.
+func (p *cmdProcess) Wait() (int, error) {
+	return osExitStatus(p.cmd.Wait())
+}
+
+// Kill terminates the command.
+func (p *cmdProcess) Kill() error {
+	return p.cmd.Process.Kill()
 }
 
 type execWs struct {
@@ -158,7 +189,7 @@ func (s *execWs) Connect(op *operations.Operation, r *http.Request, w http.Respo
 			}
 
 			s.connsLock.Lock()
-			defer s.connsLock.Unlock()
+			defer s.connsLock.Unlock() //nolint:revive
 
 			val, found := s.conns[fd]
 			if found && val == nil {
@@ -174,9 +205,9 @@ func (s *execWs) Connect(op *operations.Operation, r *http.Request, w http.Respo
 				return nil
 			} else if !found {
 				return errors.New("Unknown websocket number")
-			} else {
-				return errors.New("Websocket number already connected")
 			}
+
+			return errors.New("Websocket number already connected")
 		}
 	}
 
@@ -202,8 +233,9 @@ func (s *execWs) Do(op *operations.Operation) error {
 	logger.Debug("Waiting for exec websockets to connect")
 	select {
 	case <-s.requiredConnectedCtx.Done():
+		//nolint:revive //whyNoLint: this is intentional, the flow should continue if all websockets are connected
 		break
-	case <-time.After(time.Second * 5):
+	case <-time.After(time.Second * 10):
 		return errors.New("Timed out waiting for websockets to connect")
 	}
 
@@ -300,7 +332,7 @@ func (s *execWs) Do(op *operations.Operation) error {
 
 	osPrepareExecCommand(s, cmd)
 
-	err = cmd.Start()
+	proc, err := osStartExecCommand(ctxCommand, cmd, ptys[0])
 	if err != nil {
 		exitStatus := -1
 
@@ -313,13 +345,10 @@ func (s *execWs) Do(op *operations.Operation) error {
 		return finisher(exitStatus, err)
 	}
 
-	l := logger.AddContext(logger.Ctx{"PID": cmd.Process.Pid, "interactive": s.interactive})
+	l := logger.AddContext(logger.Ctx{"PID": proc.Pid(), "interactive": s.interactive})
 	l.Debug("Instance process started")
 
-	wgEOF.Add(1)
-	go func() {
-		defer wgEOF.Done()
-
+	wgEOF.Go(func() {
 		l.Debug("Exec control handler started")
 		defer l.Debug("Exec control handler finished")
 
@@ -365,17 +394,13 @@ func (s *execWs) Do(op *operations.Operation) error {
 				continue
 			}
 
-			osHandleExecControl(control, s, ptys[0], cmd, l)
+			osHandleExecControl(control, s, ptys[0], proc, l)
 		}
-	}()
+	})
 
 	if s.interactive {
-		wgEOF.Add(1)
-		go func() {
-			defer wgEOF.Done()
-
+		wgEOF.Go(func() {
 			l.Debug("Exec mirror websocket started", logger.Ctx{"number": 0})
-			defer l.Debug("Exec mirror websocket finished", logger.Ctx{"number": 0})
 
 			s.connsLock.Lock()
 			conn := s.conns[0]
@@ -383,30 +408,35 @@ func (s *execWs) Do(op *operations.Operation) error {
 
 			readDone, writeDone := ws.Mirror(conn, osExecWrapper(waitAttachedChildIsDead, ptys[0]))
 
-			<-readDone
-			<-writeDone
+			readErr := <-readDone
+			writeErr := <-writeDone
 			_ = conn.Close()
-		}()
+
+			l.Debug("Exec mirror websocket finished", logger.Ctx{"number": 0, "readErr": readErr, "writeErr": writeErr})
+		})
 	} else {
 		wgEOF.Add(len(ttys) - 1)
 		for i := range ttys {
 			go func(i int) {
+				var err error
 				l.Debug("Exec mirror websocket started", logger.Ctx{"number": i})
-				defer l.Debug("Exec mirror websocket finished", logger.Ctx{"number": i})
+				defer func() {
+					l.Debug("Exec mirror websocket finished", logger.Ctx{"number": i, "err": err})
+				}()
 
 				if i == 0 {
 					s.connsLock.Lock()
 					conn := s.conns[i]
 					s.connsLock.Unlock()
 
-					<-ws.MirrorWrite(conn, ttys[i])
+					err = <-ws.MirrorWrite(conn, ttys[i])
 					_ = ttys[i].Close()
 				} else {
 					s.connsLock.Lock()
 					conn := s.conns[i]
 					s.connsLock.Unlock()
 
-					<-ws.MirrorRead(conn, ptys[i])
+					err = <-ws.MirrorRead(conn, ptys[i])
 					_ = ptys[i].Close()
 					wgEOF.Done()
 				}
@@ -414,7 +444,7 @@ func (s *execWs) Do(op *operations.Operation) error {
 		}
 	}
 
-	exitStatus, err := osExitStatus(cmd.Wait())
+	exitStatus, err := proc.Wait()
 
 	l.Debug("Instance process stopped", logger.Ctx{"err": err, "exitStatus": exitStatus})
 	return finisher(exitStatus, nil)

@@ -17,31 +17,31 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"github.com/mdlayher/netx/eui64"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/dnsmasq"
-	"github.com/lxc/incus/v6/internal/server/dnsmasq/dhcpalloc"
-	firewallDrivers "github.com/lxc/incus/v6/internal/server/firewall/drivers"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/network/acl"
-	addressSet "github.com/lxc/incus/v6/internal/server/network/address-set"
-	"github.com/lxc/incus/v6/internal/server/project"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/dnsmasq"
+	"github.com/lxc/incus/v7/internal/server/dnsmasq/dhcpalloc"
+	firewallDrivers "github.com/lxc/incus/v7/internal/server/firewall/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/network/acl"
+	addressSet "github.com/lxc/incus/v7/internal/server/network/address-set"
+	"github.com/lxc/incus/v7/internal/server/project"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 type bridgeNetwork interface {
@@ -65,7 +65,7 @@ func (d *nicBridged) CanMigrate() bool {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
+func (d *nicBridged) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -106,6 +106,23 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		//  shortdesc: The Maximum Transmit Unit (MTU) of the new interface
 		"mtu",
 
+		// gendoc:generate(entity=devices, group=nic_bridged, key=queue.discipline)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: The queuing discipline to set on the NIC, applied to the rate limit's class when a limit is set
+		"queue.discipline",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=queue.discipline.attach)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  default: `queue`
+		//  shortdesc: Only for VMs: Whether to attach the queuing discipline to each transmit queue (`queue`) or to the interface root (`root`)
+		"queue.discipline.attach",
+
 		// gendoc:generate(entity=devices, group=nic_bridged, key=queue.tx.length)
 		//
 		// ---
@@ -137,7 +154,7 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  managed: no
-		//  shortdesc: I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)
+		//  shortdesc: I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)
 		"limits.ingress",
 
 		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.egress)
@@ -145,7 +162,7 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  managed: no
-		//  shortdesc: I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)
+		//  shortdesc: I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)
 		"limits.egress",
 
 		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.max)
@@ -155,6 +172,54 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		//  managed: no
 		//  shortdesc: I/O limit in bit/s for both incoming and outgoing traffic (same as setting both limits.ingress and limits.egress)
 		"limits.max",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.ingress.burst)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s that incoming traffic may burst up to, requires `limits.ingress.bucket`
+		"limits.ingress.burst",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.egress.burst)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s that outgoing traffic may burst up to, requires `limits.egress.bucket`
+		"limits.egress.burst",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.max.burst)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: I/O limit in bit/s that both incoming and outgoing traffic may burst up to (same as setting both `limits.ingress.burst` and `limits.egress.burst`)
+		"limits.max.burst",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.ingress.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that incoming traffic may send in excess of `limits.ingress`, requires `limits.ingress.burst`
+		"limits.ingress.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.egress.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that outgoing traffic may send in excess of `limits.egress`, requires `limits.egress.burst`
+		"limits.egress.bucket",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.max.bucket)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: Amount of data in bit that traffic may send in excess of the sustained limit (same as setting both `limits.ingress.bucket` and `limits.egress.bucket`)
+		"limits.max.bucket",
 
 		// gendoc:generate(entity=devices, group=nic_bridged, key=limits.priority)
 		//
@@ -169,7 +234,7 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  managed: no
-		//  shortdesc: An IPv4 address to assign to the instance through DHCP (can be `none` to restrict all IPv4 traffic when `security.ipv4_filtering` is set)
+		//  shortdesc: An IPv4 address to assign to the instance through DHCP (can be `none` to disable DHCPv4 inside an OCI container and restrict all IPv4 traffic when `security.ipv4_filtering` is set, or a CIDR value to statically configure the address inside an OCI container)
 		"ipv4.address",
 
 		// gendoc:generate(entity=devices, group=nic_bridged, key=ipv6.address)
@@ -177,8 +242,24 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  managed: no
-		//  shortdesc: An IPv6 address to assign to the instance through DHCP (can be `none` to restrict all IPv6 traffic when `security.ipv6_filtering` is set)
+		//  shortdesc: An IPv6 address to assign to the instance through DHCP (can be `none` to disable DHCPv6 and SLAAC inside an OCI container and restrict all IPv6 traffic when `security.ipv6_filtering` is set, or a CIDR value to statically configure the address inside an OCI container)
 		"ipv6.address",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=ipv4.gateway)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: IPv4 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)
+		"ipv4.gateway",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=ipv6.gateway)
+		//
+		// ---
+		//  type: string
+		//  managed: no
+		//  shortdesc: IPv6 default gateway to statically configure inside an OCI container (`none` to prevent a default gateway from being applied)
+		"ipv6.gateway",
 
 		// gendoc:generate(entity=devices, group=nic_bridged, key=ipv4.routes)
 		//
@@ -295,9 +376,10 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		// gendoc:generate(entity=devices, group=nic_bridged, key=boot.priority)
 		//
 		// ---
-		//  type: integer
+		//  type: string
+		//  default: `skip`
 		//  managed: no
-		//  shortdesc: Boot priority for VMs (higher value boots first)
+		//  shortdesc: Boot priority for VMs (higher value boots first), `skip` to skip
 		"boot.priority",
 
 		// gendoc:generate(entity=devices, group=nic_bridged, key=vlan)
@@ -308,6 +390,15 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		//  shortdesc: The VLAN ID to use for non-tagged traffic (can be none to remove port from default VLAN)
 		"vlan",
 
+		// gendoc:generate(entity=devices, group=nic_bridged, key=vlan.ingress)
+		// Used for private VLANs where the instance sends on the secondary VLAN (`vlan`) and gets its return traffic on the ingress VLAN.
+		// Only supported on native Linux bridges.
+		// ---
+		//  type: integer
+		//  managed: no
+		//  shortdesc: The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)
+		"vlan.ingress",
+
 		// gendoc:generate(entity=devices, group=nic_bridged, key=io.bus)
 		//
 		// ---
@@ -316,6 +407,24 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		//  managed: no
 		//  shortdesc: Override the bus for the device (can be `virtio` or `usb`) (VM only)
 		"io.bus",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=attached)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is plugged in or not
+		"attached",
+
+		// gendoc:generate(entity=devices, group=nic_bridged, key=connected)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is connected to the host network
+		"connected",
 	}
 
 	// checkWithManagedNetwork validates the device's settings against the managed network.
@@ -324,13 +433,13 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 			return errors.New("Specified network is not fully created")
 		}
 
-		if n.Type() != "bridge" {
+		if n.Type() != "bridge" && (n.Type() != "physical" || !network.IsNativeBridge(d.config["parent"])) {
 			return errors.New("Specified network must be of type bridge")
 		}
 
 		netConfig := n.Config()
 
-		if d.config["ipv4.address"] != "" {
+		if !util.IsNoneOrEmpty(d.config["ipv4.address"]) && !strings.Contains(d.config["ipv4.address"], "/") {
 			dhcpv4Subnet := n.DHCPv4Subnet()
 
 			// Check that DHCPv4 is enabled on parent network (needed to use static assigned IPs) when
@@ -341,7 +450,7 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 
 			// Check the static IP supplied is valid for the linked network. It should be part of the
 			// network's subnet, but not necessarily part of the dynamic allocation ranges.
-			if dhcpv4Subnet != nil && d.config["ipv4.address"] != "none" && !dhcpalloc.DHCPValidIP(dhcpv4Subnet, nil, net.ParseIP(d.config["ipv4.address"])) {
+			if dhcpv4Subnet != nil && !dhcpalloc.DHCPValidIP(dhcpv4Subnet, nil, net.ParseIP(d.config["ipv4.address"])) {
 				return fmt.Errorf("Device IP address %q not within network %q subnet", d.config["ipv4.address"], n.Name())
 			}
 
@@ -350,22 +459,18 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 				return nil
 			}
 
-			ip, _, err := net.ParseCIDR(parentAddress)
+			ipAddr, _, err := net.ParseCIDR(parentAddress)
 			if err != nil {
 				return fmt.Errorf("Invalid network ipv4.address: %w", err)
 			}
 
-			if d.config["ipv4.address"] == "none" && util.IsFalseOrEmpty(d.config["security.ipv4_filtering"]) {
-				return errors.New("Cannot have ipv4.address as none unless using security.ipv4_filtering")
-			}
-
 			// IP should not be the same as the parent managed network address.
-			if ip.Equal(net.ParseIP(d.config["ipv4.address"])) {
+			if ipAddr.Equal(net.ParseIP(d.config["ipv4.address"])) {
 				return fmt.Errorf("IP address %q is assigned to parent managed network device %q", d.config["ipv4.address"], d.config["parent"])
 			}
 		}
 
-		if d.config["ipv6.address"] != "" {
+		if !util.IsNoneOrEmpty(d.config["ipv6.address"]) && !strings.Contains(d.config["ipv6.address"], "/") {
 			dhcpv6Subnet := n.DHCPv6Subnet()
 
 			// Check that DHCPv6 is enabled on parent network (needed to use static assigned IPs) when
@@ -376,7 +481,7 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 
 			// Check the static IP supplied is valid for the linked network. It should be part of the
 			// network's subnet, but not necessarily part of the dynamic allocation ranges.
-			if dhcpv6Subnet != nil && d.config["ipv6.address"] != "none" && !dhcpalloc.DHCPValidIP(dhcpv6Subnet, nil, net.ParseIP(d.config["ipv6.address"])) {
+			if dhcpv6Subnet != nil && !dhcpalloc.DHCPValidIP(dhcpv6Subnet, nil, net.ParseIP(d.config["ipv6.address"])) {
 				return fmt.Errorf("Device IP address %q not within network %q subnet", d.config["ipv6.address"], n.Name())
 			}
 
@@ -385,17 +490,13 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 				return nil
 			}
 
-			ip, _, err := net.ParseCIDR(parentAddress)
+			ipAddr, _, err := net.ParseCIDR(parentAddress)
 			if err != nil {
 				return fmt.Errorf("Invalid network ipv6.address: %w", err)
 			}
 
-			if d.config["ipv6.address"] == "none" && util.IsFalseOrEmpty(d.config["security.ipv6_filtering"]) {
-				return errors.New("Cannot have ipv6.address as none unless using security.ipv6_filtering")
-			}
-
 			// IP should not be the same as the parent managed network address.
-			if ip.Equal(net.ParseIP(d.config["ipv6.address"])) {
+			if ipAddr.Equal(net.ParseIP(d.config["ipv6.address"])) {
 				return fmt.Errorf("IP address %q is assigned to parent managed network device %q", d.config["ipv6.address"], d.config["parent"])
 			}
 		}
@@ -418,6 +519,8 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 			if slices.Contains(networkVLANList, 0) {
 				return errors.New("VLAN tagged ID 0 is not allowed for native Linux bridges")
 			}
+		} else if d.config["vlan.ingress"] != "" {
+			return errors.New("Ingress VLAN is only supported on native Linux bridges")
 		}
 
 		return nil
@@ -447,6 +550,12 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 			return err
 		}
 
+		// Host-side routes are restricted to the project's allowed subnets.
+		err = nicCheckRestrictedRoutes(instConf.Project(), d.config, d.config["network"])
+		if err != nil {
+			return err
+		}
+
 		// Apply network settings to NIC.
 		netConfig := d.network.Config()
 
@@ -472,12 +581,13 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 			}
 		} else {
 			// Check that static IPs are only specified with IP filtering when using an unmanaged
-			// parent bridge.
+			// parent bridge. A CIDR address is configured inside the instance rather than through
+			// DHCP, so it's allowed regardless.
 			if util.IsTrue(d.config["security.ipv4_filtering"]) {
 				if d.config["ipv4.address"] == "" {
 					return errors.New("IPv4 filtering requires a manually specified ipv4.address when using an unmanaged parent bridge")
 				}
-			} else if d.config["ipv4.address"] != "" {
+			} else if !util.IsNoneOrEmpty(d.config["ipv4.address"]) && !strings.Contains(d.config["ipv4.address"], "/") {
 				// Static IP cannot be used with unmanaged parent.
 				return errors.New("Cannot use manually specified ipv4.address when using unmanaged parent bridge")
 			}
@@ -486,7 +596,7 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 				if d.config["ipv6.address"] == "" {
 					return errors.New("IPv6 filtering requires a manually specified ipv6.address when using an unmanaged parent bridge")
 				}
-			} else if d.config["ipv6.address"] != "" {
+			} else if !util.IsNoneOrEmpty(d.config["ipv6.address"]) && !strings.Contains(d.config["ipv6.address"], "/") {
 				// Static IP cannot be used with unmanaged parent.
 				return errors.New("Cannot use manually specified ipv6.address when using unmanaged parent bridge")
 			}
@@ -516,14 +626,28 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		}
 
 		// The NIC's network may be a non-default project, so lookup project and get network's project name.
-		networkProjectName, _, err := project.NetworkProject(d.state.DB.Cluster, instConf.Project().Name)
+		networkProjectName, _, err := project.NetworkProjectForName(d.state.DB.Cluster, instConf.Project().Name, d.config["network"])
 		if err != nil {
 			return fmt.Errorf("Failed loading network project name: %w", err)
 		}
 
-		err = acl.Exists(d.state, networkProjectName, util.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)...)
+		aclNames := util.SplitNTrimSpace(d.config["security.acls"], ",", -1, true)
+
+		err = acl.Exists(d.state, networkProjectName, aclNames...)
 		if err != nil {
 			return err
+		}
+
+		err = acl.ValidateFirewallACLs(d.state, networkProjectName, aclNames...)
+		if err != nil {
+			return err
+		}
+
+		for _, direction := range []string{"ingress", "egress"} {
+			err = acl.ValidateFirewallAction(d.config[fmt.Sprintf("security.acls.default.%s.action", direction)])
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -531,11 +655,51 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 
 	// Add bridge specific vlan validation.
 	rules["vlan"] = func(value string) error {
-		if value == "" || value == "none" {
+		if util.IsNoneOrEmpty(value) {
 			return nil
 		}
 
 		return validate.IsNetworkVLAN(value)
+	}
+
+	// Add bridge specific vlan.ingress validation.
+	rules["vlan.ingress"] = func(value string) error {
+		if value == "" {
+			return nil
+		}
+
+		err := validate.IsNetworkVLAN(value)
+		if err != nil {
+			return err
+		}
+
+		if value == "0" {
+			return errors.New("Ingress VLAN ID 0 is not allowed")
+		}
+
+		if util.IsNoneOrEmpty(d.config["vlan"]) {
+			return errors.New("Ingress VLAN requires an untagged VLAN ID")
+		}
+
+		if value == d.config["vlan"] {
+			return fmt.Errorf("Ingress VLAN ID %q cannot be the same as untagged VLAN ID", value)
+		}
+
+		// Invalid tagged lists are reported by the vlan.tagged validation.
+		networkVLANList, err := networkVLANListExpand(util.SplitNTrimSpace(d.config["vlan.tagged"], ",", -1, true))
+		if err == nil {
+			vlanID, _ := strconv.Atoi(value)
+			if slices.Contains(networkVLANList, vlanID) {
+				return fmt.Errorf("Ingress VLAN ID %q cannot also be a tagged VLAN ID", value)
+			}
+		}
+
+		// The ingress VLAN relies on a static forwarding entry for the NIC's MAC address.
+		if !util.IsTrue(d.config["security.mac_filtering"]) {
+			return errors.New("Ingress VLAN requires security.mac_filtering")
+		}
+
+		return nil
 	}
 
 	// Add bridge specific vlan.tagged validation.
@@ -566,25 +730,46 @@ func (d *nicBridged) validateConfig(instConf instance.ConfigReader) error {
 		return nil
 	}
 
-	// Add bridge specific ipv4/ipv6 validation rules
+	// Add bridge specific ipv4/ipv6 validation rules (CIDR allowed for OCI static config).
 	rules["ipv4.address"] = func(value string) error {
-		if value == "" || value == "none" {
+		if util.IsNoneOrEmpty(value) {
 			return nil
+		}
+
+		if strings.Contains(value, "/") {
+			return validate.IsNetworkAddressCIDRV4(value, true)
 		}
 
 		return validate.IsNetworkAddressV4(value)
 	}
 
 	rules["ipv6.address"] = func(value string) error {
-		if value == "" || value == "none" {
+		if util.IsNoneOrEmpty(value) {
 			return nil
+		}
+
+		if strings.Contains(value, "/") {
+			return validate.IsNetworkAddressCIDRV6(value, true)
 		}
 
 		return validate.IsNetworkAddressV6(value)
 	}
 
+	rules["ipv4.gateway"] = networkValidGatewayV4
+	rules["ipv6.gateway"] = networkValidGatewayV6
+
 	// Now run normal validation.
 	err := d.config.Validate(rules)
+	if err != nil {
+		return err
+	}
+
+	err = nicValidateBurstLimits(d.config, true)
+	if err != nil {
+		return err
+	}
+
+	err = nicValidateQdisc(d.config, instConf.Type())
 	if err != nil {
 		return err
 	}
@@ -599,22 +784,56 @@ func (d *nicBridged) checkAddressConflict() error {
 	node := d.inst.Location()
 
 	ourNICIPs := make(map[string]net.IP, 2)
-	ourNICIPs["ipv4.address"] = net.ParseIP(d.config["ipv4.address"])
-	ourNICIPs["ipv6.address"] = net.ParseIP(d.config["ipv6.address"])
+	ourNICIPs["ipv4.address"] = net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+	ourNICIPs["ipv6.address"] = net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
 
-	ourNICMAC, _ := net.ParseMAC(d.config["hwaddr"])
-	if ourNICMAC == nil {
-		ourNICMAC, _ = net.ParseMAC(d.volatileGet()["hwaddr"])
-	}
-
-	// Check if any instance devices use this network.
-	// Managed bridge networks have a per-server DHCP daemon so perform a node level search.
-	filter := cluster.InstanceFilter{Node: &node}
+	ourNICMAC, _ := net.ParseMAC(d.configOrVolatile("hwaddr"))
 
 	// Set network name for comparison (needs to support connecting to unmanaged networks).
 	networkName := d.config["parent"]
 	if d.network != nil {
 		networkName = d.network.Name()
+	}
+
+	// Only load the instances on this member that could conflict.
+	dnsName := ""
+	if d.network != nil && d.network.Config()["dns.mode"] != "none" {
+		dnsName = d.inst.Name()
+	}
+
+	hwaddr := ""
+	if ourNICMAC != nil {
+		hwaddr = ourNICMAC.String()
+	}
+
+	addresses := []string{}
+	for key, address := range ourNICIPs {
+		if d.config[key] == "" || address == nil {
+			continue
+		}
+
+		addresses = append(addresses, strings.ToLower(address.String()), strings.ToLower(nicAddressIP(d.config[key])))
+	}
+
+	var candidateIDs []int
+	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		candidateIDs, err = tx.GetNICConflictCandidateIDs(ctx, node, dnsName, hwaddr, addresses)
+
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+
+	filters := make([]cluster.InstanceFilter, 0, len(candidateIDs))
+	for _, id := range candidateIDs {
+		filters = append(filters, cluster.InstanceFilter{ID: &id})
 	}
 
 	// Bridge networks are always in the default project.
@@ -624,6 +843,27 @@ func (d *nicBridged) checkAddressConflict() error {
 		sameLogicalInstance := instance.IsSameLogicalInstance(d.inst, &inst)
 		if sameLogicalInstance && d.Name() == nicName {
 			return nil
+		}
+
+		// Our own instance may be mid-update, so check its pending devices rather than the database record.
+		if sameLogicalInstance {
+			nicConfig = d.inst.ExpandedDevices()[nicName]
+			if !network.DeviceUsesNetwork(networkName, "bridge", nicConfig) {
+				return nil
+			}
+		}
+
+		// Another project's instance only holds its addresses while running, so a stopped one
+		// can't be used to block instances outside of its project.
+		if inst.Project != d.inst.Project().Name {
+			otherInst, err := instance.LoadByProjectAndName(d.state, inst.Project, inst.Name)
+			if err != nil {
+				return err
+			}
+
+			if !otherInst.IsRunning() {
+				return nil
+			}
 		}
 
 		// Skip NICs connected to other VLANs (not perfect though as one NIC could
@@ -661,7 +901,7 @@ func (d *nicBridged) checkAddressConflict() error {
 			}
 
 			// Parse IPs to avoid being tripped up by presentation differences.
-			devNICIP := net.ParseIP(nicConfig[key])
+			devNICIP := net.ParseIP(nicAddressIP(nicConfig[key]))
 
 			if ourNICIPs[key] != nil && devNICIP != nil && ourNICIPs[key].Equal(devNICIP) {
 				return api.StatusErrorf(http.StatusConflict, "IP address %q already defined on another NIC", devNICIP.String())
@@ -669,7 +909,7 @@ func (d *nicBridged) checkAddressConflict() error {
 		}
 
 		return nil
-	}, filter)
+	}, filters...)
 }
 
 // validateEnvironment checks the runtime environment for correctness.
@@ -678,7 +918,7 @@ func (d *nicBridged) validateEnvironment() error {
 		return errors.New("Requires name property to start")
 	}
 
-	if !util.PathExists(fmt.Sprintf("/sys/class/net/%s", d.config["parent"])) {
+	if !network.InterfaceExists(d.config["parent"]) {
 		return fmt.Errorf("Parent device %q doesn't exist", d.config["parent"])
 	}
 
@@ -693,7 +933,7 @@ func (d *nicBridged) UpdatableFields(oldDevice Type) []string {
 		return []string{}
 	}
 
-	return []string{"limits.ingress", "limits.egress", "limits.max", "limits.priority", "ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external", "ipv4.address", "ipv6.address", "security.mac_filtering", "security.ipv4_filtering", "security.ipv6_filtering", "security.acls", "security.acls.default.egress.action", "security.acls.default.egress.logged", "security.acls.default.ingress.action", "security.acls.default.ingress.logged"}
+	return []string{"limits.ingress", "limits.egress", "limits.max", "limits.ingress.burst", "limits.egress.burst", "limits.max.burst", "limits.ingress.bucket", "limits.egress.bucket", "limits.max.bucket", "limits.priority", "queue.discipline", "queue.discipline.attach", "ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external", "ipv4.address", "ipv6.address", "security.mac_filtering", "security.ipv4_filtering", "security.ipv6_filtering", "security.acls", "security.acls.default.egress.action", "security.acls.default.egress.logged", "security.acls.default.ingress.action", "security.acls.default.ingress.logged", "connected", "boot.priority"}
 }
 
 // Add is run when a device is added to a non-snapshot instance whether or not the instance is running.
@@ -726,7 +966,17 @@ func (d *nicBridged) PreStartCheck() error {
 
 // Start is run when the device is added to a running instance or instance is starting up.
 func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
+	// Ignore detached NICs.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil, nil
+	}
+
 	err := d.validateEnvironment()
+	if err != nil {
+		return nil, err
+	}
+
+	err = nicCheckOCIStaticNetwork(d.inst, d.config)
 	if err != nil {
 		return nil, err
 	}
@@ -742,22 +992,20 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 
 	// Create veth pair and configure the peer end with custom hwaddr and mtu if supplied.
 	if d.inst.Type() == instancetype.Container {
-		if saveData["host_name"] == "" {
-			saveData["host_name"], err = d.generateHostName("veth", d.config["hwaddr"])
-			if err != nil {
-				return nil, err
-			}
+		err = d.generateAndPersistHostName(saveData, "veth")
+		if err != nil {
+			return nil, err
 		}
-		peerName, mtu, err = networkCreateVethPair(saveData["host_name"], d.config)
+
+		peerName, mtu, err = networkCreateVethPair(saveData["host_name"], nil, d.config)
 	} else if d.inst.Type() == instancetype.VM {
-		if saveData["host_name"] == "" {
-			saveData["host_name"], err = d.generateHostName("tap", d.config["hwaddr"])
-			if err != nil {
-				return nil, err
-			}
+		err = d.generateAndPersistHostName(saveData, "tap")
+		if err != nil {
+			return nil, err
 		}
+
 		peerName = saveData["host_name"] // VMs use the host_name to link to the TAP FD.
-		mtu, err = networkCreateTap(saveData["host_name"], d.config)
+		mtu, err = networkCreateTap(saveData["host_name"], nil, d.config)
 	}
 
 	if err != nil {
@@ -788,7 +1036,7 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 	routes = append(routes, util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)
 	routes = append(routes, util.SplitNTrimSpace(d.config["ipv4.routes.external"], ",", -1, true)...)
 	routes = append(routes, util.SplitNTrimSpace(d.config["ipv6.routes.external"], ",", -1, true)...)
-	err = networkNICRouteAdd(d.config["parent"], routes...)
+	err = networkNICRouteAdd(d.config["parent"], nicAddressIP(d.config["ipv4.address"]), nicAddressIP(d.config["ipv6.address"]), routes...)
 	if err != nil {
 		return nil, err
 	}
@@ -799,8 +1047,8 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 		return nil, err
 	}
 
-	// Disable IPv6 on host-side veth interface (prevents host-side interface getting link-local address)
-	// which isn't needed because the host-side interface is connected to a bridge.
+	// Disable IPv6 on host-side veth interface (prevents host-side interface getting link-local address or RAs).
+	// IPv6 can be disabled as we are going to be bridging the interface and so only the bridge itself needs it enabled.
 	err = localUtil.SysctlSet(fmt.Sprintf("net/ipv6/conf/%s/disable_ipv6", saveData["host_name"]), "1")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -821,12 +1069,6 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 	}
 
 	reverter.Add(func() { _ = network.DetachInterface(d.state, d.config["parent"], saveData["host_name"]) })
-
-	// Attempt to disable router advertisement acceptance.
-	err = localUtil.SysctlSet(fmt.Sprintf("net/ipv6/conf/%s/accept_ra", saveData["host_name"]), "0")
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
 
 	// Attempt to enable port isolation.
 	if util.IsTrue(d.config["security.port_isolation"]) {
@@ -852,7 +1094,8 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 	}
 
 	// Check if hairpin mode needs to be enabled.
-	if nativeBridge && d.network != nil {
+	// IncusOS doesn't load br_netfilter as it breaks routed proxy traffic, so skip the hairpin handling there.
+	if nativeBridge && d.network != nil && d.state.OS.IncusOS == nil {
 		brNetfilterEnabled := false
 		for _, ipVersion := range []uint{4, 6} {
 			if network.BridgeNetfilterEnabled(ipVersion) == nil {
@@ -916,7 +1159,11 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 		{Key: "flags", Value: "up"},
 		{Key: "link", Value: peerName},
 		{Key: "hwaddr", Value: d.config["hwaddr"]},
+		{Key: "connected", Value: d.config["connected"]},
 	}
+
+	// Apply any static address and gateway configuration for OCI containers.
+	runConf.NetworkInterface = append(runConf.NetworkInterface, nicOCIStaticNetworkConfig(d.inst, d.config)...)
 
 	if d.config["io.bus"] == "usb" {
 		runConf.UseUSBBus = true
@@ -976,7 +1223,7 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 		}
 
 		// Validate old config so that it is enriched with network parent config needed for route removal.
-		err = Validate(d.inst, d.state, d.name, oldConfig)
+		err = Validate(d.inst, d.state, d.name, oldConfig, false)
 		if err != nil {
 			return err
 		}
@@ -988,7 +1235,7 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 		oldRoutes = append(oldRoutes, util.SplitNTrimSpace(oldConfig["ipv6.routes"], ",", -1, true)...)
 		oldRoutes = append(oldRoutes, util.SplitNTrimSpace(oldConfig["ipv4.routes.external"], ",", -1, true)...)
 		oldRoutes = append(oldRoutes, util.SplitNTrimSpace(oldConfig["ipv6.routes.external"], ",", -1, true)...)
-		networkNICRouteDelete(oldConfig["parent"], oldRoutes...)
+		networkNICRouteDelete(oldConfig["parent"], nicAddressIP(oldConfig["ipv4.address"]), nicAddressIP(oldConfig["ipv6.address"]), oldRoutes...)
 
 		// Apply host-side routes to bridge interface.
 		routes := []string{}
@@ -996,7 +1243,7 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 		routes = append(routes, util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)
 		routes = append(routes, util.SplitNTrimSpace(d.config["ipv4.routes.external"], ",", -1, true)...)
 		routes = append(routes, util.SplitNTrimSpace(d.config["ipv6.routes.external"], ",", -1, true)...)
-		err = networkNICRouteAdd(d.config["parent"], routes...)
+		err = networkNICRouteAdd(d.config["parent"], nicAddressIP(d.config["ipv4.address"]), nicAddressIP(d.config["ipv6.address"]), routes...)
 		if err != nil {
 			return err
 		}
@@ -1025,7 +1272,7 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 	// If an IPv6 address has changed, if the instance is running we should bounce the host-side
 	// veth interface to give the instance a chance to detect the change and re-apply for an
 	// updated lease with new IP address.
-	if d.config["ipv6.address"] != oldConfig["ipv6.address"] && d.config["host_name"] != "" && util.PathExists(fmt.Sprintf("/sys/class/net/%s", d.config["host_name"])) {
+	if d.config["ipv6.address"] != oldConfig["ipv6.address"] && d.config["host_name"] != "" && network.InterfaceExists(d.config["host_name"]) {
 		link := &ip.Link{Name: d.config["host_name"]}
 		err := link.SetDown()
 		if err != nil {
@@ -1047,6 +1294,13 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 	err = bgpAddPrefix(&d.deviceCommon, d.network, d.config)
 	if err != nil {
 		return err
+	}
+
+	if isRunning {
+		err = d.setNICLink()
+		if err != nil {
+			return err
+		}
 	}
 
 	reverter.Success()
@@ -1116,7 +1370,7 @@ func (d *nicBridged) postStop() error {
 	routes = append(routes, util.SplitNTrimSpace(d.config["ipv6.routes"], ",", -1, true)...)
 	routes = append(routes, util.SplitNTrimSpace(d.config["ipv4.routes.external"], ",", -1, true)...)
 	routes = append(routes, util.SplitNTrimSpace(d.config["ipv6.routes.external"], ",", -1, true)...)
-	networkNICRouteDelete(bridgeName, routes...)
+	networkNICRouteDelete(bridgeName, nicAddressIP(d.config["ipv4.address"]), nicAddressIP(d.config["ipv6.address"]), routes...)
 
 	if util.IsTrue(d.config["security.mac_filtering"]) || util.IsTrue(d.config["security.ipv4_filtering"]) || util.IsTrue(d.config["security.ipv6_filtering"]) || d.config["security.acls"] != "" {
 		d.removeFilters(d.config)
@@ -1126,12 +1380,23 @@ func (d *nicBridged) postStop() error {
 }
 
 // Remove is run when the device is removed from the instance or the instance is deleted.
-func (d *nicBridged) Remove() error {
+func (d *nicBridged) Remove(cleanupDependencies bool) error {
 	// Handle the case where validation fails but the device still must be removed.
 	bridgeName := d.config["parent"]
 	if bridgeName == "" && d.config["network"] != "" {
 		bridgeName = d.config["network"]
 	}
+
+	// Detach an interface left over from an unclean stop (required for openvswitch particularly).
+	hostName := d.staleHostInterface()
+	if bridgeName != "" && hostName != "" {
+		err := network.DetachInterface(d.state, bridgeName, hostName)
+		if err != nil {
+			d.logger.Warn("Failed detaching left over host interface", logger.Ctx{"interface": hostName, "err": err})
+		}
+	}
+
+	d.removeStaleHostInterface()
 
 	if bridgeName != "" {
 		dnsmasq.ConfigMutex.Lock()
@@ -1187,6 +1452,15 @@ func (d *nicBridged) rebuildDnsmasqEntry() error {
 		ipv6Address = ""
 	}
 
+	// Static in-instance addresses (CIDR form) are configured inside the container, not via DHCP.
+	if strings.Contains(ipv4Address, "/") {
+		ipv4Address = ""
+	}
+
+	if strings.Contains(ipv6Address, "/") {
+		ipv6Address = ""
+	}
+
 	// If IP filtering is enabled, and no static IP in config, check if there is already a
 	// dynamically assigned static IP in dnsmasq config and write that back out in new config.
 	if (util.IsTrue(d.config["security.ipv4_filtering"]) && ipv4Address == "") || (util.IsTrue(d.config["security.ipv6_filtering"]) && ipv6Address == "") {
@@ -1225,34 +1499,43 @@ func (d *nicBridged) setupHostFilters(oldConfig deviceConfig.Device) (revert.Hoo
 	reverter := revert.New()
 	defer reverter.Fail()
 
-	// Check br_netfilter kernel module is loaded and enabled for IPv6 before clearing existing rules.
-	// We won't try to load it as its default mode can cause unwanted traffic blocking.
-	if util.IsTrue(d.config["security.ipv6_filtering"]) {
-		err := network.BridgeNetfilterEnabled(6)
-		if err != nil {
-			return nil, fmt.Errorf("security.ipv6_filtering requires bridge netfilter: %w", err)
-		}
-	}
+	oldFiltering := oldConfig != nil && filteringEnabled(oldConfig)
+	newFiltering := filteringEnabled(d.config)
 
-	// Remove any old network filters if non-empty oldConfig supplied as part of update.
-	if oldConfig != nil && (util.IsTrue(oldConfig["security.mac_filtering"]) || util.IsTrue(oldConfig["security.ipv4_filtering"]) || util.IsTrue(oldConfig["security.ipv6_filtering"]) || oldConfig["security.acls"] != "") {
+	// Filters are replaced in place, so only remove the old ones when no longer needed.
+	if oldFiltering && !newFiltering {
 		d.removeFilters(oldConfig)
 	}
 
 	// Setup network filters.
-	if util.IsTrue(d.config["security.mac_filtering"]) || util.IsTrue(d.config["security.ipv4_filtering"]) || util.IsTrue(d.config["security.ipv6_filtering"]) || d.config["security.acls"] != "" {
-		err := d.setFilters()
+	if newFiltering {
+		err := d.setFilters(d.config)
 		if err != nil {
 			return nil, err
 		}
 
-		reverter.Add(func() { d.removeFilters(d.config) })
+		if oldFiltering {
+			// Restore the previous filters, keeping the new ones rather than none if that fails.
+			reverter.Add(func() {
+				err := d.setFilters(oldConfig)
+				if err != nil {
+					d.logger.Error("Failed restoring previous network filters", logger.Ctx{"err": err})
+				}
+			})
+		} else {
+			reverter.Add(func() { d.removeFilters(d.config) })
+		}
 	}
 
 	cleanup := reverter.Clone().Fail
 	reverter.Success()
 
 	return cleanup, nil
+}
+
+// filteringEnabled returns whether the device config enables any network filtering.
+func filteringEnabled(m deviceConfig.Device) bool {
+	return util.IsTrue(m["security.mac_filtering"]) || util.IsTrue(m["security.ipv4_filtering"]) || util.IsTrue(m["security.ipv6_filtering"]) || m["security.acls"] != ""
 }
 
 // removeFilters removes any network level filters defined for the instance.
@@ -1338,42 +1621,42 @@ func (d *nicBridged) removeFilters(m deviceConfig.Device) {
 
 // setFilters sets up any network level filters defined for the instance.
 // These are controlled by the security.mac_filtering, security.ipv4_Filtering, security.ipv6_filtering and security.acls config keys.
-func (d *nicBridged) setFilters() (err error) {
-	if d.config["hwaddr"] == "" {
+func (d *nicBridged) setFilters(m deviceConfig.Device) (err error) {
+	if m["hwaddr"] == "" {
 		return errors.New("Failed to set network filters: require hwaddr defined")
 	}
 
-	if d.config["host_name"] == "" {
+	if m["host_name"] == "" {
 		return errors.New("Failed to set network filters: require host_name defined")
 	}
 
-	if d.config["parent"] == "" {
+	if m["parent"] == "" {
 		return errors.New("Failed to set network filters: require parent defined")
 	}
 
 	// Parse device config.
-	mac, err := net.ParseMAC(d.config["hwaddr"])
+	mac, err := net.ParseMAC(m["hwaddr"])
 	if err != nil {
 		return fmt.Errorf("Invalid hwaddr: %w", err)
 	}
 
 	// Parse static IPs, relies on invalid IPs being set to nil.
-	IPv4 := net.ParseIP(d.config["ipv4.address"])
-	IPv6 := net.ParseIP(d.config["ipv6.address"])
+	IPv4 := net.ParseIP(nicAddressIP(m["ipv4.address"]))
+	IPv6 := net.ParseIP(nicAddressIP(m["ipv6.address"]))
 
 	// If parent bridge is unmanaged check that a manually specified IP is available if IP filtering enabled.
 	if d.network == nil {
-		if util.IsTrue(d.config["security.ipv4_filtering"]) && d.config["ipv4.address"] == "" {
+		if util.IsTrue(m["security.ipv4_filtering"]) && m["ipv4.address"] == "" {
 			return errors.New("IPv4 filtering requires a manually specified ipv4.address when using an unmanaged parent bridge")
 		}
 
-		if util.IsTrue(d.config["security.ipv6_filtering"]) && d.config["ipv6.address"] == "" {
+		if util.IsTrue(m["security.ipv6_filtering"]) && m["ipv6.address"] == "" {
 			return errors.New("IPv6 filtering requires a manually specified ipv6.address when using an unmanaged parent bridge")
 		}
 	}
 
 	// Use a clone of the config. This can be amended with the allocated IPs so that the correct ones are added to the firewall.
-	config := d.config.Clone()
+	config := m.Clone()
 
 	// If parent bridge is managed, allocate the static IPs (if needed).
 	if d.network != nil && (IPv4 == nil || IPv6 == nil) {
@@ -1417,12 +1700,6 @@ func (d *nicBridged) setFilters() (err error) {
 		}
 	}
 
-	// If anything goes wrong, clean up so we don't leave orphaned rules.
-	reverter := revert.New()
-	defer reverter.Fail()
-
-	reverter.Add(func() { d.removeFilters(config) })
-
 	ipv4Nets, ipv6Nets, err := allowedIPNets(config)
 	if err != nil {
 		return err
@@ -1450,19 +1727,19 @@ func (d *nicBridged) setFilters() (err error) {
 			}
 
 			if nsIP.To4() == nil {
-				ipv4DNS = append(ipv4DNS, ns)
-			} else {
 				ipv6DNS = append(ipv6DNS, ns)
+			} else {
+				ipv4DNS = append(ipv4DNS, ns)
 			}
 		}
 
 		// Add IPv4 router.
-		if netConfig["ipv4.address"] != "" && netConfig["ipv4.address"] != "none" {
+		if !util.IsNoneOrEmpty(netConfig["ipv4.address"]) {
 			ipv4DNS = append(ipv4DNS, strings.Split(netConfig["ipv4.address"], "/")[0])
 		}
 
 		// Add IPv6 router.
-		if netConfig["ipv6.address"] != "" && netConfig["ipv6.address"] != "none" {
+		if !util.IsNoneOrEmpty(netConfig["ipv6.address"]) {
 			ipv6DNS = append(ipv6DNS, strings.Split(netConfig["ipv6.address"], "/")[0])
 		}
 	}
@@ -1471,27 +1748,27 @@ func (d *nicBridged) setFilters() (err error) {
 	var aclNames []string
 	if config["security.acls"] != "" {
 		aclNames = util.SplitNTrimSpace(config["security.acls"], ",", -1, false)
-		aclRules, err = acl.FirewallACLRules(d.state, d.name, d.inst.Project().Name, d.config)
+
+		networkProjectName, _, err := project.NetworkProjectForName(d.state.DB.Cluster, d.inst.Project().Name, config["network"])
+		if err != nil {
+			return err
+		}
+
+		aclRules, err = acl.FirewallACLRules(d.state, d.name, networkProjectName, m)
 		if err != nil {
 			return err
 		}
 
 		// Ensure address sets for ACL, we state bridge because
 		// this is the table firewall driver will use for this kind of NIC.
-		err = addressSet.FirewallApplyAddressSetsForACLRules(d.state, "bridge", d.inst.Project().Name, aclNames)
+		err = addressSet.FirewallApplyAddressSetsForACLRules(d.state, "bridge", networkProjectName, aclNames)
 		if err != nil {
 			return err
 		}
 	}
 
-	err = d.state.Firewall.InstanceSetupBridgeFilter(d.inst.Project().Name, d.inst.Name(), d.name, d.config["parent"], d.config["host_name"], d.config["hwaddr"], ipv4Nets, ipv6Nets, ipv4DNS, ipv6DNS, d.network != nil, util.IsTrue(config["security.mac_filtering"]), aclRules)
-	if err != nil {
-		return err
-	}
-
-	reverter.Success()
-
-	return nil
+	// Filters are replaced atomically, so a failure leaves any existing rules in place.
+	return d.state.Firewall.InstanceSetupBridgeFilter(d.inst.Project().Name, d.inst.Name(), d.name, m["parent"], m["host_name"], m["hwaddr"], ipv4Nets, ipv6Nets, ipv4DNS, ipv6DNS, d.network != nil, util.IsTrue(config["security.mac_filtering"]), aclRules)
 }
 
 // allowedIPNets accepts a device config. For each IP version it returns nil if all addresses should be allowed,
@@ -1503,7 +1780,7 @@ func allowedIPNets(config deviceConfig.Device) (IPv4Nets []*net.IPNet, IPv6Nets 
 			return nil, nil
 		}
 
-		ipAddr := config[fmt.Sprintf("ipv%d.address", ipVersion)]
+		ipAddr := nicAddressIP(config[fmt.Sprintf("ipv%d.address", ipVersion)])
 		if ipAddr == "none" {
 			// Return an empty slice to block all traffic.
 			return []*net.IPNet{}, nil
@@ -1513,9 +1790,10 @@ func allowedIPNets(config deviceConfig.Device) (IPv4Nets []*net.IPNet, IPv6Nets 
 
 		// Get a CIDR string for the instance address
 		if ipAddr != "" {
-			if ipVersion == 4 {
+			switch ipVersion {
+			case 4:
 				routes = append(routes, fmt.Sprintf("%s/32", ipAddr))
-			} else if ipVersion == 6 {
+			case 6:
 				routes = append(routes, fmt.Sprintf("%s/128", ipAddr))
 			}
 		}
@@ -1557,8 +1835,8 @@ const (
 )
 
 // networkClearLease clears leases from a running dnsmasq process.
-func (d *nicBridged) networkClearLease(name string, network string, hwaddr string, mode int) error {
-	leaseFile := internalUtil.VarPath("networks", network, "dnsmasq.leases")
+func (d *nicBridged) networkClearLease(name string, networkName string, hwaddr string, mode int) error {
+	leaseFile := internalUtil.VarPath("networks", networkName, "dnsmasq.leases")
 
 	// Check that we are in fact running a dnsmasq for the network
 	if !util.PathExists(leaseFile) {
@@ -1571,32 +1849,32 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 		return err
 	}
 
-	iface, err := net.InterfaceByName(network)
+	iface, err := net.InterfaceByName(networkName)
 	if err != nil {
-		return fmt.Errorf("Failed getting bridge interface state for %q: %w", network, err)
+		return fmt.Errorf("Failed getting bridge interface state for %q: %w", networkName, err)
 	}
 
 	// Get IPv4 and IPv6 address of interface running dnsmasq on host.
 	addrs, err := iface.Addrs()
 	if err != nil {
-		return fmt.Errorf("Failed getting bridge interface addresses for %q: %w", network, err)
+		return fmt.Errorf("Failed getting bridge interface addresses for %q: %w", networkName, err)
 	}
 
 	var dstIPv4, dstIPv6 net.IP
 	for _, addr := range addrs {
-		ip, _, err := net.ParseCIDR(addr.String())
+		ipAddr, _, err := net.ParseCIDR(addr.String())
 		if err != nil {
 			return err
 		}
 
-		if !ip.IsGlobalUnicast() {
+		if !ipAddr.IsGlobalUnicast() {
 			continue
 		}
 
-		if ip.To4() == nil {
-			dstIPv6 = ip
+		if ipAddr.To4() == nil {
+			dstIPv6 = ipAddr
 		} else {
-			dstIPv4 = ip
+			dstIPv4 = ipAddr
 		}
 	}
 
@@ -1606,7 +1884,7 @@ func (d *nicBridged) networkClearLease(name string, network string, hwaddr strin
 		return err
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnError(file.Close, "Failed to close file")
 
 	var dstDUID string
 	errs := []error{}
@@ -1685,7 +1963,7 @@ func (d *nicBridged) networkDHCPv4Release(srcMAC net.HardwareAddr, srcIP net.IP,
 		return err
 	}
 
-	defer func() { _ = conn.Close() }()
+	defer logger.WarnOnErrorExcept(conn.Close, []error{net.ErrClosed}, "Failed to close connection")
 
 	// Random DHCP transaction ID
 	xid := rand.Uint32()
@@ -1700,7 +1978,8 @@ func (d *nicBridged) networkDHCPv4Release(srcMAC net.HardwareAddr, srcIP net.IP,
 	}
 
 	// Add options to DHCP release packet.
-	dhcp.Options = append(dhcp.Options,
+	dhcp.Options = append(
+		dhcp.Options,
 		layers.NewDHCPOption(layers.DHCPOptMessageType, []byte{byte(layers.DHCPMsgTypeRelease)}),
 		layers.NewDHCPOption(layers.DHCPOptServerID, dstIP.To4()),
 	)
@@ -1736,7 +2015,7 @@ func (d *nicBridged) networkDHCPv6Release(srcDUID string, srcIAID string, srcIP 
 		return err
 	}
 
-	defer func() { _ = conn.Close() }()
+	defer logger.WarnOnErrorExcept(conn.Close, []error{net.ErrClosed}, "Failed to close connection")
 
 	// Construct a DHCPv6 packet pretending to be from the source IP and MAC supplied.
 	dhcp := layers.DHCPv6{
@@ -1768,7 +2047,8 @@ func (d *nicBridged) networkDHCPv6Release(srcDUID string, srcIAID string, srcIP 
 	ianaRaw := d.networkDHCPv6CreateIANA(srcIAIDRaw32, iaAddr)
 
 	// Add options to DHCP release packet.
-	dhcp.Options = append(dhcp.Options,
+	dhcp.Options = append(
+		dhcp.Options,
 		layers.NewDHCPv6Option(layers.DHCPv6OptServerID, dstDUIDRaw),
 		layers.NewDHCPv6Option(layers.DHCPv6OptClientID, srcDUIDRaw),
 		layers.NewDHCPv6Option(layers.DHCPv6OptIANA, ianaRaw),
@@ -1861,6 +2141,25 @@ func (d *nicBridged) setupNativeBridgePortVLANs(hostName string) error {
 		}
 	}
 
+	// Deliver the ingress VLAN untagged to the port.
+	if d.config["vlan.ingress"] != "" {
+		err := link.BridgeVLANAdd(d.config["vlan.ingress"], false, true, false)
+		if err != nil {
+			return err
+		}
+
+		hwaddr, err := net.ParseMAC(d.config["hwaddr"])
+		if err != nil {
+			return fmt.Errorf("Failed parsing MAC address %q: %w", d.config["hwaddr"], err)
+		}
+
+		// The MAC is only learned on the untagged VLAN, a static entry avoids flooding the ingress VLAN.
+		err = link.BridgeFDBAdd(hwaddr, d.config["vlan.ingress"])
+		if err != nil {
+			return fmt.Errorf("Failed adding ingress VLAN forwarding entry: %w", err)
+		}
+	}
+
 	// Add any tagged VLAN memberships.
 	if d.config["vlan.tagged"] != "" {
 		networkVLANList, err := networkVLANListExpand(util.SplitNTrimSpace(d.config["vlan.tagged"], ",", -1, true))
@@ -1886,6 +2185,10 @@ func (d *nicBridged) setupNativeBridgePortVLANs(hostName string) error {
 
 // setupOVSBridgePortVLANs configures the bridge port with the specified VLAN settings on the openvswitch bridge.
 func (d *nicBridged) setupOVSBridgePortVLANs(hostName string) error {
+	if d.config["vlan.ingress"] != "" {
+		return errors.New("Ingress VLAN is only supported on native Linux bridges")
+	}
+
 	vswitch, err := d.state.OVS()
 	if err != nil {
 		return fmt.Errorf("Failed to connect to OVS: %w", err)
@@ -1953,8 +2256,8 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 
 	// ipStore appends an IP to ips if not already stored.
 	ipStore := func(newIP net.IP) {
-		for _, ip := range ips {
-			if ip.Equal(newIP) {
+		for _, existingIP := range ips {
+			if existingIP.Equal(newIP) {
 				return
 			}
 		}
@@ -1993,25 +2296,25 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 				// If stateful DHCPv6 is disabled, and IPv6 is enabled on the bridge, the NIC
 				// is likely to use its MAC and SLAAC to configure its address.
 				if hwAddr != nil {
-					ip, err := eui64.ParseMAC(v6subnet.IP, hwAddr)
+					eui64IP, err := eui64.ParseMAC(v6subnet.IP, hwAddr)
 					if err == nil {
-						ipStore(ip)
+						ipStore(eui64IP)
 					}
 				}
 			}
 		}
 	}
 
-	// Get IP addresses from IP neighbour cache if present.
-	neighIPs, err := network.GetNeighbourIPs(d.config["parent"], hwAddr)
+	// Get IP addresses from IP neighbor cache if present.
+	neighIPs, err := network.GetNeighborIPs(d.config["parent"], hwAddr)
 	if err == nil {
-		validStates := []ip.NeighbourIPState{
-			ip.NeighbourIPStatePermanent,
-			ip.NeighbourIPStateNoARP,
-			ip.NeighbourIPStateReachable,
+		validStates := []ip.NeighborIPState{
+			ip.NeighborIPStatePermanent,
+			ip.NeighborIPStateNoARP,
+			ip.NeighborIPStateReachable,
 		}
 
-		// Add any valid-state neighbour IP entries first.
+		// Add any valid-state neighbor IP entries first.
 		for _, neighIP := range neighIPs {
 			if slices.Contains(validStates, neighIP.State) {
 				ipStore(neighIP.Addr)
@@ -2020,7 +2323,7 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 
 		// Add any non-failed-state entries.
 		for _, neighIP := range neighIPs {
-			if neighIP.State != ip.NeighbourIPStateFailed && !slices.Contains(validStates, neighIP.State) {
+			if neighIP.State != ip.NeighborIPStateFailed && !slices.Contains(validStates, neighIP.State) {
 				ipStore(neighIP.Addr)
 			}
 		}
@@ -2028,18 +2331,18 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 
 	// Convert IPs to InstanceStateNetworkAddresses.
 	addresses := []api.InstanceStateNetworkAddress{}
-	for _, ip := range ips {
+	for _, ipAddr := range ips {
 		addr := api.InstanceStateNetworkAddress{}
-		addr.Address = ip.String()
+		addr.Address = ipAddr.String()
 		addr.Family = "inet"
 		addr.Netmask = v4mask
 
-		if ip.To4() == nil {
+		if ipAddr.To4() == nil {
 			addr.Family = "inet6"
 			addr.Netmask = v6mask
 		}
 
-		if ip.IsLinkLocalUnicast() {
+		if ipAddr.IsLinkLocalUnicast() {
 			addr.Scope = "link"
 
 			if addr.Family == "inet6" {
@@ -2054,8 +2357,9 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 		addresses = append(addresses, addr)
 	}
 
+	// The host interface is gone while the instance stops or migrates, which isn't worth reporting.
 	mtu, err := d.getHostMTU()
-	if err != nil {
+	if err != nil && network.InterfaceExists(d.config["host_name"]) {
 		d.logger.Warn("Failed getting host interface state for MTU", logger.Ctx{"host_name": d.config["host_name"], "err": err})
 	}
 
@@ -2066,7 +2370,7 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 		return nil, fmt.Errorf("Failed getting network interface counters: %w", err)
 	}
 
-	network := api.InstanceStateNetwork{
+	netState := api.InstanceStateNetwork{
 		Addresses: addresses,
 		Counters: api.InstanceStateNetworkCounters{
 			BytesReceived:   hostCounters.BytesSent,
@@ -2081,7 +2385,7 @@ func (d *nicBridged) State() (*api.InstanceStateNetwork, error) {
 		Type:     "broadcast",
 	}
 
-	return &network, nil
+	return &netState, nil
 }
 
 func (d *nicBridged) getHostMTU() (int, error) {
@@ -2101,7 +2405,33 @@ func (d *nicBridged) getHostMTU() (int, error) {
 
 // Register sets up anything needed on startup.
 func (d *nicBridged) Register() error {
-	// Skip when not using a managed network.
+	// Determine the bridge name (parent is set for unmanaged, network for managed).
+	bridgeName := d.config["parent"]
+	if bridgeName == "" && d.config["network"] != "" {
+		bridgeName = d.config["network"]
+	}
+
+	// Re-attach the host-side veth to its bridge if it has become orphaned.
+	networkVethFillFromVolatile(d.config, d.volatileGet())
+	hostName := d.config["host_name"]
+
+	if bridgeName != "" && hostName != "" && network.InterfaceExists(bridgeName) && network.InterfaceExists(hostName) {
+		linkInfo, err := ip.LinkByName(hostName)
+		if err == nil && linkInfo.Master != bridgeName {
+			// Re-apply disable_ipv6 before re-attaching to prevent RA processing on the bridge.
+			err = localUtil.SysctlSet(fmt.Sprintf("net/ipv6/conf/%s/disable_ipv6", hostName), "1")
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("Failed disabling IPv6 on host-side veth %q: %w", hostName, err)
+			}
+
+			err = network.AttachInterface(d.state, bridgeName, hostName)
+			if err != nil {
+				return fmt.Errorf("Failed re-attaching host-side veth %q to bridge %q: %w", hostName, bridgeName, err)
+			}
+		}
+	}
+
+	// Skip the rest when not using a managed network.
 	if d.config["network"] == "" {
 		return nil
 	}

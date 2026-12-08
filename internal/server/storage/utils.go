@@ -5,38 +5,45 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/rsync"
-	"github.com/lxc/incus/v6/internal/server/apparmor"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/sys"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/archive"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/rsync"
+	"github.com/lxc/incus/v7/internal/server/apparmor"
+	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // ConfigDiff returns a diff of the provided configs. Additionally, it returns whether or not
@@ -274,10 +281,12 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 	// Set source indicator.
 	vol.SetHasSource(hasSource)
 
-	// Fill default config.
-	err = pool.Driver().FillVolumeConfig(vol)
-	if err != nil {
-		return err
+	// For new volumes, fill default config.
+	if !snapshot {
+		err = pool.Driver().FillVolumeConfig(vol)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Validate config.
@@ -290,14 +299,24 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 		// Create the database entry for the storage volume.
 		if snapshot {
 			_, err = tx.CreateStorageVolumeSnapshot(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), creationDate, expiryDate)
-		} else {
-			_, err = tx.CreateStoragePoolVolume(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), volDBContentType, creationDate)
+			return err
 		}
 
-		return err
+		_, err = tx.CreateStoragePoolVolume(ctx, projectName, volumeName, volumeDescription, volDBType, pool.ID(), vol.Config(), volDBContentType, creationDate)
+		if err != nil {
+			return err
+		}
+
+		// Re-check project limits now that the volume is recorded, so concurrent creations
+		// can't all pass the earlier check.
+		if volumeType == drivers.VolumeTypeCustom {
+			return project.CheckLimits(tx, projectName)
+		}
+
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("Error inserting volume %q for project %q in pool %q of type %q into database %q", volumeName, projectName, pool.Name(), volumeType, err)
+		return fmt.Errorf("Error inserting volume %q for project %q in pool %q of type %q into database: %w", volumeName, projectName, pool.Name(), volumeType, err)
 	}
 
 	return nil
@@ -493,7 +512,7 @@ func poolAndVolumeCommonRules(vol *drivers.Volume) map[string]func(string) error
 			return err
 		},
 		"snapshots.schedule": validate.Optional(validate.IsCron([]string{"@hourly", "@daily", "@midnight", "@weekly", "@monthly", "@annually", "@yearly"})),
-		"snapshots.pattern":  validate.IsAny,
+		"snapshots.pattern":  internalInstance.IsSnapshotPattern,
 	}
 
 	// Options relevant for custom filesystem volumes.
@@ -502,7 +521,15 @@ func poolAndVolumeCommonRules(vol *drivers.Volume) map[string]func(string) error
 		rules["security.unmapped"] = validate.Optional(validate.IsBool)
 		rules["initial.uid"] = validate.Optional(validate.IsInt64)
 		rules["initial.gid"] = validate.Optional(validate.IsInt64)
-		rules["initial.mode"] = validate.Optional(validate.IsInt64)
+		rules["initial.mode"] = validate.Optional(func(value string) error {
+			// Parsed as octal when the mount path is created, so reject what that would reject.
+			_, err := strconv.ParseUint(value, 8, 12)
+			if err != nil {
+				return fmt.Errorf("Invalid initial.mode: %w", err)
+			}
+
+			return nil
+		})
 	}
 
 	// security.shared is only relevant for custom block volumes.
@@ -539,6 +566,7 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 	if vol.ContentType() == drivers.ContentTypeFS {
 		rules["volatile.idmap.last"] = validate.IsAny
 		rules["volatile.idmap.next"] = validate.IsAny
+		rules["volatile.initial.copied"] = validate.Optional(validate.IsBool)
 	}
 
 	// block.mount_options and block.filesystem settings are only relevant for drivers that are block backed
@@ -557,7 +585,78 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 		rules["volatile.rootfs.size"] = validate.Optional(validate.IsInt64)
 	}
 
+	if vol.Type() == drivers.VolumeTypeCustom {
+		rules["dependent"] = validate.Optional(validate.IsBool)
+		rules["migration.follow_instance"] = validate.Optional(validate.IsBool)
+	}
+
 	return rules
+}
+
+// ImageVirtualSize returns the virtual size of a qcow2 image file.
+func ImageVirtualSize(sysOS *sys.OS, imgPath string) (int64, error) {
+	// Force the qcow2 format rather than trusting qemu-img's detection and cap its CPU time and
+	// address space, as the image may be malicious.
+	cmd := []string{"prlimit", "--cpu=2", "--as=1073741824", "qemu-img", "info", "-f", "qcow2", "--output=json", imgPath}
+	imgJSON, err := apparmor.QemuImg(sysOS, cmd, imgPath, "", nil)
+	if err != nil {
+		return -1, fmt.Errorf("Failed reading image info %q: %w", imgPath, err)
+	}
+
+	imgInfo := struct {
+		Format      string `json:"format"`
+		VirtualSize int64  `json:"virtual-size"`
+	}{}
+
+	err = json.Unmarshal([]byte(imgJSON), &imgInfo)
+	if err != nil {
+		return -1, fmt.Errorf("Failed unmarshalling image info %q: %w (%q)", imgPath, err, imgJSON)
+	}
+
+	// Belt and braces qcow2 check.
+	if imgInfo.Format != drivers.BlockVolumeTypeQcow2 {
+		return -1, fmt.Errorf("Unexpected image format %q", imgInfo.Format)
+	}
+
+	return imgInfo.VirtualSize, nil
+}
+
+// tarballContentSize returns the total size of the entries in a possibly compressed tarball, giving up past maxSize.
+func tarballContentSize(path string, outputPath string, maxSize int64) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return -1, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	_, _, unpacker, err := archive.DetectCompressionFile(f)
+	if err != nil {
+		return -1, err
+	}
+
+	tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), f, unpacker, outputPath, maxSize)
+	if err != nil {
+		return -1, err
+	}
+
+	defer cancelFunc()
+
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return -1, err
+		}
+
+		total += hdr.Size
+	}
+
+	return total, nil
 }
 
 // ImageUnpack unpacks a filesystem image into the destination path.
@@ -572,7 +671,7 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 // VM Format A: Separate metadata tarball and root qcow2 file.
 //   - Unpack metadata tarball into mountPath.
 //   - Check rootBlockPath is a file and convert qcow2 file into raw format in rootBlockPath.
-func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sysOS *sys.OS, allowUnsafeResize bool, targetIsZero bool, tracker *ioprogress.ProgressTracker) (int64, error) {
+func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sysOS *sys.OS, allowUnsafeResize bool, targetIsZero bool, tracker *ioprogress.ProgressTracker, targetFormat string) (int64, error) {
 	l := logger.Log.AddContext(logger.Ctx{"imageFile": imageFile, "volName": vol.Name()})
 	l.Info("Image unpack started")
 	defer l.Info("Image unpack stopped")
@@ -600,8 +699,24 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, err
 		}
 
+		// Reject a rootfs symlink which could redirect writes to the host filesystem.
+		rootfsInfo, err := os.Lstat(rootfsPath)
+		if err == nil && !rootfsInfo.IsDir() {
+			return -1, fmt.Errorf("Image rootfs isn't a regular directory: %s", imageFile)
+		}
+
 		// Check for separate root file.
 		if util.PathExists(imageRootfsFile) {
+			// Reject rootfs content from the metadata tarball, which could redirect the rootfs unpack.
+			entries, err := os.ReadDir(rootfsPath)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return -1, err
+			}
+
+			if len(entries) > 0 {
+				return -1, fmt.Errorf("Image metadata tarball contains rootfs content: %s", imageFile)
+			}
+
 			err = os.MkdirAll(rootfsPath, 0o755)
 			if err != nil {
 				return -1, errors.New("Error creating rootfs directory")
@@ -614,8 +729,16 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 
 		// Check that the container image unpack has resulted in a rootfs dir.
-		if !util.PathExists(rootfsPath) {
+		rootfsInfo, err = os.Lstat(rootfsPath)
+		if err != nil || !rootfsInfo.IsDir() {
 			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		}
+
+		// The image's "./" entry can change the owner of the volume's top directory; put it back so
+		// the instance directory stays root-owned and its setuid files aren't reachable by its owner.
+		err = os.Chown(destPath, 0, 0)
+		if err != nil {
+			return -1, err
 		}
 
 		// Done with this.
@@ -637,37 +760,49 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 	// convertBlockImage converts the qcow2 block image file into a raw block device. If needed it will attempt
 	// to enlarge the destination volume to accommodate the unpacked qcow2 image file.
+	// checkBlockImage refuses a root disk that qemu-img could follow to another file.
+	checkBlockImage := func(imgPath string) error {
+		// Reject a root disk symlink, which could point qemu-img at a host file.
+		imgStat, err := os.Lstat(imgPath)
+		if err != nil {
+			return err
+		}
+
+		if !imgStat.Mode().IsRegular() {
+			return fmt.Errorf("Image root disk isn't a regular file: %s", imageFile)
+		}
+
+		// The image must be self-contained, as qemu-img opens any backing or external data file it refers to.
+		standalone, err := drivers.Qcow2IsStandalone(imgPath)
+		if err != nil {
+			return fmt.Errorf("Failed reading image header %q: %w", imgPath, err)
+		}
+
+		if !standalone {
+			return errors.New("Image refers to a backing file or to an external data file")
+		}
+
+		return nil
+	}
+
 	convertBlockImage := func(v drivers.Volume, imgPath string, dstPath string, tracker *ioprogress.ProgressTracker) (int64, error) {
-		// Get info about qcow2 file. Force input format to qcow2 so we don't rely on qemu-img's detection
-		// logic as that has been known to have vulnerabilities and we only support qcow2 images anyway.
-		// Use prlimit because qemu-img can consume considerable RAM & CPU time if fed a maliciously
-		// crafted disk image. Since cloud tenants are not to be trusted, ensure QEMU is limits to 1 GiB
-		// address space and 2 seconds CPU time, which ought to be more than enough for real world images.
-		cmd := []string{"prlimit", "--cpu=2", "--as=1073741824", "qemu-img", "info", "-f", "qcow2", "--output=json", imgPath}
-		imgJSON, err := apparmor.QemuImg(sysOS, cmd, imgPath, dstPath, tracker)
-		if err != nil {
-			return -1, fmt.Errorf("Failed reading image info %q: %w", imgPath, err)
+		// The metadata stream may have replaced the block file inside the volume with a symlink.
+		if strings.HasPrefix(dstPath, internalUtil.AddSlash(destPath)) {
+			fi, err := os.Lstat(dstPath)
+			if err == nil && !fi.Mode().IsRegular() {
+				return -1, fmt.Errorf("Block volume file %q isn't a regular file", dstPath)
+			}
 		}
 
-		imgInfo := struct {
-			Format      string `json:"format"`
-			VirtualSize int64  `json:"virtual-size"`
-		}{}
-
-		err = json.Unmarshal([]byte(imgJSON), &imgInfo)
+		virtualSize, err := ImageVirtualSize(sysOS, imgPath)
 		if err != nil {
-			return -1, fmt.Errorf("Failed unmarshalling image info %q: %w (%q)", imgPath, err, imgJSON)
-		}
-
-		// Belt and braces qcow2 check.
-		if imgInfo.Format != "qcow2" {
-			return -1, fmt.Errorf("Unexpected image format %q", imgInfo.Format)
+			return -1, err
 		}
 
 		// Check whether image is allowed to be unpacked into pool volume. Create a partial image volume
 		// struct and then use it to check that target volume size can be set as needed.
 		imgVolConfig := map[string]string{
-			"volatile.rootfs.size": fmt.Sprintf("%d", imgInfo.VirtualSize),
+			"volatile.rootfs.size": fmt.Sprintf("%d", virtualSize),
 		}
 
 		imgVol := drivers.NewVolume(nil, "", drivers.VolumeTypeImage, drivers.ContentTypeBlock, "", imgVolConfig, nil)
@@ -686,7 +821,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 			// If the target volume's size is smaller than the image unpack size, then we need to
 			// increase the target volume's size.
-			if volSizeBytes < imgInfo.VirtualSize {
+			if volSizeBytes < virtualSize {
 				l.Debug("Increasing volume size", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath, "oldSize": volSizeBytes, "newSize": newVolSize, "allowUnsafeResize": allowUnsafeResize})
 				err = vol.SetQuota(newVolSize, allowUnsafeResize, nil)
 				if err != nil {
@@ -695,10 +830,48 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			}
 		}
 
+		if targetFormat == drivers.BlockVolumeTypeQcow2 {
+			l.Debug("Writing qcow2 image to disk", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath})
+
+			// Attempt to deref all paths.
+			imgFullPath, err := filepath.EvalSymlinks(imgPath)
+			if err == nil {
+				imgPath = imgFullPath
+			}
+
+			if dstPath != "" {
+				dstFullPath, err := filepath.EvalSymlinks(dstPath)
+				if err == nil {
+					dstPath = dstFullPath
+				}
+			}
+
+			from, err := os.OpenFile(imgPath, unix.O_RDONLY, 0)
+			if err != nil {
+				return -1, err
+			}
+
+			defer logger.WarnOnError(from.Close, "Failed to close source file")
+
+			to, err := os.OpenFile(dstPath, unix.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0)
+			if err != nil {
+				return -1, err
+			}
+
+			defer logger.WarnOnError(to.Close, "Failed to close destination file")
+
+			_, err = util.SafeCopy(to, from)
+			if err != nil {
+				return -1, err
+			}
+
+			return virtualSize, nil
+		}
+
 		// Convert the qcow2 format to a raw block device.
 		l.Debug("Converting qcow2 image to raw disk", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath})
 
-		cmd = []string{
+		cmd := []string{
 			"nice", "-n19", // Run with low priority to reduce CPU impact on other processes.
 			"qemu-img", "convert", "-p", "-f", "qcow2", "-O", "raw", "-t", "writeback",
 		}
@@ -734,7 +907,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, fmt.Errorf("Failed converting image to raw at %q: %w", dstPath, err)
 		}
 
-		return imgInfo.VirtualSize, nil
+		return virtualSize, nil
 	}
 
 	var imgSize int64
@@ -747,6 +920,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 
 		// Convert the qcow2 format to a raw block device.
+		err = checkBlockImage(imageRootfsFile)
+		if err != nil {
+			return -1, err
+		}
+
 		imgSize, err = convertBlockImage(vol, imageRootfsFile, destBlockFile, tracker)
 		if err != nil {
 			return -1, err
@@ -758,7 +936,24 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, err
 		}
 
-		defer func() { _ = os.RemoveAll(tempDir) }()
+		defer logger.WarnOnError(func() error { return os.RemoveAll(tempDir) }, "Failed to remove temporary directory")
+
+		// Only the compressed image was held to the project's budget, bound what gets unpacked.
+		if vol.ExpandedConfig("size") != "" {
+			sizeBytes, err := units.ParseByteSizeString(vol.ExpandedConfig("size"))
+			if err != nil {
+				return -1, err
+			}
+
+			contentSize, err := tarballContentSize(imageFile, tempDir, sizeBytes+(4*1024*1024))
+			if err != nil {
+				return -1, err
+			}
+
+			if sizeBytes > 0 && contentSize > sizeBytes+(4*1024*1024) {
+				return -1, fmt.Errorf("Image content size (%d) exceeds the volume size (%d)", contentSize, sizeBytes)
+			}
+		}
 
 		// Unpack the whole image.
 		err = archive.Unpack(imageFile, tempDir, vol.IsBlockBacked(), maxMemory, tracker)
@@ -769,6 +964,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		imgPath := filepath.Join(tempDir, "rootfs.img")
 
 		// Convert the qcow2 format to a raw block device.
+		err = checkBlockImage(imgPath)
+		if err != nil {
+			return -1, err
+		}
+
 		imgSize, err = convertBlockImage(vol, imgPath, destBlockFile, tracker)
 		if err != nil {
 			return -1, err
@@ -804,7 +1004,7 @@ func InstanceContentType(inst instance.ConfigReader) drivers.ContentType {
 // VolumeUsedByProfileDevices finds profiles using a volume and passes them to profileFunc for evaluation.
 // The profileFunc is provided with a profile config, project config and a list of device names that are using
 // the volume.
-func VolumeUsedByProfileDevices(s *state.State, poolName string, projectName string, vol *api.StorageVolume, profileFunc func(profileID int64, profile api.Profile, project api.Project, usedByDevices []string) error) error {
+func VolumeUsedByProfileDevices(s *state.State, poolName string, projectName string, vol *api.StorageVolume, profileFunc func(profileID int64, profile api.Profile, p api.Project, usedByDevices []string) error) error {
 	// Convert the volume type name to our internal integer representation.
 	volumeType, err := VolumeTypeNameToDBType(vol.Type)
 	if err != nil {
@@ -917,7 +1117,7 @@ func VolumeUsedByProfileDevices(s *state.State, poolName string, projectName str
 // is returned immediately. The instanceFunc is executed during a DB transaction, so DB queries are not permitted.
 // The instanceFunc is provided with a instance config, project config, instance's profiles and a list of device
 // names that are using the volume.
-func VolumeUsedByInstanceDevices(s *state.State, poolName string, projectName string, vol *api.StorageVolume, expandDevices bool, instanceFunc func(inst db.InstanceArgs, project api.Project, usedByDevices []string) error) error {
+func VolumeUsedByInstanceDevices(s *state.State, poolName string, projectName string, vol *api.StorageVolume, expandDevices bool, instanceFunc func(inst db.InstanceArgs, p api.Project, usedByDevices []string) error) error {
 	// Convert the volume type name to our internal integer representation.
 	volumeType, err := VolumeTypeNameToDBType(vol.Type)
 	if err != nil {
@@ -995,7 +1195,7 @@ func VolumeUsedByExclusiveRemoteInstancesWithProfiles(s *state.State, poolName s
 	// Always return nil if the storage driver supports mounting volumes
 	// on multiple nodes at once and we're not dealing with a filesystem volume
 	// on top of a block device.
-	if info.VolumeMultiNode && !(info.BlockBacking && vol.ContentType == "filesystem") {
+	if info.VolumeMultiNode && (!info.BlockBacking || vol.ContentType != "filesystem") {
 		return nil, nil
 	}
 
@@ -1016,31 +1216,26 @@ func VolumeUsedByExclusiveRemoteInstancesWithProfiles(s *state.State, poolName s
 	return remoteInstance, nil
 }
 
-// VolumeUsedByDaemon indicates whether the volume is used by daemon storage.
-func VolumeUsedByDaemon(s *state.State, poolName string, volumeName string) (bool, error) {
-	var storageBackups string
-	var storageImages string
+// VolumeUsedByDaemon indicates whether the volume is used by daemon storage, by returning a
+// configuration fragment.
+func VolumeUsedByDaemon(s *state.State, poolName string, volumeName string) (string, error) {
+	daemonVolumes := make(map[string]string, 3)
 	err := s.DB.Node.Transaction(context.TODO(), func(ctx context.Context, tx *db.NodeTx) error {
 		nodeConfig, err := node.ConfigLoad(ctx, tx)
 		if err != nil {
 			return err
 		}
 
-		storageBackups = nodeConfig.StorageBackupsVolume()
-		storageImages = nodeConfig.StorageImagesVolume()
-
+		daemonVolumes[nodeConfig.StorageBackupsVolume()] = "storage.backups_volume"
+		daemonVolumes[nodeConfig.StorageImagesVolume()] = "storage.images_volume"
+		daemonVolumes[nodeConfig.StorageLogsVolume()] = "storage.logs_volume"
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return "", err
 	}
 
-	fullName := fmt.Sprintf("%s/%s", poolName, volumeName)
-	if storageBackups == fullName || storageImages == fullName {
-		return true, nil
-	}
-
-	return false, nil
+	return daemonVolumes[fmt.Sprintf("%s/%s", poolName, volumeName)], nil
 }
 
 // FallbackMigrationType returns the fallback migration transport to use based on volume content type.
@@ -1094,13 +1289,25 @@ func InstanceDiskBlockSize(pool Pool, inst instance.Instance, op *operations.Ope
 		return -1, err
 	}
 
-	defer func() { _ = InstanceUnmount(pool, inst, op) }()
+	defer logger.WarnOnError(func() error { return InstanceUnmount(pool, inst, op) }, "Failed to unmount instance")
 
 	if mountInfo.DiskPath == "" {
 		return -1, errors.New("No disk path available from mount")
 	}
 
-	blockDiskSize, err := drivers.BlockDiskSizeBytes(mountInfo.DiskPath)
+	volType, err := InstanceTypeToVolumeType(inst.Type())
+	if err != nil {
+		return -1, err
+	}
+
+	dbVol, err := VolumeDBGet(pool, inst.Project().Name, inst.Name(), volType)
+	if err != nil {
+		return -1, err
+	}
+
+	vol := pool.GetVolume(volType, InstanceContentType(inst), project.Instance(inst.Project().Name, inst.Name()), dbVol.Config)
+
+	blockDiskSize, err := drivers.VolumeBlockSizeBytes(vol, mountInfo.DiskPath)
 	if err != nil {
 		return -1, fmt.Errorf("Error getting block disk size %q: %w", mountInfo.DiskPath, err)
 	}
@@ -1142,6 +1349,7 @@ func CompareSnapshots(sourceSnapshots []ComparableSnapshot, targetSnapshots []Co
 	// Find the latest creation date among target snapshots.
 	var latestTargetSnapshotTime time.Time
 
+	// Creation dates are compared at second precision, which is all the migration protocol carries.
 	// If target snapshot doesn't exist in source, or its creation date or ID differ,
 	// then mark it for deletion on target.
 	for targetSnapIndex := range targetSnapshots {
@@ -1149,7 +1357,7 @@ func CompareSnapshots(sourceSnapshots []ComparableSnapshot, targetSnapshots []Co
 		targetSnapshotsByName[targetSnapshots[targetSnapIndex].Name] = &targetSnapshots[targetSnapIndex]
 
 		sourceSnap, sourceSnapExists := sourceSnapshotsByName[targetSnapshots[targetSnapIndex].Name]
-		if !sourceSnapExists || !sourceSnap.CreationDate.Equal(targetSnapshots[targetSnapIndex].CreationDate) || sourceSnap.ID != targetSnapshots[targetSnapIndex].ID {
+		if !sourceSnapExists || sourceSnap.CreationDate.Unix() != targetSnapshots[targetSnapIndex].CreationDate.Unix() || sourceSnap.ID != targetSnapshots[targetSnapIndex].ID {
 			deleteFromTarget = append(deleteFromTarget, targetSnapIndex)
 		} else if targetSnapshots[targetSnapIndex].CreationDate.After(latestTargetSnapshotTime) {
 			latestTargetSnapshotTime = targetSnapshots[targetSnapIndex].CreationDate
@@ -1160,7 +1368,7 @@ func CompareSnapshots(sourceSnapshots []ComparableSnapshot, targetSnapshots []Co
 	// then mark it for syncing to target.
 	for sourceSnapIndex := range sourceSnapshots {
 		targetSnap, targetSnapExists := targetSnapshotsByName[sourceSnapshots[sourceSnapIndex].Name]
-		if (!targetSnapExists && (!excludeOlder || sourceSnapshots[sourceSnapIndex].CreationDate.After(latestTargetSnapshotTime))) || (targetSnapExists && (!targetSnap.CreationDate.Equal(sourceSnapshots[sourceSnapIndex].CreationDate) || targetSnap.ID != sourceSnapshots[sourceSnapIndex].ID)) {
+		if (!targetSnapExists && (!excludeOlder || sourceSnapshots[sourceSnapIndex].CreationDate.After(latestTargetSnapshotTime))) || (targetSnapExists && (targetSnap.CreationDate.Unix() != sourceSnapshots[sourceSnapIndex].CreationDate.Unix() || targetSnap.ID != sourceSnapshots[sourceSnapIndex].ID)) {
 			syncFromSource = append(syncFromSource, sourceSnapIndex)
 		}
 	}
@@ -1184,8 +1392,24 @@ func CalculateVolumeSnapshotSize(projectName string, pool Pool, contentType driv
 		fullSnapVolName = project.Instance(projectName, snapVolumeName)
 	}
 
-	snapVol := pool.GetVolume(volumeType, contentType, fullSnapVolName, nil)
-	err := snapVol.MountTask(func(mountPath string, op *operations.Operation) error {
+	dbSnapVol, err := VolumeDBGet(pool, projectName, snapVolumeName, volumeType)
+	if err != nil {
+		return 0, err
+	}
+
+	snapVol := pool.GetVolume(volumeType, contentType, fullSnapVolName, dbSnapVol.Config)
+
+	// Ask the driver first as mounting a snapshot can be slow.
+	volSize, err = pool.Driver().GetVolumeDiskSize(snapVol)
+	if err == nil {
+		return volSize, nil
+	}
+
+	if !errors.Is(err, drivers.ErrNotSupported) {
+		return 0, err
+	}
+
+	err = snapVol.MountTask(func(mountPath string, op *operations.Operation) error {
 		poolBackend, ok := pool.(*backend)
 		if !ok {
 			return errors.New("Pool is not a backend")
@@ -1196,7 +1420,7 @@ func CalculateVolumeSnapshotSize(projectName string, pool Pool, contentType driv
 			return err
 		}
 
-		volSize, err = drivers.BlockDiskSizeBytes(volDiskPath)
+		volSize, err = drivers.VolumeBlockSizeBytes(snapVol, volDiskPath)
 		if err != nil {
 			return err
 		}
@@ -1226,4 +1450,537 @@ func VolumeSnapshotsToMigrationSnapshots(snapshots []*api.StorageVolumeSnapshot,
 	}
 
 	return migrationSnapshots, nil
+}
+
+// ProjectVolume returns a project scoped volume identifier.
+// It applies the appropriate '<project>_' prefix based on the volume type.
+func ProjectVolume(projectName string, volName string, volType drivers.VolumeType) string {
+	if volType == drivers.VolumeTypeContainer || volType == drivers.VolumeTypeVM {
+		return project.Instance(projectName, volName)
+	}
+
+	return project.StorageVolume(projectName, volName)
+}
+
+// DisallowedStorageConfigForCreation returns a list of keys that cannot be specified
+// during pool creation.
+func DisallowedStorageConfigForCreation(driverName string) []string {
+	if driverName == "lvmcluster" {
+		return []string{"size"}
+	}
+
+	return []string{}
+}
+
+// ClusterWideStorageConfig returns a list of keys that are cluster wide.
+func ClusterWideStorageConfig(driverName string) []string {
+	if driverName == "lvmcluster" {
+		return []string{"size"}
+	}
+
+	return []string{}
+}
+
+// GenerateDependentVolumesOffer creates an offer header containing
+// all information required for dependent volume migration.
+func GenerateDependentVolumesOffer(s *state.State, config *backupConfig.Config, srcDevices map[string]map[string]string, projectName string, snapshots bool, devices api.DevicesMap, skipDisks []string, clusterMove bool) ([]*migration.DependentVolume, error) {
+	result := make([]*migration.DependentVolume, 0, len(config.DependentVolumes))
+	if len(config.DependentVolumes) == 0 {
+		return result, nil
+	}
+
+	storageProjectName, err := project.StorageVolumeProject(s.DB.Cluster, projectName, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return nil, err
+	}
+
+	// The config of a snapshot has no instance section, use the source devices instead.
+	devicesMap := DevicesMapFromBackupConfig(config)
+	if config.Container == nil {
+		devicesMap = DevicesMapFromDevices(srcDevices)
+	}
+
+	for _, volConfig := range config.DependentVolumes {
+		poolName := volConfig.Pool.Name
+		contentType := volConfig.Volume.ContentType
+		volName := volConfig.Volume.Name
+
+		pool, err := LoadByName(s, poolName)
+		if err != nil {
+			return nil, fmt.Errorf("Failed loading pool: %w", err)
+		}
+
+		deviceName := DeviceByPoolAndVolume(devicesMap, poolName, volName)
+		if deviceName == "" {
+			return nil, fmt.Errorf("Device for volume %s/%s not found", poolName, volName)
+		}
+
+		if slices.Contains(skipDisks, deviceName) {
+			continue
+		}
+
+		shouldMigrate, err := ShouldMigrateDependentVolume(s, poolName, volName, devices[deviceName], clusterMove)
+		if err != nil {
+			return nil, err
+		}
+
+		if !shouldMigrate {
+			continue
+		}
+
+		volStorageName := project.StorageVolume(storageProjectName, volName)
+		vol := pool.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(contentType), volStorageName, volConfig.Volume.Config)
+
+		// The volume changes pool when the device override points it elsewhere.
+		storageMove := devices[deviceName]["pool"] != "" && devices[deviceName]["pool"] != poolName
+
+		poolMigrationTypes := pool.MigrationTypes(drivers.ContentType(contentType), false, snapshots, clusterMove, storageMove)
+		if len(poolMigrationTypes) == 0 {
+			return nil, fmt.Errorf("No migration types available")
+		}
+
+		header := localMigration.TypesToHeader(poolMigrationTypes...)
+
+		var volSize int64
+
+		if drivers.ContentType(contentType) == drivers.ContentTypeBlock {
+			err = vol.MountTask(func(mountPath string, op *operations.Operation) error {
+				volDiskPath, err := pool.Driver().GetVolumeDiskPath(vol)
+				if err != nil {
+					return err
+				}
+
+				volSize, err = drivers.VolumeBlockSizeBytes(vol, volDiskPath)
+				if err != nil {
+					return err
+				}
+
+				return nil
+			}, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		dependentVolume := localMigration.DependentVolumeFromHeader(header, volName, poolName, contentType, volSize, deviceName)
+		dependentVolume.Snapshots = make([]*migration.Snapshot, 0, len(volConfig.VolumeSnapshots))
+
+		for _, volSnap := range volConfig.VolumeSnapshots {
+			// Set size for snapshot volume
+			snapSize, err := CalculateVolumeSnapshotSize(storageProjectName, pool, drivers.ContentType(contentType), drivers.VolumeTypeCustom, volName, volSnap.Name)
+			if err != nil {
+				return nil, err
+			}
+
+			volSnap.Config["size"] = fmt.Sprintf("%d", snapSize)
+			dependentVolume.Snapshots = append(dependentVolume.Snapshots, localMigration.VolumeSnapshotToProtobuf(volSnap))
+		}
+
+		result = append(result, dependentVolume)
+	}
+
+	return result, nil
+}
+
+// ForEachFollowingDisk executes the given function for each disk of a VM whose independent volume on
+// local storage follows the instance when it moves to another cluster member.
+func ForEachFollowingDisk(s *state.State, inst instance.Instance, diskAction func(dev deviceConfig.DeviceNamed, pool Pool, dbVol *db.StorageVolume) error) error {
+	if inst.Type() != instancetype.VM {
+		return nil
+	}
+
+	storageProjectName, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	for _, dev := range inst.ExpandedDevices().Sorted() {
+		if dev.Config["type"] != "disk" || util.IsTrue(dev.Config["dependent"]) || dev.Config["path"] == "/" || dev.Config["pool"] == "" || dev.Config["source"] == "" {
+			continue
+		}
+
+		pool, err := LoadByName(s, dev.Config["pool"])
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		// Volumes on shared storage remain reachable from every member.
+		if pool.Driver().Info().Remote {
+			continue
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		dbVol, err := VolumeDBGet(pool, storageProjectName, volName, drivers.VolumeTypeCustom)
+		if err != nil {
+			if response.IsNotFoundError(err) {
+				continue
+			}
+
+			return fmt.Errorf("Failed loading custom volume for device %q: %w", dev.Name, err)
+		}
+
+		if util.IsFalseOrEmpty(dbVol.Config["migration.follow_instance"]) {
+			continue
+		}
+
+		err = diskAction(dev, pool, dbVol)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// GenerateFollowingVolumesBackupConfig returns the backup config of the volumes following the instance
+// to another cluster member, so they can be migrated alongside its dependent volumes.
+func GenerateFollowingVolumesBackupConfig(s *state.State, inst instance.Instance, snapshots bool, op *operations.Operation) ([]*backupConfig.Config, error) {
+	storageProjectName, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return nil, err
+	}
+
+	result := []*backupConfig.Config{}
+	err = ForEachFollowingDisk(s, inst, func(dev deviceConfig.DeviceNamed, pool Pool, dbVol *db.StorageVolume) error {
+		// Moving the volume would break any other instance using it.
+		err := VolumeUsedByInstanceDevices(s, pool.Name(), storageProjectName, &dbVol.StorageVolume, true, func(dbInst db.InstanceArgs, p api.Project, usedByDevices []string) error {
+			if dbInst.Project == inst.Project().Name && dbInst.Name == inst.Name() {
+				return nil
+			}
+
+			return fmt.Errorf("Volume of device %q can't follow the instance as it's also used by instance %q in project %q", dev.Name, dbInst.Name, dbInst.Project)
+		})
+		if err != nil {
+			return err
+		}
+
+		volConfig, err := pool.GenerateCustomVolumeBackupConfig(storageProjectName, dbVol.Name, snapshots, op)
+		if err != nil {
+			return err
+		}
+
+		poolAPI := pool.ToAPI()
+		volConfig.Pool = &poolAPI
+		result = append(result, volConfig)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+// GenerateMigrationVolumesOffer creates the dependent volumes offer of an instance migration, adding the
+// volumes following the instance on a cluster move, and reduces the config to the offered volumes.
+func GenerateMigrationVolumesOffer(s *state.State, inst instance.Instance, config *backupConfig.Config, snapshots bool, devices api.DevicesMap, skipDisks []string, clusterMove bool, op *operations.Operation) ([]*migration.DependentVolume, error) {
+	if clusterMove {
+		followingVolumes, err := GenerateFollowingVolumesBackupConfig(s, inst, snapshots, op)
+		if err != nil {
+			return nil, fmt.Errorf("Failed generating following volumes migration config: %w", err)
+		}
+
+		config.DependentVolumes = append(config.DependentVolumes, followingVolumes...)
+	}
+
+	offer, err := GenerateDependentVolumesOffer(s, config, inst.ExpandedDevices().CloneNative(), inst.Project().Name, snapshots, devices, skipDisks, clusterMove)
+	if err != nil {
+		return nil, err
+	}
+
+	// The target matches the volume configs to the offer by position, so only send the offered ones.
+	offeredVolumes := make([]*backupConfig.Config, 0, len(offer))
+	for _, volConfig := range config.DependentVolumes {
+		for _, vol := range offer {
+			if vol.GetPool() == volConfig.Pool.Name && vol.GetName() == volConfig.Volume.Name {
+				offeredVolumes = append(offeredVolumes, volConfig)
+				break
+			}
+		}
+	}
+
+	config.DependentVolumes = offeredVolumes
+
+	return offer, nil
+}
+
+// DependentVolumeWithType represents a volume and its supported migration types.
+type DependentVolumeWithType struct {
+	Volume      *migration.DependentVolume
+	VolumeTypes []localMigration.Type
+}
+
+// ValidateDependentVolumesAgainstOffer rejects a migration response whose dependent volumes don't
+// match the ones the source offered, so a malicious target can't redefine their identity.
+func ValidateDependentVolumesAgainstOffer(offer []*migration.DependentVolume, resp []*migration.DependentVolume) error {
+	offered := make(map[string]*migration.DependentVolume, len(offer))
+	for _, vol := range offer {
+		offered[vol.GetDeviceName()] = vol
+	}
+
+	for _, vol := range resp {
+		match, ok := offered[vol.GetDeviceName()]
+		if !ok {
+			return fmt.Errorf("Dependent volume %q was not offered", vol.GetDeviceName())
+		}
+
+		if vol.GetName() != match.GetName() || vol.GetPool() != match.GetPool() || vol.GetContentType() != match.GetContentType() {
+			return fmt.Errorf("Dependent volume %q doesn't match the offer", vol.GetDeviceName())
+		}
+	}
+
+	return nil
+}
+
+// DependentVolumesMatchMigrationType returns the transport type matching the header's dependent volumes.
+func DependentVolumesMatchMigrationType(s *state.State, header *migration.MigrationHeader, snapshots bool, overrides api.DevicesMap, source bool, clusterMove bool) ([]DependentVolumeWithType, error) {
+	dependentVolumes := []DependentVolumeWithType{}
+	for _, vol := range header.DependentVolumes {
+		contentType := drivers.ContentType(vol.GetContentType())
+		poolName := vol.GetPool()
+		storageMove := false
+
+		if overrides != nil && overrides[vol.GetDeviceName()] != nil {
+			newPoolName, ok := overrides[vol.GetDeviceName()]["pool"]
+			if ok {
+				storageMove = newPoolName != poolName
+				poolName = newPoolName
+			}
+		}
+
+		pool, err := LoadByName(s, poolName)
+		if err != nil {
+			return nil, fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		poolMigrationTypes := pool.MigrationTypes(drivers.ContentType(contentType), false, snapshots, clusterMove, storageMove)
+		if len(poolMigrationTypes) == 0 {
+			return nil, errors.New("No migration types available")
+		}
+
+		// Older targets echo the offered block features back, only trust them from targets reporting their own.
+		if source && header.BlockFeatures == nil {
+			vol.BlockFeatures = nil
+		}
+
+		migrationTypes, err := localMigration.MatchTypes(localMigration.HeaderFromDependentVolume(vol), FallbackMigrationType(contentType), poolMigrationTypes)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to negotiate migration type: %w", err)
+		}
+
+		// Build a fresh header on the target rather than echoing the offered one back.
+		if !source {
+			respVol := localMigration.DependentVolumeFromHeader(localMigration.TypesToHeader(migrationTypes...), *vol.Name, *vol.Pool, *vol.ContentType, vol.GetVolumeSize(), vol.GetDeviceName())
+			respVol.Snapshots = vol.Snapshots
+			vol = respVol
+		}
+
+		dependentVolumes = append(dependentVolumes, DependentVolumeWithType{Volume: vol, VolumeTypes: migrationTypes})
+	}
+
+	return dependentVolumes, nil
+}
+
+// ShouldMigrateDependentVolume returns true if the dependent volume
+// needs to be migrated for this instance. Returns false if migration
+// can be skipped (e.g., on shared storage within the same cluster).
+func ShouldMigrateDependentVolume(s *state.State, poolName string, volumeName string, overrides map[string]string, clusterMove bool) (bool, error) {
+	if overrides != nil {
+		overrideVolName, _ := internalInstance.SplitVolumeSource(overrides["source"])
+		if (overrides["source"] != "" && volumeName != overrideVolName) || (overrides["pool"] != "" && poolName != overrides["pool"]) {
+			return true, nil
+		}
+	}
+
+	diskPool, err := LoadByName(s, poolName)
+	if err != nil {
+		return false, fmt.Errorf("Failed loading storage pool: %w", err)
+	}
+
+	if diskPool.Driver().Info().Remote && clusterMove {
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// DeleteDependentVolumes deletes the dependent volumes created by a migration, ignoring errors.
+func DeleteDependentVolumes(s *state.State, projectName string, volumes []localMigration.DependentVolumeArgs) {
+	for _, vol := range volumes {
+		diskPool, err := LoadByName(s, vol.Pool)
+		if err != nil {
+			continue
+		}
+
+		_ = diskPool.DeleteCustomVolume(projectName, vol.Name, nil)
+	}
+}
+
+// InstanceByVolumeName returns the instance associated with the given volume name.
+func InstanceByVolumeName(s *state.State, poolName string, projectName string, volumeName string, volumeDBType int) (instance.Instance, string, error) {
+	if volumeDBType == db.StoragePoolVolumeTypeVM {
+		inst, err := instance.LoadByProjectAndName(s, projectName, volumeName)
+		if err != nil {
+			return nil, "", err
+		}
+
+		instanceDeviceName, _, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+		if err != nil {
+			return nil, "", err
+		}
+
+		return inst, instanceDeviceName, nil
+	}
+
+	var instanceArgs *db.InstanceArgs
+	var instanceDeviceName string
+
+	pool, err := LoadByName(s, poolName)
+	if err != nil {
+		return nil, "", err
+	}
+
+	volumeType, err := VolumeDBTypeToType(volumeDBType)
+	if err != nil {
+		return nil, "", err
+	}
+
+	// Get the volume.
+	dbVol, err := VolumeDBGet(pool, projectName, volumeName, volumeType)
+	if err != nil {
+		return nil, "", err
+	}
+
+	// Track down the instance.
+	err = VolumeUsedByInstanceDevices(s, pool.Name(), projectName, &dbVol.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
+		if dbInst.Type != instancetype.VM {
+			return fmt.Errorf("Volume is attached to a container")
+		}
+
+		if instanceArgs != nil && instanceArgs.Name != dbInst.Name {
+			return fmt.Errorf("Volume is attached to multiple instances")
+		}
+
+		instanceArgs = &dbInst
+		instanceDeviceName = usedByDevices[0]
+
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	if instanceArgs == nil {
+		return nil, "", ErrVolumeNotAttachedToRunningInstance
+	}
+
+	// Load the instance.
+	inst, err := instance.LoadByProjectAndName(s, instanceArgs.Project, instanceArgs.Name)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return inst, instanceDeviceName, nil
+}
+
+// DeviceByPoolAndVolume returns a device from the devices map for the given pool and volume name.
+func DeviceByPoolAndVolume(deviceMap map[string]map[string]string, poolName string, volumeName string) string {
+	inner, ok := deviceMap[poolName]
+	if !ok {
+		return ""
+	}
+
+	v, ok := inner[volumeName]
+	if !ok {
+		return ""
+	}
+
+	return v
+}
+
+// DevicesMapFromBackupConfig builds a map of instance devices indexed by pool and volume name.
+func DevicesMapFromBackupConfig(config *backupConfig.Config) map[string]map[string]string {
+	if config.Container == nil {
+		return map[string]map[string]string{}
+	}
+
+	return DevicesMapFromDevices(config.Container.ExpandedDevices)
+}
+
+// DevicesMapFromDevices builds a map of the given devices indexed by pool and volume name.
+func DevicesMapFromDevices(devices map[string]map[string]string) map[string]map[string]string {
+	devicesMap := map[string]map[string]string{}
+	for devName, dev := range devices {
+		_, hasPool := devicesMap[dev["pool"]]
+		if !hasPool {
+			devicesMap[dev["pool"]] = map[string]string{}
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
+		devicesMap[dev["pool"]][volName] = devName
+	}
+
+	return devicesMap
+}
+
+// nbdOperationLock acquires a lock for NBD operations on an instance and
+// returns an unlock function.
+func nbdOperationLock(projectName string, instanceName string) (locking.UnlockFunc, error) {
+	l := logger.AddContext(logger.Ctx{"project": projectName, "instance": instanceName})
+	l.Debug("Acquiring NBD lock for instance")
+	defer l.Debug("NBD lock acquired for instance")
+
+	unlock, _ := locking.TryLock(fmt.Sprintf("NBDInstanceOperation_%s", project.Instance(projectName, instanceName)))
+	if unlock == nil {
+		return nil, fmt.Errorf("NBD operation for instance %s already in progress", instanceName)
+	}
+
+	return unlock, nil
+}
+
+// UnmountStaleSnapshots unmounts snapshot mount paths left behind on the pool, typically by an
+// operation interrupted by a daemon restart. It must only run while no snapshot can be in use.
+func UnmountStaleSnapshots(pool Pool) error {
+	for _, volType := range pool.Driver().Info().VolumeTypes {
+		snapshotsDir := drivers.GetVolumeTypeSnapshotsDir(pool.Name(), volType)
+
+		volumes, err := os.ReadDir(snapshotsDir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+
+			return err
+		}
+
+		for _, volume := range volumes {
+			volumeDir := filepath.Join(snapshotsDir, volume.Name())
+
+			snapshots, err := os.ReadDir(volumeDir)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+
+				return err
+			}
+
+			for _, snapshot := range snapshots {
+				mountPath := filepath.Join(volumeDir, snapshot.Name())
+				if !linux.IsMountPoint(mountPath) {
+					continue
+				}
+
+				err = drivers.TryUnmount(mountPath, 0)
+				if err != nil {
+					return err
+				}
+
+				logger.Warn("Unmounted stale snapshot", logger.Ctx{"pool": pool.Name(), "path": mountPath})
+			}
+		}
+	}
+
+	return nil
 }

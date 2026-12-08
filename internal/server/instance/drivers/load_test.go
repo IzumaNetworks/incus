@@ -6,14 +6,14 @@ import (
 	"strings"
 	"testing"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 // stubInstance is a minimal instance driver used to exercise the registry.
@@ -58,7 +58,7 @@ func (d *stubDriver) entry() instanceDriver {
 			d.loads++
 			return &stubInstance{name: args.Name, info: d.info(), config: args.Config}, nil
 		},
-		create: func(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (instance.Instance, revert.Hook, error) {
+		create: func(s *state.State, args db.InstanceArgs, p api.Project, partialDeviceValidation bool, op *operations.Operation) (instance.Instance, revert.Hook, error) {
 			d.creates++
 			return &stubInstance{name: args.Name, info: d.info(), config: args.Config}, func() {}, nil
 		},
@@ -97,7 +97,7 @@ func TestDriverRegistryThird(t *testing.T) {
 
 	args := db.InstanceArgs{Name: "v1", Type: instancetype.VM, Config: map[string]string{internalInstance.VMDriverConfigKey: "stubvmm"}}
 
-	inst, _, err := instance.Create(nil, args, api.Project{Name: "default"}, nil)
+	inst, _, err := instance.Create(nil, args, api.Project{Name: "default"}, false, nil)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestDriverRegistryDefault(t *testing.T) {
 		t.Fatalf("load legacy VM: %v", err)
 	}
 
-	_, _, err = instance.Create(nil, args, api.Project{Name: "default"}, nil)
+	_, _, err = instance.Create(nil, args, api.Project{Name: "default"}, false, nil)
 	if err != nil {
 		t.Fatalf("create VM: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestDriverRegistryUnknown(t *testing.T) {
 	for driver, want := range map[string]string{"nosuchvmm": `Unknown instance driver "nosuchvmm"`, "lxc": `Instance driver "lxc" doesn't support instance type "virtual-machine"`} {
 		args := db.InstanceArgs{Name: "v-" + driver, Type: instancetype.VM, Config: map[string]string{internalInstance.VMDriverConfigKey: driver}}
 
-		_, _, err := instance.Create(nil, args, api.Project{Name: "default"}, nil)
+		_, _, err := instance.Create(nil, args, api.Project{Name: "default"}, false, nil)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("create with driver %q: got %v, want %q", driver, err, want)
 		}
@@ -249,7 +249,7 @@ func TestDriverRegistryUnknown(t *testing.T) {
 
 	// The create gate rejects the request before touching the database or storage (nil here).
 	s := &state.State{InstanceTypes: InstanceTypeStatuses(), InstanceDrivers: InstanceDriverStatuses()}
-	_, _, _, err := instance.CreateInternal(s, db.InstanceArgs{Name: "v3", Type: instancetype.VM, Config: map[string]string{internalInstance.VMDriverConfigKey: "nosuchvmm"}}, nil, false, false)
+	_, _, _, err := instance.CreateInternal(s, db.InstanceArgs{Name: "v3", Type: instancetype.VM, Config: map[string]string{internalInstance.VMDriverConfigKey: "nosuchvmm"}}, nil, false, false, false)
 	if err == nil || !strings.Contains(err.Error(), "nosuchvmm") {
 		t.Fatalf("create gate: got %v", err)
 	}
@@ -275,7 +275,7 @@ func TestDriverRegistryDefaultMissing(t *testing.T) {
 	s := &state.State{InstanceTypes: InstanceTypeStatuses(), InstanceDrivers: InstanceDriverStatuses()}
 
 	// A nil database makes any step past the gate panic, proving nothing is allocated.
-	_, _, _, err := instance.CreateInternal(s, db.InstanceArgs{Name: "v1", Type: instancetype.VM, Config: map[string]string{}}, nil, false, false)
+	_, _, _, err := instance.CreateInternal(s, db.InstanceArgs{Name: "v1", Type: instancetype.VM, Config: map[string]string{}}, nil, false, false, false)
 	if err == nil || !strings.Contains(err.Error(), `"qemu"`) {
 		t.Fatalf("create naming no driver: got %v, want an error naming qemu", err)
 	}

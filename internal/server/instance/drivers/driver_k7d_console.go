@@ -9,13 +9,13 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/termios"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 // k7d emulates the guest's serial port as output only: the kernel console lands in a buffer that
@@ -44,7 +44,7 @@ var k7dConsoles = struct {
 
 // Console returns the controller side of a terminal attached to a guest getty. Closing the
 // returned channel ends the guest session.
-func (d *k7d) Console(protocol string) (*os.File, chan error, error) {
+func (d *k7d) Console(protocol string) (*os.File, chan struct{}, error) {
 	switch protocol {
 	case instance.ConsoleTypeVGA:
 		return nil, nil, d.CheckCapability(instance.CapabilityConsoleVGA)
@@ -110,7 +110,7 @@ func (d *k7d) Console(protocol string) (*os.File, chan error, error) {
 	k7dConsoles.sessions[key] = session
 	k7dConsoles.Unlock()
 
-	chDisconnect := make(chan error, 1)
+	chDisconnect := make(chan struct{}, 1)
 	go d.consoleRun(key, session, bridge, chDisconnect)
 
 	d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceConsole.Event(d, logger.Ctx{"type": protocol}))
@@ -120,7 +120,7 @@ func (d *k7d) Console(protocol string) (*os.File, chan error, error) {
 
 // consoleRun forwards window size changes to the guest terminal and ends the guest session when
 // the console disconnects, or the console when the guest session ends.
-func (d *k7d) consoleRun(key string, session *k7dConsoleSession, bridge *os.File, chDisconnect chan error) {
+func (d *k7d) consoleRun(key string, session *k7dConsoleSession, bridge *os.File, chDisconnect chan struct{}) {
 	exited := make(chan struct{})
 	go func() {
 		_, _ = session.cmd.Wait()

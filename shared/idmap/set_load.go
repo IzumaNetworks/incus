@@ -11,7 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // ErrNoUserMap indicates that no entry could be found for the user.
@@ -40,6 +41,9 @@ func NewSetFromJSON(data string) (*Set, error) {
 
 	return ret, nil
 }
+
+// maxIDMapEntries bounds the entries accepted from a textual ID map.
+const maxIDMapEntries = 1024
 
 // NewSetFromIncusIDMap parses an Incus raw.idmap into a new idmap Set.
 func NewSetFromIncusIDMap(value string) (*Set, error) {
@@ -70,9 +74,14 @@ func NewSetFromIncusIDMap(value string) (*Set, error) {
 
 	ret := &Set{}
 
-	for _, line := range strings.Split(value, "\n") {
+	for line := range strings.SplitSeq(value, "\n") {
 		if line == "" {
 			continue
+		}
+
+		// Each entry is checked against all the others, keep the map small.
+		if len(ret.Entries) >= maxIDMapEntries {
+			return nil, fmt.Errorf("Too many ID map entries, at most %d are allowed", maxIDMapEntries)
 		}
 
 		entries := strings.Split(line, " ")
@@ -247,7 +256,7 @@ func getFromShadow(fname string, username string) ([][]int64, error) {
 		return nil, err
 	}
 
-	defer func() { _ = f.Close() }()
+	defer logger.WarnOnError(f.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -295,7 +304,7 @@ func getFromProc(fname string) ([][]int64, error) {
 		return nil, err
 	}
 
-	defer func() { _ = f.Close() }()
+	defer logger.WarnOnError(f.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {

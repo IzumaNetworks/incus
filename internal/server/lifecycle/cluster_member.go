@@ -1,8 +1,8 @@
 package lifecycle
 
 import (
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // ClusterMemberAction represents a lifecycle event action for cluster members.
@@ -13,6 +13,7 @@ const (
 	ClusterMemberAdded     = ClusterMemberAction(api.EventLifecycleClusterMemberAdded)
 	ClusterMemberEvacuated = ClusterMemberAction(api.EventLifecycleClusterMemberEvacuated)
 	ClusterMemberHealed    = ClusterMemberAction(api.EventLifecycleClusterMemberHealed)
+	ClusterMemberOffline   = ClusterMemberAction(api.EventLifecycleClusterMemberOffline)
 	ClusterMemberRemoved   = ClusterMemberAction(api.EventLifecycleClusterMemberRemoved)
 	ClusterMemberRenamed   = ClusterMemberAction(api.EventLifecycleClusterMemberRenamed)
 	ClusterMemberRestored  = ClusterMemberAction(api.EventLifecycleClusterMemberRestored)

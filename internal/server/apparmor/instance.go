@@ -8,24 +8,26 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	"github.com/lxc/incus/v6/internal/server/instance/drivers/edk2"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/project"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/sys"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/util"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/edk2"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/project"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Internal copy of the instance interface.
 type instance interface {
 	Project() api.Project
 	Name() string
+	ID() int
 	ExpandedConfig() map[string]string
+	ExpandedDevices() deviceConfig.Devices
 	Type() instancetype.Type
 	LogPath() string
 	RunPath() string
@@ -147,11 +149,11 @@ func instanceProfileGenerate(sysOS *sys.OS, inst instance, extraBinaries []strin
 // instanceProfile generates the AppArmor profile template from the given instance.
 func instanceProfile(sysOS *sys.OS, inst instance, extraBinaries []string) (string, error) {
 	// Prepare raw.apparmor.
-	rawContent := ""
+	var rawContent strings.Builder
 	rawApparmor, ok := inst.ExpandedConfig()["raw.apparmor"]
 	if ok {
-		for _, line := range strings.Split(strings.Trim(rawApparmor, "\n"), "\n") {
-			rawContent += fmt.Sprintf("  %s\n", line)
+		for line := range strings.SplitSeq(strings.Trim(rawApparmor, "\n"), "\n") {
+			fmt.Fprintf(&rawContent, "  %s\n", line)
 		}
 	}
 
@@ -177,20 +179,18 @@ func instanceProfile(sysOS *sys.OS, inst instance, extraBinaries []string) (stri
 	}
 
 	// Render the profile.
-	var sb *strings.Builder = &strings.Builder{}
+	sb := &strings.Builder{}
 	if inst.Type() == instancetype.Container {
 		err = lxcProfileTpl.Execute(sb, map[string]any{
 			"extra_binaries":   extraBinaries,
-			"feature_cgns":     sysOS.CGInfo.Namespacing,
-			"feature_cgroup2":  sysOS.CGInfo.Layout == cgroup.CgroupsUnified || sysOS.CGInfo.Layout == cgroup.CgroupsHybrid,
 			"feature_stacking": sysOS.AppArmorStacking && !sysOS.AppArmorStacked,
 			"feature_unix":     unixSupported,
 			"feature_userns":   usernsSupported,
-			"kernel_binfmt":    util.IsFalseOrEmpty(inst.ExpandedConfig()["security.privileged"]) && sysOS.UnprivBinfmt,
+			"kernel_binfmt":    util.IsFalseOrEmpty(inst.ExpandedConfig()["security.privileged"]),
 			"name":             InstanceProfileName(inst),
 			"namespace":        InstanceNamespaceName(inst),
 			"nesting":          util.IsTrue(inst.ExpandedConfig()["security.nesting"]),
-			"raw":              rawContent,
+			"raw":              rawContent.String(),
 			"unprivileged":     util.IsFalseOrEmpty(inst.ExpandedConfig()["security.privileged"]) || sysOS.RunningInUserNS,
 			"zfs_delegation":   !inst.IsPrivileged() && storageDrivers.ZFSSupportsDelegation() && util.PathExists("/dev/zfs"),
 		})
@@ -203,6 +203,14 @@ func instanceProfile(sysOS *sys.OS, inst instance, extraBinaries []string) (stri
 		if err != nil {
 			return "", err
 		}
+
+		// The metadata images live outside of the instance volume while running.
+		varPath, err := filepath.EvalSymlinks(internalUtil.VarPath())
+		if err != nil {
+			return "", err
+		}
+
+		imageMetadataPath := filepath.Join(varPath, "virtual-machines-bitmaps", project.Instance(inst.Project().Name, inst.Name()))
 
 		var edk2Paths []string
 
@@ -249,6 +257,12 @@ func instanceProfile(sysOS *sys.OS, inst instance, extraBinaries []string) (stri
 			execPath = execPathFull
 		}
 
+		logPath := inst.LogPath()
+		logPathFull, err := filepath.EvalSymlinks(logPath)
+		if err == nil {
+			logPath = logPathFull
+		}
+
 		// Extra (read-only) config paths.
 		extraConfig := []string{}
 		if util.PathExists("/etc/ceph") {
@@ -263,19 +277,40 @@ func instanceProfile(sysOS *sys.OS, inst instance, extraBinaries []string) (stri
 			}
 		}
 
+		// The kernel checks file descriptors handed to QEMU against its profile when the daemon is itself
+		// confined, so allow the custom volumes that disk devices are backed by.
+		customVolumesPath := ""
+		if sysOS.AppArmorStacked {
+			customVolumesPath = filepath.Join(varPath, "storage-pools", "*", "custom")
+		}
+
+		// Detect whether any GPU device uses virtio-gpu DRM native context, which
+		// needs the QEMU process to access the host DRM render nodes directly.
+		gpuNativeContext := false
+		for _, dev := range inst.ExpandedDevices() {
+			if dev["type"] == "gpu" && dev["gputype"] == "native-context" {
+				gpuNativeContext = true
+				break
+			}
+		}
+
 		err = qemuProfileTpl.Execute(sb, map[string]any{
-			"devicesPath":    inst.DevicesPath(),
-			"exePath":        execPath,
-			"extra_config":   extraConfig,
-			"extra_binaries": extraBinaries,
-			"libraryPath":    strings.Split(os.Getenv("LD_LIBRARY_PATH"), ":"),
-			"logPath":        inst.LogPath(),
-			"runPath":        inst.RunPath(),
-			"name":           InstanceProfileName(inst),
-			"path":           path,
-			"raw":            rawContent,
-			"edk2Paths":      edk2Paths,
-			"agentPath":      agentPath,
+			"customVolumesPath": customVolumesPath,
+			"devicesPath":       inst.DevicesPath(),
+			"gpuNativeContext":  gpuNativeContext,
+			"exePath":           execPath,
+			"extra_config":      extraConfig,
+			"extra_binaries":    extraBinaries,
+			"libraryPath":       libraryPaths(),
+			"logPath":           logPath,
+			"runPath":           inst.RunPath(),
+			"id":                inst.ID(),
+			"imageMetadataPath": imageMetadataPath,
+			"name":              InstanceProfileName(inst),
+			"path":              path,
+			"raw":               rawContent.String(),
+			"edk2Paths":         edk2Paths,
+			"agentPath":         agentPath,
 		})
 		if err != nil {
 			return "", err

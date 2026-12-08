@@ -5,8 +5,8 @@ import (
 	"net"
 	"sync"
 
-	"github.com/lxc/incus/v6/internal/server/util"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	"github.com/lxc/incus/v7/internal/server/util"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 // A variation of the standard tls.Listener that supports atomically swapping
@@ -41,8 +41,8 @@ func (l *networkListener) Accept() (net.Conn, error) {
 	return tls.Server(c, l.config), nil
 }
 
-func serverTLSConfig() (*tls.Config, error) {
-	certInfo, err := localtls.KeyPairAndCA(".", "agent", localtls.CertServer, false)
+func serverTLSConfig(secretsLocation string) (*tls.Config, error) {
+	certInfo, err := localtls.KeyPairAndCA(secretsLocation, "agent", localtls.CertServer, false)
 	if err != nil {
 		return nil, err
 	}

@@ -179,3 +179,7 @@ clean-fixtures:  ## Remove instances, profiles, projects, images and trust entri
 .PHONY: clean
 clean:  ## Remove the build guest's copy of the tree
 	@cd $(ROOT) && $(MAKEHELP) clean
+
+.PHONY: package-zabbly
+package-zabbly:  ## Package built Linux binaries for one exact Zabbly package version
+	@cd $(ROOT) && scripts/k7d-lab/package-zabbly.sh "$(BIN_DIR)" "$(ZABBLY_VERSION)" "$(DEB_OUTPUT)"

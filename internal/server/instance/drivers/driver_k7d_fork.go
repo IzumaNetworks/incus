@@ -15,21 +15,21 @@ import (
 
 	"github.com/google/uuid"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	k7dctl "github.com/lxc/incus/v6/internal/server/instance/drivers/k7d"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	k7dctl "github.com/lxc/incus/v7/internal/server/instance/drivers/k7d"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Fork stages recorded in a pending fork record.
@@ -200,7 +200,7 @@ func k7dReconcileFork(s *state.State, client *k7dctl.Client, rec *k7dForkRecord)
 		return err
 	}
 
-	return child.delete(true)
+	return child.delete(true, true)
 }
 
 // k7dForkDirs returns the names of k7d's per-fork disk directories in a volume.
@@ -415,7 +415,7 @@ func (d *k7d) Fork(ctx context.Context, childName string, op *operations.Operati
 		Profiles:     d.profiles,
 	}
 
-	childInst, instOp, cleanup, err := instance.CreateInternal(d.state, args, op, true, true)
+	childInst, instOp, cleanup, err := instance.CreateInternal(d.state, args, op, true, true, false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed creating child instance record: %w", err)
 	}
@@ -444,7 +444,7 @@ func (d *k7d) Fork(ctx context.Context, childName string, op *operations.Operati
 		return nil, fmt.Errorf("Failed creating child volume: %w", err)
 	}
 
-	reverter.Add(func() { _ = child.delete(true) })
+	reverter.Add(func() { _ = child.delete(true, true) })
 
 	childMount, err := child.mount()
 	if err != nil {

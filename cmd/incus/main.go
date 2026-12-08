@@ -7,22 +7,25 @@ import (
 	"math/rand"
 	"os"
 	"os/user"
-	"path"
+	"path/filepath"
 	"slices"
 
 	"github.com/kballard/go-shellquote"
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ask"
-	config "github.com/lxc/incus/v6/shared/cliconfig"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ask"
+	config "github.com/lxc/incus/v7/shared/cliconfig"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/termios"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdGlobal struct {
@@ -33,6 +36,7 @@ type cmdGlobal struct {
 	cmd      *cobra.Command
 	ret      int
 
+	flagExplain    bool
 	flagForceLocal bool
 	flagHelp       bool
 	flagHelpAll    bool
@@ -44,32 +48,71 @@ type cmdGlobal struct {
 	flagSubCmds    bool
 }
 
-func usageTemplateSubCmds() string {
-	return `Usage:{{if .Runnable}}
+// Parse configures the parser and calls it on the given arguments.
+func (c *cmdGlobal) Parse(usage u.Usage, cmd *cobra.Command, args []string, rtl ...bool) ([]*u.Parsed, error) {
+	conf := u.Config{CLIConfig: c.conf, CLIConfigPath: c.confPath, Command: cmd, ExplainOnly: c.flagExplain}
+	if len(rtl) > 0 {
+		conf.RTL = rtl[0]
+	}
+
+	return usage.Parse(conf, args)
+}
+
+var commandFooter = i18n.G(`Use "{{.CommandPath}} [<command>] --help" for more information about a command.`)
+
+func usageTemplate() string {
+	return color.UsagePrefix + `{{if .Runnable}}
   {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
   {{.CommandPath}} [command]{{end}}{{if gt (len .Aliases) 0}}
-Aliases:
+
+` + color.AliasesPrefix + `
   {{.NameAndAliases}}{{end}}{{if .HasExample}}
 
-Examples:
-  {{.Example}}{{end}}{{if .HasAvailableSubCommands}}
+` + color.ExamplesPrefix + `
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}
 
-Available Commands:{{range .Commands}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+` + color.AvailableCommandsPrefix + `{{range .Commands}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+` + color.FlagsPrefix + `
+{{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+` + color.GlobalFlagsPrefix + `
+{{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
+
+` + color.AdditionalHelpTopicsPrefix + `{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
+
+` + commandFooter + `{{end}}
+`
+}
+
+func usageTemplateSubCmds() string {
+	return color.UsagePrefix + `{{if .Runnable}}
+  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} [command]{{end}}{{if gt (len .Aliases) 0}}
+` + color.AliasesPrefix + `
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+` + color.ExamplesPrefix + `
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}
+
+` + color.AvailableCommandsPrefix + `{{range .Commands}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
   {{rpad .Name .NamePadding }}  {{.Short}}{{if .HasSubCommands}}{{range .Commands}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
     {{rpad .Name .NamePadding }}  {{.Short}}{{if .HasSubCommands}}{{range .Commands}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
       {{rpad .Name .NamePadding }}  {{.Short}}{{if .HasSubCommands}}{{range .Commands}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
         {{rpad .Name .NamePadding }}  {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
 
-Flags:
+` + color.FlagsPrefix + `
 {{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
 
-Global Flags:
-  {{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
+` + color.GlobalFlagsPrefix + `
+{{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
 
-Additional help topics:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+` + color.AdditionalHelpTopicsPrefix + `{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
   {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
 
-Use "{{.CommandPath}} [command] --help" for more information about a command.{{end}}
+` + commandFooter + `{{end}}
 `
 }
 
@@ -95,31 +138,37 @@ func aliases() []string {
 }
 
 func createApp() (*cobra.Command, *cmdGlobal, error) {
-	// Setup the parser
+	// Run persistent hooks from the root command to the selected command.
+	cobra.EnableTraverseRunHooks = true
+
+	// Load config.
+	conf, err := config.LoadConfig("")
+	if err != nil {
+		return nil, nil, fmt.Errorf(i18n.G("Failed to load configuration: %s"), err)
+	}
+
+	// Initialize colors.
+	color.Init(conf.Defaults.NoColor)
+
+	// Setup the parser.
 	app := &cobra.Command{}
 	app.Use = "incus"
 	app.Short = i18n.G("Command line client for Incus")
-	app.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	app.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Command line client for Incus
 
 All of Incus's features can be driven through the various commands below.
 For help with any of those, simply call them with --help.
 
-Custom commands can be defined through aliases, use "incus alias" to control those.`))
+Custom commands can be defined through aliases, use "incus alias" to control those.`,
+	))
 	app.SilenceUsage = true
 	app.SilenceErrors = true
 	app.CompletionOptions = cobra.CompletionOptions{HiddenDefaultCmd: true}
 	app.ValidArgs = aliases()
 
 	// Global struct.
-	globalCmd := cmdGlobal{cmd: app, asker: ask.NewAsker(bufio.NewReader(os.Stdin))}
-
-	conf, err := config.LoadConfig("")
-	if err != nil {
-		return nil, nil, fmt.Errorf(i18n.G("Failed to load configuration: %s"), err)
-	}
-
-	globalCmd.conf = conf
+	globalCmd := cmdGlobal{cmd: app, asker: ask.NewAsker(bufio.NewReader(os.Stdin)), conf: conf}
 
 	// Global flags.
 	app.PersistentFlags().BoolVar(&globalCmd.flagVersion, "version", false, i18n.G("Print version number"))
@@ -130,10 +179,20 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 	app.PersistentFlags().BoolVarP(&globalCmd.flagLogVerbose, "verbose", "v", false, i18n.G("Show all information messages"))
 	app.PersistentFlags().BoolVarP(&globalCmd.flagQuiet, "quiet", "q", false, i18n.G("Don't show progress information"))
 	app.PersistentFlags().BoolVar(&globalCmd.flagSubCmds, "sub-commands", false, i18n.G("Use with help or --help to view sub-commands"))
+	app.PersistentFlags().BoolVar(&globalCmd.flagExplain, "explain", false, i18n.G("If the command is valid, explain its parsed arguments instead of running it"))
+
+	_ = app.RegisterFlagCompletionFunc("project", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		remoteArg := ""
+		if len(args) > 0 {
+			remoteArg = args[0]
+		}
+
+		return globalCmd.cmpProjectNames(remoteArg)
+	})
 
 	// Wrappers
-	app.PersistentPreRunE = globalCmd.PreRun
-	app.PersistentPostRunE = globalCmd.PostRun
+	app.PersistentPreRunE = globalCmd.preRun
+	app.PersistentPostRunE = globalCmd.postRun
 
 	// Version handling
 	app.SetVersionTemplate("{{.Version}}\n")
@@ -141,111 +200,119 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 
 	// alias sub-command
 	aliasCmd := cmdAlias{global: &globalCmd}
-	app.AddCommand(aliasCmd.Command())
+	app.AddCommand(aliasCmd.command())
 
 	// admin sub-command
 	adminCmd := cmdAdmin{global: &globalCmd}
-	app.AddCommand(adminCmd.Command())
+	app.AddCommand(adminCmd.command())
 
 	// cluster sub-command
 	clusterCmd := cmdCluster{global: &globalCmd}
-	app.AddCommand(clusterCmd.Command())
+	app.AddCommand(clusterCmd.command())
 
 	// config sub-command
 	configCmd := cmdConfig{global: &globalCmd}
-	app.AddCommand(configCmd.Command())
+	app.AddCommand(configCmd.command())
 
 	// console sub-command
 	consoleCmd := cmdConsole{global: &globalCmd}
-	app.AddCommand(consoleCmd.Command())
+	app.AddCommand(consoleCmd.command())
 
 	// create sub-command
 	createCmd := cmdCreate{global: &globalCmd}
-	app.AddCommand(createCmd.Command())
+	app.AddCommand(createCmd.command())
 
 	// copy sub-command
 	copyCmd := cmdCopy{global: &globalCmd}
-	app.AddCommand(copyCmd.Command())
+	app.AddCommand(copyCmd.command())
+
+	// default sub-command
+	defaultCmd := cmdDefault{global: &globalCmd}
+	app.AddCommand(defaultCmd.command())
 
 	// delete sub-command
 	deleteCmd := cmdDelete{global: &globalCmd}
-	app.AddCommand(deleteCmd.Command())
+	app.AddCommand(deleteCmd.command())
 
 	// exec sub-command
 	execCmd := cmdExec{global: &globalCmd}
-	app.AddCommand(execCmd.Command())
+	app.AddCommand(execCmd.command())
 
 	// export sub-command
 	exportCmd := cmdExport{global: &globalCmd}
-	app.AddCommand(exportCmd.Command())
+	app.AddCommand(exportCmd.command())
 
 	// file sub-command
 	fileCmd := cmdFile{global: &globalCmd}
-	app.AddCommand(fileCmd.Command())
+	app.AddCommand(fileCmd.command())
 
 	// import sub-command
 	importCmd := cmdImport{global: &globalCmd}
-	app.AddCommand(importCmd.Command())
+	app.AddCommand(importCmd.command())
 
 	// info sub-command
 	infoCmd := cmdInfo{global: &globalCmd}
-	app.AddCommand(infoCmd.Command())
+	app.AddCommand(infoCmd.command())
 
 	// image sub-command
 	imageCmd := cmdImage{global: &globalCmd}
-	app.AddCommand(imageCmd.Command())
+	app.AddCommand(imageCmd.command())
 
 	// launch sub-command
 	launchCmd := cmdLaunch{global: &globalCmd, init: &createCmd}
-	app.AddCommand(launchCmd.Command())
+	app.AddCommand(launchCmd.command())
 
 	// list sub-command
-	listCmd := cmdList{global: &globalCmd}
-	app.AddCommand(listCmd.Command())
+	listCmd := cmdList{global: &globalCmd, lister: &listable[instanceWithRemote]{global: &globalCmd}}
+	app.AddCommand(listCmd.command())
 
 	// manpage sub-command
 	manpageCmd := cmdManpage{global: &globalCmd}
-	app.AddCommand(manpageCmd.Command())
+	app.AddCommand(manpageCmd.command())
 
 	// monitor sub-command
 	monitorCmd := cmdMonitor{global: &globalCmd}
-	app.AddCommand(monitorCmd.Command())
+	app.AddCommand(monitorCmd.command())
 
 	// move sub-command
 	moveCmd := cmdMove{global: &globalCmd}
-	app.AddCommand(moveCmd.Command())
+	app.AddCommand(moveCmd.command())
 
 	// network sub-command
 	networkCmd := cmdNetwork{global: &globalCmd}
-	app.AddCommand(networkCmd.Command())
+	app.AddCommand(networkCmd.command())
 
 	// operation sub-command
 	operationCmd := cmdOperation{global: &globalCmd}
-	app.AddCommand(operationCmd.Command())
+	app.AddCommand(operationCmd.command())
 
 	// pause sub-command
 	pauseCmd := cmdPause{global: &globalCmd}
-	app.AddCommand(pauseCmd.Command())
+	app.AddCommand(pauseCmd.command())
+
+	// port-forward sub-command
+	portForwardCmd := cmdPortForward{global: &globalCmd}
+	app.AddCommand(portForwardCmd.command())
 
 	// publish sub-command
 	publishCmd := cmdPublish{global: &globalCmd}
-	app.AddCommand(publishCmd.Command())
+	app.AddCommand(publishCmd.command())
 
 	// profile sub-command
 	profileCmd := cmdProfile{global: &globalCmd}
-	app.AddCommand(profileCmd.Command())
+	app.AddCommand(profileCmd.command())
 
 	// project sub-command
 	projectCmd := cmdProject{global: &globalCmd}
-	app.AddCommand(projectCmd.Command())
+	app.AddCommand(projectCmd.command())
 
 	// query sub-command
 	queryCmd := cmdQuery{global: &globalCmd}
-	app.AddCommand(queryCmd.Command())
+	app.AddCommand(queryCmd.command())
 
 	// rebuild sub-command
 	rebuildCmd := cmdRebuild{global: &globalCmd}
-	app.AddCommand(rebuildCmd.Command())
+	app.AddCommand(rebuildCmd.command())
 
 	// fork sub-command
 	forkCmd := cmdFork{global: &globalCmd}
@@ -256,55 +323,59 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 
 	// rename sub-command
 	renameCmd := cmdRename{global: &globalCmd}
-	app.AddCommand(renameCmd.Command())
+	app.AddCommand(renameCmd.command())
 
 	// restart sub-command
 	restartCmd := cmdRestart{global: &globalCmd}
-	app.AddCommand(restartCmd.Command())
+	app.AddCommand(restartCmd.command())
 
 	// remote sub-command
 	remoteCmd := cmdRemote{global: &globalCmd}
-	app.AddCommand(remoteCmd.Command())
+	app.AddCommand(remoteCmd.command())
 
 	// resume sub-command
 	resumeCmd := cmdResume{global: &globalCmd}
-	app.AddCommand(resumeCmd.Command())
+	app.AddCommand(resumeCmd.command())
 
 	// snapshot sub-command
 	snapshotCmd := cmdSnapshot{global: &globalCmd}
-	app.AddCommand(snapshotCmd.Command())
+	app.AddCommand(snapshotCmd.command())
 
 	// storage sub-command
 	storageCmd := cmdStorage{global: &globalCmd}
-	app.AddCommand(storageCmd.Command())
+	app.AddCommand(storageCmd.command())
 
 	// start sub-command
 	startCmd := cmdStart{global: &globalCmd}
-	app.AddCommand(startCmd.Command())
+	app.AddCommand(startCmd.command())
 
 	// stop sub-command
 	stopCmd := cmdStop{global: &globalCmd}
-	app.AddCommand(stopCmd.Command())
+	app.AddCommand(stopCmd.command())
 
 	// version sub-command
 	versionCmd := cmdVersion{global: &globalCmd}
-	app.AddCommand(versionCmd.Command())
+	app.AddCommand(versionCmd.command())
 
 	// top sub-command
-	topCmd := cmdTop{global: &globalCmd}
-	app.AddCommand(topCmd.Command())
+	topCmd := cmdTop{global: &globalCmd, lister: &listable[displayData]{global: &globalCmd}}
+	app.AddCommand(topCmd.command())
 
 	// warning sub-command
 	warningCmd := cmdWarning{global: &globalCmd}
-	app.AddCommand(warningCmd.Command())
+	app.AddCommand(warningCmd.command())
 
 	// webui sub-command
 	webuiCmd := cmdWebui{global: &globalCmd}
-	app.AddCommand(webuiCmd.Command())
+	app.AddCommand(webuiCmd.command())
 
-	// debug sub-command
-	debugCmd := cmdDebug{global: &globalCmd}
-	app.AddCommand(debugCmd.Command())
+	// low-level sub-command
+	lowLevelCmd := cmdLowLevel{global: &globalCmd}
+	app.AddCommand(lowLevelCmd.command())
+
+	// wait sub-command
+	waitCmd := cmdWait{global: &globalCmd}
+	app.AddCommand(waitCmd.command())
 
 	// Get help command
 	app.InitDefaultHelpCmd()
@@ -317,8 +388,8 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 	}
 
 	// Help flags
-	app.Flags().BoolVar(&globalCmd.flagHelpAll, "all", false, i18n.G("Show less common commands"))
-	help.Flags().BoolVar(&globalCmd.flagHelpAll, "all", false, i18n.G("Show less common commands"))
+	cli.AddBoolFlag(app.Flags(), &globalCmd.flagHelpAll, "all|a", i18n.G("Show less common commands"))
+	cli.AddBoolFlag(help.Flags(), &globalCmd.flagHelpAll, "all|a", i18n.G("Show less common commands"))
 
 	return app, &globalCmd, nil
 }
@@ -326,7 +397,7 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 func main() {
 	app, globalCmd, err := createApp()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", color.ErrorPrefix, err)
 		os.Exit(1)
 	}
 
@@ -346,19 +417,27 @@ func main() {
 
 		if globalCmd.flagSubCmds {
 			app.SetUsageTemplate(usageTemplateSubCmds())
+		} else {
+			app.SetUsageTemplate(usageTemplate())
 		}
 	}
 
 	// Process aliases
 	err = execIfAliases(app)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", color.ErrorPrefix, err)
 		os.Exit(1)
 	}
 
 	// Run the main command and handle errors
 	err = app.Execute()
 	if err != nil {
+		// Handle --explain.
+		if errors.Is(err, u.ErrExplainOnly) {
+			fmt.Println(err.Error())
+			os.Exit(0)
+		}
+
 		// Handle non-Linux systems
 		if errors.Is(err, config.ErrNotLinux) {
 			fmt.Fprintf(os.Stderr, "%s", i18n.G(`This client hasn't been configured to use a remote server yet.
@@ -373,7 +452,7 @@ If you already added a remote server, make it the default with "incus remote swi
 			fmt.Fprintf(os.Stderr, i18n.G("Error while executing alias expansion: %s\n"), shellquote.Join(os.Args...))
 		}
 
-		fmt.Fprintf(os.Stderr, i18n.G("Error: %v\n"), err)
+		fmt.Fprintf(os.Stderr, "%s %v\n", color.ErrorPrefix, err)
 
 		// If custom exit status not set, use default error status.
 		if globalCmd.ret == 0 {
@@ -386,8 +465,70 @@ If you already added a remote server, make it the default with "incus remote swi
 	}
 }
 
-// PreRun runs for every command and pre-configures the CLI.
-func (c *cmdGlobal) PreRun(cmd *cobra.Command, _ []string) error {
+func getCachePath() (string, error) {
+	// Honor an explicit override.
+	if os.Getenv("INCUS_CACHE") != "" {
+		return os.Getenv("INCUS_CACHE"), nil
+	}
+
+	// Use the platform-specific user cache directory.
+	// (~/.cache on Linux, ~/Library/Caches on macOS, %LocalAppData% on Windows)
+	baseDir, err := os.UserCacheDir()
+	if err != nil || baseDir == "" {
+		// Fall back to the current user's home directory.
+		currentUser, err := user.Current()
+		if err != nil {
+			return "", err
+		}
+
+		if currentUser.HomeDir == "" {
+			return "", nil
+		}
+
+		baseDir = filepath.Join(currentUser.HomeDir, ".cache")
+	}
+
+	return filepath.Join(baseDir, "incus"), nil
+}
+
+// migrateCacheDir moves the cache from the legacy ~/.cache/incus location to
+// the platform-specific directory on first use.
+func migrateCacheDir(cacheDir string) {
+	// Nothing to migrate if the target already exists or an override is set.
+	if util.PathExists(cacheDir) || os.Getenv("INCUS_CACHE") != "" {
+		return
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+
+	legacyDir := filepath.Join(home, ".cache", "incus")
+	if legacyDir == cacheDir || !util.PathExists(legacyDir) {
+		return
+	}
+
+	// Make sure the parent of the target exists, then move the data over.
+	err = os.MkdirAll(filepath.Dir(cacheDir), 0o700)
+	if err != nil {
+		return
+	}
+
+	_ = os.Rename(legacyDir, cacheDir)
+}
+
+func isAdminCommand(cmd *cobra.Command) bool {
+	for current := cmd; current != nil; current = current.Parent() {
+		if current.Name() == "admin" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (c *cmdGlobal) preRun(cmd *cobra.Command, _ []string) error {
 	var err error
 
 	// If calling the help, skip pre-run
@@ -396,23 +537,15 @@ func (c *cmdGlobal) PreRun(cmd *cobra.Command, _ []string) error {
 	}
 
 	// Figure out a potential cache path.
-	var cachePath string
-	if os.Getenv("INCUS_CACHE") != "" {
-		cachePath = os.Getenv("INCUS_CACHE")
-	} else if os.Getenv("HOME") != "" && util.PathExists(os.Getenv("HOME")) {
-		cachePath = path.Join(os.Getenv("HOME"), ".cache", "incus")
-	} else {
-		currentUser, err := user.Current()
-		if err != nil {
-			return err
-		}
-
-		if util.PathExists(currentUser.HomeDir) {
-			cachePath = path.Join(currentUser.HomeDir, ".cache", "incus")
-		}
+	cachePath, err := getCachePath()
+	if err != nil {
+		return err
 	}
 
 	if cachePath != "" {
+		// Migrate any cache from the legacy location.
+		migrateCacheDir(cachePath)
+
 		err := os.MkdirAll(cachePath, 0o700)
 		if err != nil && !os.IsExist(err) {
 			cachePath = ""
@@ -426,6 +559,15 @@ func (c *cmdGlobal) PreRun(cmd *cobra.Command, _ []string) error {
 
 	c.confPath = c.conf.ConfigPath("config.yml")
 
+	// Create the config dir so that we don't get in here again for this user.
+	if !c.flagForceLocal && !util.PathExists(c.confPath) {
+		err = os.MkdirAll(c.conf.ConfigDir, 0o750)
+		if err != nil {
+			// Treat an unwritable config dir like a missing one.
+			c.flagForceLocal = true
+		}
+	}
+
 	// Set cache directory in config.
 	c.conf.CacheDir = cachePath
 
@@ -437,8 +579,10 @@ func (c *cmdGlobal) PreRun(cmd *cobra.Command, _ []string) error {
 	}
 
 	// Setup password helper
-	c.conf.PromptPassword = func(filename string) (string, error) {
-		return c.asker.AskPasswordOnce(fmt.Sprintf(i18n.G("Password for %s: "), filename)), nil
+	if termios.IsTerminal(getStdinFd()) {
+		c.conf.PromptPassword = func(filename string) (string, error) {
+			return c.asker.AskPasswordOnce(fmt.Sprintf(i18n.G("Password for %s: "), filename))
+		}
 	}
 
 	// If the user is running a command that may attempt to connect to the local daemon
@@ -446,12 +590,6 @@ func (c *cmdGlobal) PreRun(cmd *cobra.Command, _ []string) error {
 	// if the server has been properly configured.  Don't display the message if the var path
 	// does not exist (server missing), as the user may be targeting a remote daemon.
 	if !c.flagForceLocal && !util.PathExists(c.confPath) {
-		// Create the config dir so that we don't get in here again for this user.
-		err = os.MkdirAll(c.conf.ConfigDir, 0o750)
-		if err != nil {
-			return err
-		}
-
 		// Handle local servers.
 		if util.PathExists(internalUtil.VarPath("")) {
 			// Attempt to connect to the local server
@@ -481,7 +619,7 @@ func (c *cmdGlobal) PreRun(cmd *cobra.Command, _ []string) error {
 				flush = true
 			}
 
-			if !slices.Contains([]string{"admin", "create", "launch"}, cmd.Name()) && (cmd.Parent() == nil || cmd.Parent().Name() != "admin") {
+			if !isAdminCommand(cmd) && !slices.Contains([]string{"create", "launch"}, cmd.Name()) {
 				images := []string{"debian/12", "fedora/42", "opensuse/tumbleweed", "ubuntu/24.04"}
 				image := images[rand.Intn(len(images))]
 
@@ -514,8 +652,7 @@ Or for a virtual machine: incus launch images:%s --vm`)+"\n", image, image)
 	return nil
 }
 
-// PostRun runs after a successful command.
-func (c *cmdGlobal) PostRun(_ *cobra.Command, _ []string) error {
+func (c *cmdGlobal) postRun(_ *cobra.Command, _ []string) error {
 	if c.conf != nil && util.PathExists(c.confPath) {
 		// Save OIDC tokens on exit
 		c.conf.SaveOIDCTokens()
@@ -569,20 +706,6 @@ func (c *cmdGlobal) parseServers(remotes ...string) ([]remoteResource, error) {
 	return resources, nil
 }
 
-func (c *cmdGlobal) checkArgs(cmd *cobra.Command, args []string, minArgs int, maxArgs int) (bool, error) {
-	if len(args) < minArgs || (maxArgs != -1 && len(args) > maxArgs) {
-		_ = cmd.Help()
-
-		if len(args) == 0 {
-			return true, nil
-		}
-
-		return true, errors.New(i18n.G("Invalid number of arguments"))
-	}
-
-	return false, nil
-}
-
 // Return the default list format if the user configured it, otherwise just return "table".
 func (c *cmdGlobal) defaultListFormat() string {
 	if c.conf == nil || c.conf.Defaults.ListFormat == "" {
@@ -601,7 +724,7 @@ func (c *cmdGlobal) defaultConsoleType() string {
 	return c.conf.Defaults.ConsoleType
 }
 
-// Return the default console type if the user configured it, otherwise just return "console".
+// Return the default console type if the user configured it, otherwise just return "".
 func (c *cmdGlobal) defaultConsoleSpiceCommand() string {
 	// Alternative SPICE command.
 	if c.conf == nil || c.conf.Defaults.ConsoleSpiceCommand == "" {

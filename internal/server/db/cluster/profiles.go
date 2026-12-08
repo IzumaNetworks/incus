@@ -5,10 +5,12 @@ package cluster
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"maps"
+	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // Code generation directives.
@@ -123,7 +125,7 @@ func GetProfilesIfEnabled(ctx context.Context, tx *sql.Tx, projectName string, n
 
 // ExpandInstanceConfig expands the given instance config with the config
 // values of the given profiles.
-func ExpandInstanceConfig(config map[string]string, profiles []api.Profile) map[string]string {
+func ExpandInstanceConfig(localConfig map[string]string, profiles []api.Profile) map[string]string {
 	expandedConfig := map[string]string{}
 
 	// Apply all the profiles
@@ -137,7 +139,7 @@ func ExpandInstanceConfig(config map[string]string, profiles []api.Profile) map[
 	}
 
 	// Stick the given config on top
-	maps.Copy(expandedConfig, config)
+	maps.Copy(expandedConfig, localConfig)
 
 	return expandedConfig
 }
@@ -171,4 +173,41 @@ func GetAllProfileConfigs(ctx context.Context, tx *sql.Tx) (map[int]map[string]s
 // GetAllProfileDevices returns a map of all profile devices, keyed by database ID.
 func GetAllProfileDevices(ctx context.Context, tx *sql.Tx) (map[int][]Device, error) {
 	return GetDevices(ctx, tx, "profiles", "profile")
+}
+
+// GetReferencedProfileConfigs returns a map of the given profiles' configurations, keyed by database ID.
+func GetReferencedProfileConfigs(ctx context.Context, tx *sql.Tx, profiles []Profile) (map[int]map[string]string, error) {
+	profileIDs := make([]int, 0, len(profiles))
+	for _, profile := range profiles {
+		profileIDs = append(profileIDs, profile.ID)
+	}
+
+	return GetConfig(ctx, tx, "profiles", "profile", ConfigFilter{ReferenceID: profileIDs})
+}
+
+// GetReferencedProfileDevices returns a map of the given profiles' devices, keyed by database ID.
+func GetReferencedProfileDevices(ctx context.Context, tx *sql.Tx, profiles []Profile) (map[int][]Device, error) {
+	profileIDs := make([]int, 0, len(profiles))
+	for _, profile := range profiles {
+		profileIDs = append(profileIDs, profile.ID)
+	}
+
+	return GetDevices(ctx, tx, "profiles", "profile", DeviceFilter{ReferenceID: profileIDs})
+}
+
+// GetProfilesByID returns the profiles with the given database IDs.
+func GetProfilesByID(ctx context.Context, tx *sql.Tx, profileIDs []int) ([]Profile, error) {
+	if len(profileIDs) == 0 {
+		return []Profile{}, nil
+	}
+
+	// Inline the integers as cowsql struggles with large numbers of query parameters.
+	values := make([]string, 0, len(profileIDs))
+	for _, profileID := range profileIDs {
+		values = append(values, fmt.Sprintf("%d", profileID))
+	}
+
+	q := fmt.Sprintf("SELECT %s FROM profiles JOIN projects ON profiles.project_id = projects.id WHERE profiles.id IN (%s) ORDER BY projects.id, profiles.name", profileColumns(), strings.Join(values, ","))
+
+	return getProfilesRaw(ctx, tx, q)
 }

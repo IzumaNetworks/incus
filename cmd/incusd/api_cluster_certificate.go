@@ -2,29 +2,32 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/server/acme"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/internal/server/warnings"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	cowsqlcluster "github.com/cowsql/go-cowsql/cluster"
+
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/server/acme"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/internal/server/warnings"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var clusterCertificateCmd = APIEndpoint{
@@ -58,6 +61,10 @@ var clusterCertificateCmd = APIEndpoint{
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func clusterCertificatePut(d *Daemon, r *http.Request) response.Response {
@@ -95,7 +102,7 @@ func clusterCertificatePut(d *Daemon, r *http.Request) response.Response {
 	return response.EmptySyncResponse
 }
 
-func updateClusterCertificate(ctx context.Context, s *state.State, gateway *cluster.Gateway, r *http.Request, req api.ClusterCertificatePut) error {
+func updateClusterCertificate(ctx context.Context, s *state.State, gateway cowsqlcluster.Gateway, r *http.Request, req api.ClusterCertificatePut) error {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -107,7 +114,7 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 
 		reverter.Add(func() {
 			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpsertWarningLocalNode(ctx, "", -1, -1, warningtype.UnableToUpdateClusterCertificate, err.Error())
+				return tx.UpsertWarning(ctx, s.ServerName, "", -1, -1, warningtype.UnableToUpdateClusterCertificate, err.Error())
 			})
 		})
 
@@ -120,6 +127,10 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 		if err != nil {
 			return err
 		}
+
+		// Check whether the private key is unchanged.
+		_, keyErr := tls.X509KeyPair([]byte(req.ClusterCertificate), keyBytes)
+		sameKey := keyErr == nil
 
 		oldReq := api.ClusterCertificatePut{
 			ClusterCertificate:    string(oldCertBytes),
@@ -142,6 +153,20 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 
 		localClusterAddress := s.LocalConfig.ClusterAddress()
 
+		// Refuse to replace the private key if any member is offline as it would be
+		// unable to communicate with the cluster once back online.
+		if !sameKey {
+			for _, member := range members {
+				if member.Address == localClusterAddress {
+					continue
+				}
+
+				if member.IsOffline(s.GlobalConfig.OfflineThreshold()) {
+					return fmt.Errorf("Cannot update cluster certificate with a new private key while member %q is offline", member.Name)
+				}
+			}
+		}
+
 		reverter.Add(func() {
 			// If distributing the new certificate fails, store the certificate. This new file will
 			// be considered when running the auto renewal again.
@@ -162,6 +187,17 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 			member := members[i]
 
 			if member.Address == localClusterAddress {
+				continue
+			}
+
+			// Skip offline members, they will catch up with the new certificate on startup.
+			if member.IsOffline(s.GlobalConfig.OfflineThreshold()) {
+				logger.Warn("Skipping offline cluster member during certificate update", logger.Ctx{"name": member.Name, "address": member.Address})
+
+				_ = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					return tx.UpsertWarning(ctx, member.Name, "", -1, -1, warningtype.UnableToUpdateClusterCertificate, "Member was offline during cluster certificate update")
+				})
+
 				continue
 			}
 
@@ -215,7 +251,7 @@ func updateClusterCertificate(ctx context.Context, s *state.State, gateway *clus
 	gateway.NetworkUpdateCert(cert)
 
 	// Resolve warning of this type
-	_ = warnings.ResolveWarningsByLocalNodeAndType(s.DB.Cluster, warningtype.UnableToUpdateClusterCertificate)
+	_ = warnings.ResolveWarningsByNodeAndType(s.DB.Cluster, s.ServerName, warningtype.UnableToUpdateClusterCertificate)
 
 	reverter.Success()
 

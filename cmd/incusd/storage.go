@@ -8,19 +8,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/warnings"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/warnings"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // Simple cache used to store the activated drivers on this server.
@@ -33,20 +33,22 @@ var (
 
 // readStoragePoolDriversCache returns supported and used storage driver info.
 func readStoragePoolDriversCache() ([]api.ServerStorageDriverInfo, map[string]string) {
-	usedDrivers := storagePoolUsedDriversCacheVal.Load()
-	if usedDrivers == nil {
+	usedDrivers, ok := storagePoolUsedDriversCacheVal.Load().(map[string]string)
+	if !ok {
 		usedDrivers = map[string]string{}
 	}
 
-	supportedDrivers := storagePoolSupportedDriversCacheVal.Load()
-	if supportedDrivers == nil {
+	supportedDrivers, ok := storagePoolSupportedDriversCacheVal.Load().([]api.ServerStorageDriverInfo)
+	if !ok {
 		supportedDrivers = []api.ServerStorageDriverInfo{}
 	}
 
-	return supportedDrivers.([]api.ServerStorageDriverInfo), usedDrivers.(map[string]string)
+	return supportedDrivers, usedDrivers
 }
 
-func storageStartup(s *state.State) error {
+func storageStartup(stateFunc func() *state.State) error {
+	s := stateFunc()
+
 	// Update the storage drivers supported and used cache in api_1.0.go.
 	storagePoolDriversCacheUpdate(s.ShutdownCtx, s)
 
@@ -91,14 +93,20 @@ func storageStartup(s *state.State) error {
 		if err != nil {
 			logger.Error("Failed mounting storage pool", logger.Ctx{"pool": poolName, "err": err})
 			_ = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpsertWarningLocalNode(ctx, "", cluster.TypeStoragePool, int(pool.ID()), warningtype.StoragePoolUnvailable, err.Error())
+				return tx.UpsertWarning(ctx, s.ServerName, "", cluster.TypeStoragePool, int(pool.ID()), warningtype.StoragePoolUnvailable, err.Error())
 			})
 
 			return false
 		}
 
+		// Clear any snapshot mount left behind by a previous daemon.
+		err = storagePools.UnmountStaleSnapshots(pool)
+		if err != nil {
+			logger.Warn("Failed clearing stale snapshot mounts", logger.Ctx{"pool": poolName, "err": err})
+		}
+
 		logger.Info("Initialized storage pool", logger.Ctx{"pool": poolName})
-		_ = warnings.ResolveWarningsByLocalNodeAndProjectAndTypeAndEntity(s.DB.Cluster, "", warningtype.StoragePoolUnvailable, cluster.TypeStoragePool, int(pool.ID()))
+		_ = warnings.ResolveWarningsByNodeAndProjectAndTypeAndEntity(s.DB.Cluster, s.ServerName, "", warningtype.StoragePoolUnvailable, cluster.TypeStoragePool, int(pool.ID()))
 
 		return true
 	}
@@ -116,7 +124,7 @@ func storageStartup(s *state.State) error {
 	if len(initPools) > 0 {
 		go func() {
 			for {
-				t := time.NewTimer(time.Duration(time.Minute))
+				t := time.NewTimer(15 * time.Second)
 
 				select {
 				case <-s.ShutdownCtx.Done():
@@ -125,14 +133,17 @@ func storageStartup(s *state.State) error {
 				case <-t.C:
 					t.Stop()
 
+					// Refresh the state as the daemon may have finished starting since.
+					s = stateFunc()
+
 					// Try initializing remaining storage pools in random order.
-					tryInstancesStart := false
+					var initializedPools []string
 					for poolName := range initPools {
 						if initPool(poolName) {
 							// Storage pool initialized successfully or deleted so
 							// remove it from the list so its not retried.
 							delete(initPools, poolName)
-							tryInstancesStart = true
+							initializedPools = append(initializedPools, poolName)
 						}
 					}
 
@@ -140,13 +151,14 @@ func storageStartup(s *state.State) error {
 						logger.Info("All storage pools initialized")
 					}
 
-					// At least one remaining storage pool was initialized, check if any
-					// instances can now start.
-					if tryInstancesStart {
+					// At least one remaining storage pool was initialized, re-register the disks of
+					// instances that kept running through the restart and check if any instances can now start.
+					if len(initializedPools) > 0 {
 						instances, err := instance.LoadNodeAll(s, instancetype.Any)
 						if err != nil {
 							logger.Error("Failed loading instances to start", logger.Ctx{"err": err})
 						} else {
+							devicesRegisterPools(s, instances, initializedPools)
 							instancesStart(s, instances)
 						}
 					}

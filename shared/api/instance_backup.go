@@ -33,6 +33,27 @@ type BackupTarget struct {
 	// SecretKey is the S3 API access key
 	// Example: secret123
 	SecretKey string `json:"secret_key" yaml:"secret_key"`
+
+	// Region is the S3 region, derived from the URL when empty
+	// Example: eu-west-1
+	//
+	// API extension: backup_s3_region
+	Region string `json:"region,omitempty" yaml:"region,omitempty"`
+}
+
+// BackupSource represents a remote backup to import.
+//
+// swagger:model
+//
+// API extension: storage_volume_backup_import.
+type BackupSource struct {
+	// Source type
+	// Example: url
+	Type string `json:"type" yaml:"type"`
+
+	// URL of the backup tarball (for url)
+	// Example: https://storage.googleapis.com/my-bucket/backup.tar.gz?X-Goog-Signature=abcd
+	URL string `json:"url,omitempty" yaml:"url,omitempty"`
 }
 
 // InstanceBackupsPost represents the fields available for a new instance backup.
@@ -52,6 +73,10 @@ type InstanceBackupsPost struct {
 	// Whether to ignore snapshots
 	// Example: false
 	InstanceOnly bool `json:"instance_only" yaml:"instance_only"`
+
+	// Whether to ignore dependent volumes
+	// Example: false
+	RootOnly bool `json:"root_only" yaml:"root_only"`
 
 	// Whether to use a pool-optimized binary format (instead of plain tarball)
 	// Example: true

@@ -3,20 +3,15 @@ package api
 import (
 	"fmt"
 	"net/http"
-	"os"
 	"strconv"
+
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // ParseFileHeaders extracts the file ownership, type, mode and operation type from HTTP headers.
 func ParseFileHeaders(headers http.Header) (int64, int64, int, string, string) {
 	getHeader := func(key string) string {
-		value := headers.Get(fmt.Sprintf("X-Incus-%s", key))
-		if value == "" {
-			// Legacy support.
-			value = headers.Get(fmt.Sprintf("X-LXD-%s", key))
-		}
-
-		return value
+		return headers.Get(fmt.Sprintf("X-Incus-%s", key))
 	}
 
 	uid, err := strconv.ParseInt(getHeader("uid"), 10, 64)
@@ -29,14 +24,10 @@ func ParseFileHeaders(headers http.Header) (int64, int64, int, string, string) {
 		gid = -1
 	}
 
-	mode, err := strconv.Atoi(getHeader("mode"))
-	if err != nil {
-		mode = -1
-	} else {
-		rawMode, err := strconv.ParseInt(getHeader("mode"), 0, 0)
-		if err == nil {
-			mode = int(os.FileMode(rawMode) & os.ModePerm)
-		}
+	mode := -1
+	m, err := util.ParseMode(getHeader("mode"))
+	if err == nil {
+		mode = int(m)
 	}
 
 	fileType := getHeader("type")

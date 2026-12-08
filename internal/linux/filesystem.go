@@ -13,6 +13,8 @@ import (
 
 	"github.com/pkg/xattr"
 	"golang.org/x/sys/unix"
+
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // Filesystem magic numbers.
@@ -95,7 +97,7 @@ func hasMountEntry(name string) int {
 		return -1
 	}
 
-	defer func() { _ = f.Close() }()
+	defer logger.WarnOnError(f.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -105,7 +107,9 @@ func hasMountEntry(name string) int {
 			return -1
 		}
 
-		cleanPath := filepath.Clean(tokens[4])
+		// The kernel escapes space, tab, newline and backslash in mount points.
+		mountPath := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(tokens[4])
+		cleanPath := filepath.Clean(mountPath)
 		if cleanPath == actualPath {
 			return 1
 		}
@@ -153,7 +157,7 @@ func SyncFS(path string) error {
 		return err
 	}
 
-	defer func() { _ = fsFile.Close() }()
+	defer logger.WarnOnError(fsFile.Close, "Failed to close file")
 
 	// Call SyncFS.
 	return unix.Syncfs(int(fsFile.Fd()))
@@ -231,6 +235,24 @@ func ResolveMountOptions(options []string) (uintptr, string) {
 	return mountFlags, strings.Join(mountOptions, ",")
 }
 
+// SetMountReadOnly remounts the mount at path read-only or read-write, keeping its other flags.
+func SetMountReadOnly(path string, readOnly bool) error {
+	tokens, err := GetMountinfo(path)
+	if err != nil {
+		return err
+	}
+
+	flags, _ := ResolveMountOptions(strings.Split(tokens[5], ","))
+	flags |= unix.MS_REMOUNT
+	if readOnly {
+		flags |= unix.MS_RDONLY
+	} else {
+		flags &^= unix.MS_RDONLY
+	}
+
+	return unix.Mount("", path, "", flags, "")
+}
+
 // GetAllXattr retrieves all extended attributes associated with a file, directory or symbolic link.
 func GetAllXattr(path string) (map[string]string, error) {
 	xattrNames, err := xattr.LList(path)
@@ -249,6 +271,33 @@ func GetAllXattr(path string) (map[string]string, error) {
 		value, err := xattr.LGet(path, xattrName)
 		if err != nil {
 			return nil, fmt.Errorf("Failed getting %q extended attribute from %q: %w", xattrName, path, err)
+		}
+
+		xattrs[xattrName] = string(value)
+	}
+
+	return xattrs, nil
+}
+
+// GetAllXattrFromFd returns all extended attributes of the inode referred to by fd, which should be
+// an O_PATH descriptor. Reading through /proc/self/fd avoids re-resolving the path.
+func GetAllXattrFromFd(fd int) (map[string]string, error) {
+	path := fmt.Sprintf("/proc/self/fd/%d", fd)
+
+	xattrNames, err := xattr.List(path)
+	if err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("Failed getting extended attributes: %w", err)
+	}
+
+	xattrs := make(map[string]string, len(xattrNames))
+	for _, xattrName := range xattrNames {
+		value, err := xattr.Get(path, xattrName)
+		if err != nil {
+			return nil, fmt.Errorf("Failed getting %q extended attribute: %w", xattrName, err)
 		}
 
 		xattrs[xattrName] = string(value)
@@ -286,7 +335,7 @@ func GetMountinfo(path string) ([]string, error) {
 		return nil, err
 	}
 
-	defer func() { _ = f.Close() }()
+	defer logger.WarnOnError(f.Close, "Failed to close file")
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -303,4 +352,33 @@ func GetMountinfo(path string) ([]string, error) {
 	}
 
 	return nil, errors.New("No mountinfo entry found")
+}
+
+// MountNoSymlinkFollow bind-mounts path over itself with nosymfollow set so that nothing writing
+// under it can be redirected through a symlink. Returns a function undoing the mount.
+func MountNoSymlinkFollow(path string) (func() error, error) {
+	err := unix.Mount(path, path, "", unix.MS_BIND, "")
+	if err != nil {
+		return nil, fmt.Errorf("Failed to bind mount %q: %w", path, err)
+	}
+
+	unmount := func() error {
+		return unix.Unmount(path, 0)
+	}
+
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unmount()
+		return nil, fmt.Errorf("Failed to open %q: %w", path, err)
+	}
+
+	defer func() { _ = unix.Close(fd) }()
+
+	err = unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NOSYMFOLLOW | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV})
+	if err != nil {
+		_ = unmount()
+		return nil, fmt.Errorf("Failed to set nosymfollow on %q: %w", path, err)
+	}
+
+	return unmount, nil
 }

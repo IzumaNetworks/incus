@@ -5,13 +5,14 @@ package db
 import (
 	"fmt"
 	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
 
-	"github.com/lxc/incus/v6/cmd/generate-database/file"
-	"github.com/lxc/incus/v6/cmd/generate-database/lex"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/cmd/generate-database/file"
+	"github.com/lxc/incus/v7/cmd/generate-database/lex"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Method generates a code snippet for a particular database query method.
@@ -101,8 +102,8 @@ func (m *Method) GenerateSignature(buf *file.Buffer) error {
 	buf.L("type %sGenerated interface {", lex.PascalCase(m.entity))
 	defer m.end(buf)
 	if m.config["references"] != "" {
-		refFields := strings.Split(m.config["references"], ",")
-		for _, fieldName := range refFields {
+		refFields := strings.SplitSeq(m.config["references"], ",")
+		for fieldName := range refFields {
 			m.ref = fieldName
 			err := m.signature(buf, true)
 			if err != nil {
@@ -147,7 +148,7 @@ func (m *Method) getNames(buf *file.Buffer) error {
 	buf.N()
 
 	buf.L("if len(filters) == 0 {")
-	buf.L("sqlStmt, err = Stmt(db, %s)", stmtCodeVar(m.entity, "names"))
+	buf.L("sqlStmt, err = StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "names"))
 
 	m.ifErrNotNil(buf, false, "nil", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "names")))
 	buf.L("}")
@@ -165,7 +166,7 @@ func (m *Method) getNames(buf *file.Buffer) error {
 		}
 
 		buf.L("%s %s {", branch, activeCriteria(filter, ignoredFilters[i]))
-		var args string
+		var args strings.Builder
 		for _, name := range filter {
 			for _, field := range mapping.Fields {
 				if name == field.Name && util.IsNeitherFalseNorEmpty(field.Config.Get("marshal")) {
@@ -176,16 +177,16 @@ func (m *Method) getNames(buf *file.Buffer) error {
 
 					buf.L("marshaledFilter%s, err := %s(filter.%s)", name, marshalFunc, name)
 					m.ifErrNotNil(buf, true, "nil", "err")
-					args += fmt.Sprintf("marshaledFilter%s,", name)
+					fmt.Fprintf(&args, "marshaledFilter%s,", name)
 				} else if name == field.Name {
-					args += fmt.Sprintf("filter.%s,", name)
+					fmt.Fprintf(&args, "filter.%s,", name)
 				}
 			}
 		}
 
-		buf.L("args = append(args, []any{%s}...)", args)
+		buf.L("args = append(args, []any{%s}...)", args.String())
 		buf.L("if len(filters) == 1 {")
-		buf.L("sqlStmt, err = Stmt(db, %s)", stmtCodeVar(m.entity, "names", filter...))
+		buf.L("sqlStmt, err = StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "names", filter...))
 
 		m.ifErrNotNil(buf, true, "nil", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "names", filter...)))
 		buf.L("break")
@@ -329,6 +330,29 @@ func (m *Method) getMany(buf *file.Buffer) error {
 				continue
 			}
 
+			if filter.Name == "ReferenceID" {
+				if filter.Type.Name != "[]int" {
+					return fmt.Errorf("ReferenceID filter for entity %q must be of type []int", m.entity)
+				}
+
+				// Filter on the parent column, inlining the integer values to avoid
+				// query parameter count limits. An empty (non-nil) list matches nothing.
+				buf.L("if filter.%s != nil {", filter.Name)
+				buf.L("values := make([]string, 0, len(filter.%s))", filter.Name)
+				buf.L("for _, v := range filter.%s {", filter.Name)
+				buf.L("values = append(values, fmt.Sprintf(\"%%d\", v))")
+				buf.L("}")
+				buf.N()
+				buf.L("if len(values) == 0 {")
+				buf.L("values = append(values, \"NULL\")")
+				buf.L("}")
+				buf.N()
+				buf.L("entries = append(entries, fmt.Sprintf(\"%%s_id IN (%%s)\", parentColumnPrefix, strings.Join(values, \",\")))")
+				buf.L("}")
+				buf.N()
+				continue
+			}
+
 			buf.L("if filter.%s != nil {", filter.Name)
 			buf.L("entries = append(entries, \"%s = ?\")", lex.SnakeCase(filter.Name))
 			buf.L("args = append(args, filter.%s)", filter.Name)
@@ -346,7 +370,7 @@ func (m *Method) getMany(buf *file.Buffer) error {
 		buf.L("queryStr = strings.Join(queryParts, \" ORDER BY\")")
 	} else if mapping.Type == AssociationTable {
 		filter := m.config["struct"] + "ID"
-		buf.L("sqlStmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "objects", filter))
+		buf.L("sqlStmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "objects", filter))
 
 		m.ifErrNotNil(buf, true, "nil", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "objects", filter)))
 
@@ -361,12 +385,17 @@ func (m *Method) getMany(buf *file.Buffer) error {
 		buf.N()
 
 		buf.L("if len(filters) == 0 {")
-		buf.L("sqlStmt, err = Stmt(db, %s)", stmtCodeVar(m.entity, "objects"))
+		buf.L("sqlStmt, err = StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "objects"))
 
 		m.ifErrNotNil(buf, false, "nil", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "objects")))
 		buf.L("}")
 		buf.N()
-		buf.L("for i, filter := range filters {")
+		if len(filters) > 0 {
+			buf.L("for i, filter := range filters {")
+		} else {
+			buf.L("for _, filter := range filters {")
+		}
+
 		for i, filter := range filters {
 			branch := "if"
 			if i > 0 {
@@ -374,7 +403,7 @@ func (m *Method) getMany(buf *file.Buffer) error {
 			}
 
 			buf.L("%s %s {", branch, activeCriteria(filter, ignoredFilters[i]))
-			var args string
+			var args strings.Builder
 			for _, name := range filter {
 				for _, field := range mapping.Fields {
 					if name == field.Name && util.IsNeitherFalseNorEmpty(field.Config.Get("marshal")) {
@@ -385,16 +414,20 @@ func (m *Method) getMany(buf *file.Buffer) error {
 
 						buf.L("marshaledFilter%s, err := %s(filter.%s)", name, marshalFunc, name)
 						m.ifErrNotNil(buf, true, "nil", "err")
-						args += fmt.Sprintf("marshaledFilter%s,", name)
+						fmt.Fprintf(&args, "marshaledFilter%s,", name)
 					} else if name == field.Name {
-						args += fmt.Sprintf("filter.%s,", name)
+						if util.IsNeitherFalseNorEmpty(field.Config.Get("nullable")) {
+							fmt.Fprintf(&args, "filter.%s,filter.%s,", name, name)
+						} else {
+							fmt.Fprintf(&args, "filter.%s,", name)
+						}
 					}
 				}
 			}
 
-			buf.L("args = append(args, []any{%s}...)", args)
+			buf.L("args = append(args, []any{%s}...)", args.String())
 			buf.L("if len(filters) == 1 {")
-			buf.L("sqlStmt, err = Stmt(db, %s)", stmtCodeVar(m.entity, "objects", filter...))
+			buf.L("sqlStmt, err = StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "objects", filter...))
 
 			m.ifErrNotNil(buf, true, "nil", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "objects", filter...)))
 			buf.L("break")
@@ -427,7 +460,8 @@ func (m *Method) getMany(buf *file.Buffer) error {
 		buf.N()
 	}
 
-	if mapping.Type == EntityTable {
+	switch mapping.Type {
+	case EntityTable:
 		buf.L("// Select.")
 		buf.L("if sqlStmt != nil {")
 		buf.L("objects, err = get%s(ctx, sqlStmt, args...)", lex.Plural(mapping.Name))
@@ -437,11 +471,11 @@ func (m *Method) getMany(buf *file.Buffer) error {
 		buf.L("}")
 		buf.N()
 		m.ifErrNotNil(buf, true, "nil", fmt.Sprintf(`fmt.Errorf("Failed to fetch from \"%s\" table: %%w", err)`, entityTable(m.entity, m.config["table"])))
-	} else if mapping.Type == ReferenceTable || mapping.Type == MapTable {
+	case ReferenceTable, MapTable:
 		buf.L("// Select.")
 		buf.L("objects, err = get%sRaw(ctx, db, queryStr, parentTablePrefix, args...)", lex.Plural(mapping.Name))
 		m.ifErrNotNil(buf, true, "nil", fmt.Sprintf(`fmt.Errorf("Failed to fetch from \"%%s_%s\" table: %%w", parentTablePrefix, err)`, entityTable(m.entity, m.config["table"])))
-	} else {
+	default:
 		buf.N()
 		buf.L("// Select.")
 		buf.L("objects, err = get%s(ctx, sqlStmt, args...)", lex.Plural(mapping.Name))
@@ -503,9 +537,10 @@ func (m *Method) getMany(buf *file.Buffer) error {
 			}
 
 			buf.L("for i := range objects {")
-			if field.Type.Code == TypeSlice {
+			switch field.Type.Code {
+			case TypeSlice:
 				buf.L("objects[i].%s = %s[objects[i].ID]", lex.Plural(refStruct), refSlice)
-			} else if field.Type.Code == TypeMap {
+			case TypeMap:
 				buf.L("objects[i].%s = map[string]%s{}", lex.Plural(refStruct), refStruct)
 				buf.L("for _, obj := range %s[objects[i].ID] {", refSlice)
 				buf.L("_, ok := objects[i].%s[obj.%s]", lex.Plural(refStruct), refMapping.NaturalKey()[0].Name)
@@ -531,13 +566,46 @@ func (m *Method) getMany(buf *file.Buffer) error {
 			buf.L("}")
 			buf.L("}")
 			buf.N()
+
+			scopeByParent := slices.Contains(FieldNames(refMapping.Filters), "ReferenceID") && mapping.FieldByName("ID") != nil
+			if scopeByParent {
+				// Restrict the reference fetch to the retrieved objects when filtered.
+				buf.L("%s := map[int]map[string]string{}", refSlice)
+				buf.L("if len(objects) > 0 {")
+				buf.L("if len(filters) > 0 {")
+				buf.L("referenceIDs := make([]int, 0, len(objects))")
+				buf.L("for _, object := range objects {")
+				buf.L("referenceIDs = append(referenceIDs, object.ID)")
+				buf.L("}")
+				buf.N()
+				buf.L("if len(%sFilters) == 0 {", refVar)
+				buf.L("%sFilters = append(%sFilters, %s{})", refVar, refVar, entityFilter(refStruct))
+				buf.L("}")
+				buf.N()
+				buf.L("for i := range %sFilters {", refVar)
+				buf.L("%sFilters[i].ReferenceID = referenceIDs", refVar)
+				buf.L("}")
+				buf.L("}")
+				buf.N()
+			}
+
+			assign := ":="
+			if scopeByParent {
+				assign = "="
+			}
+
 			if mapping.Type == ReferenceTable {
 				// A reference table should let its child reference know about its parent.
-				buf.L("%s, err := Get%s(ctx, db, parentTablePrefix+\"_%s\", parentColumnPrefix+\"_%s\", %sFilters...)", refSlice, lex.Plural(refStruct), lex.Plural(m.entity), m.entity, refVar)
-				m.ifErrNotNil(buf, true, "nil", "err")
+				buf.L("%s, err %s Get%s(ctx, db, parentTablePrefix+\"_%s\", parentColumnPrefix+\"_%s\", %sFilters...)", refSlice, assign, lex.Plural(refStruct), lex.Plural(m.entity), m.entity, refVar)
+				m.ifErrNotNil(buf, !scopeByParent, "nil", "err")
 			} else {
-				buf.L("%s, err := Get%s(ctx, db, \"%s\", %sFilters...)", refSlice, lex.Plural(refStruct), m.entity, refVar)
-				m.ifErrNotNil(buf, true, "nil", "err")
+				buf.L("%s, err %s Get%s(ctx, db, \"%s\", %sFilters...)", refSlice, assign, lex.Plural(refStruct), m.entity, refVar)
+				m.ifErrNotNil(buf, !scopeByParent, "nil", "err")
+			}
+
+			if scopeByParent {
+				buf.L("}")
+				buf.N()
 			}
 
 			buf.L("for i := range objects {")
@@ -563,7 +631,7 @@ func (m *Method) getMany(buf *file.Buffer) error {
 
 		buf.L("result := make([]%s, len(objects))", refMapping.ImportType())
 		buf.L("for i, object := range objects {")
-		buf.L("%s, err := Get%s(ctx, db, %sFilter{ID: &object.%sID})", lex.Minuscule(ref), lex.Plural(ref), ref, ref)
+		buf.L("%s, err := Get%s(ctx, db, %s{ID: &object.%sID})", lex.Minuscule(ref), lex.Plural(ref), refMapping.ImportFilterType(), ref)
 
 		m.ifErrNotNil(buf, true, "nil", "err")
 		buf.L("result[i] = %s[0]", lex.Minuscule(ref))
@@ -618,6 +686,18 @@ func (m *Method) getRefs(buf *file.Buffer, parentTable string, refMapping *Mappi
 	refList := lex.Plural(refVar)
 	refParent := lex.CamelCase(m.entity)
 	refParentList := refParent + lex.PascalCase(refList)
+
+	if slices.Contains(FieldNames(refMapping.Filters), "ReferenceID") {
+		// Restrict the fetch to the parent object.
+		buf.L("if len(filters) == 0 {")
+		buf.L("filters = append(filters, %s{})", entityFilter(refStruct))
+		buf.L("}")
+		buf.N()
+		buf.L("for i := range filters {")
+		buf.L("filters[i].ReferenceID = []int{%sID}", refParent)
+		buf.L("}")
+		buf.N()
+	}
 
 	switch refMapping.Type {
 	case ReferenceTable:
@@ -714,7 +794,7 @@ func (m *Method) id(buf *file.Buffer) error {
 
 	defer m.end(buf)
 
-	buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "ID"))
+	buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "ID"))
 
 	m.ifErrNotNil(buf, true, "-1", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "ID")))
 
@@ -764,7 +844,7 @@ func (m *Method) exists(buf *file.Buffer) error {
 
 	defer m.end(buf)
 
-	buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "ID"))
+	buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "ID"))
 
 	m.ifErrNotNil(buf, true, "false", fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "ID")))
 
@@ -848,25 +928,25 @@ func (m *Method) create(buf *file.Buffer, replace bool) error {
 		buf.L("}")
 		buf.N()
 		buf.L("queryStr := fmt.Sprintf(%s, fillParent...)", stmtLocal)
-		createParams := ""
+		var createParams strings.Builder
 		columnFields := mapping.ColumnFields("ID")
 		if mapping.Type == ReferenceTable {
 			buf.L("for _, object := range objects {")
 		}
 
 		for i, field := range columnFields {
-			createParams += fmt.Sprintf("object.%s", field.Name)
+			fmt.Fprintf(&createParams, "object.%s", field.Name)
 			if i < len(columnFields) {
-				createParams += ", "
+				createParams.WriteString(", ")
 			}
 		}
 
 		refFields := mapping.RefFields()
 		if len(refFields) == 0 {
-			buf.L("_, err := db.ExecContext(ctx, queryStr, %s)", createParams)
+			buf.L("_, err := db.ExecContext(ctx, queryStr, %s)", createParams.String())
 			m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Insert failed for \"%%s_%s\" table: %%w", parentTablePrefix, err)`, lex.Plural(m.entity)))
 		} else {
-			buf.L("result, err := db.ExecContext(ctx, queryStr, %s)", createParams)
+			buf.L("result, err := db.ExecContext(ctx, queryStr, %s)", createParams.String())
 			m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Insert failed for \"%%s_%s\" table: %%w", parentTablePrefix, err)`, lex.Plural(m.entity)))
 			buf.L("id, err := result.LastInsertId()")
 			m.ifErrNotNil(buf, true, "fmt.Errorf(\"Failed to fetch ID: %w\", err)")
@@ -915,7 +995,7 @@ func (m *Method) create(buf *file.Buffer, replace bool) error {
 		buf.N()
 
 		buf.L("// Prepared statement to use. ")
-		buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, kind))
+		buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, kind))
 
 		if mapping.Type == AssociationTable {
 			m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, kind)))
@@ -986,13 +1066,14 @@ func (m *Method) create(buf *file.Buffer, replace bool) error {
 		buf.L("}")
 	}
 
-	if mapping.Type == ReferenceTable || mapping.Type == AssociationTable {
+	switch mapping.Type {
+	case ReferenceTable, AssociationTable:
 		buf.L("}")
 		buf.N()
 		buf.L("return nil")
-	} else if mapping.Type == MapTable {
+	case MapTable:
 		buf.L("return nil")
-	} else {
+	default:
 		buf.L("return id, nil")
 	}
 
@@ -1060,7 +1141,7 @@ func (m *Method) rename(buf *file.Buffer) error {
 
 	defer m.end(buf)
 
-	buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "rename"))
+	buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "rename"))
 
 	m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "rename")))
 
@@ -1135,7 +1216,6 @@ func (m *Method) update(buf *file.Buffer) error {
 				}
 			}
 		}()
-
 	}
 
 	nk := mapping.NaturalKey()
@@ -1160,12 +1240,12 @@ func (m *Method) update(buf *file.Buffer) error {
 		buf.L("err := Delete%s%s(ctx, db, %sID)", m.config["struct"], lex.Plural(ref), lex.Minuscule(m.config["struct"]))
 		m.ifErrNotNil(buf, true, "err")
 		buf.L("// Get new entry IDs.")
-		buf.L("%s := make([]%s, 0, len(%s%s))", refSlice, mapping.Name, lex.Minuscule(ref), lex.Plural(refMapping.Identifier().Name))
+		buf.L("%s := make([]%s, 0, len(%s%s))", refSlice, mapping.ImportType(), lex.Minuscule(ref), lex.Plural(refMapping.Identifier().Name))
 		buf.L("for _, entry := range %s%s {", lex.Minuscule(ref), lex.Plural(refMapping.Identifier().Name))
 		buf.L("refID, err := Get%sID(ctx, db, entry)", ref)
 		m.ifErrNotNil(buf, true, "err")
 		fields := fmt.Sprintf("%sID: %sID, %sID: int(refID)", m.config["struct"], lex.Minuscule(m.config["struct"]), ref)
-		buf.L("%s = append(%s, %s{%s})", refSlice, refSlice, mapping.Name, fields)
+		buf.L("%s = append(%s, %s{%s})", refSlice, refSlice, mapping.ImportType(), fields)
 		buf.L("}")
 		buf.N()
 		buf.L("err = Create%s%s(ctx, db, %s)", m.config["struct"], lex.Plural(ref), refSlice)
@@ -1207,7 +1287,7 @@ func (m *Method) update(buf *file.Buffer) error {
 
 		buf.L("id, err := Get%sID(ctx, db, %s)", lex.PascalCase(m.entity), mapping.FieldParams(nk))
 		m.ifErrNotNil(buf, true, "err")
-		buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "update"))
+		buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "update"))
 
 		m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "update")))
 
@@ -1313,13 +1393,14 @@ func (m *Method) delete(buf *file.Buffer, deleteOne bool) error {
 	}
 
 	defer m.end(buf)
-	if mapping.Type == AssociationTable {
-		buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "delete", m.config["struct"]+"ID"))
+	switch mapping.Type {
+	case AssociationTable:
+		buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "delete", m.config["struct"]+"ID"))
 
 		m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "delete", m.config["struct"]+"ID")))
 		buf.L("result, err := stmt.Exec(int(%sID))", lex.Minuscule(m.config["struct"]))
 		m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Delete \"%s\" entry failed: %%w", err)`, entityTable(m.entity, m.config["table"])))
-	} else if mapping.Type == ReferenceTable || mapping.Type == MapTable {
+	case ReferenceTable, MapTable:
 		stmtVar := stmtCodeVar(m.entity, "delete")
 		stmtLocal := stmtVar + "Local"
 		buf.L("%s := strings.ReplaceAll(%s, \"%%s_id\", fmt.Sprintf(\"%%s_id\", parentColumnPrefix))", stmtLocal, stmtVar)
@@ -1331,9 +1412,9 @@ func (m *Method) delete(buf *file.Buffer, deleteOne bool) error {
 		buf.L("queryStr := fmt.Sprintf(%s, fillParent...)", stmtLocal)
 		buf.L("result, err := db.ExecContext(ctx, queryStr, referenceID)")
 		m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Delete entry for \"%%s_%s\" failed: %%w", parentTablePrefix, err)`, m.entity))
-	} else {
+	default:
 		activeFilters := mapping.ActiveFilters(m.kind)
-		buf.L("stmt, err := Stmt(db, %s)", stmtCodeVar(m.entity, "delete", FieldNames(activeFilters)...))
+		buf.L("stmt, err := StmtContext(ctx, db, %s)", stmtCodeVar(m.entity, "delete", FieldNames(activeFilters)...))
 
 		for _, field := range activeFilters {
 			if util.IsNeitherFalseNorEmpty(field.Config.Get("marshal")) {
@@ -1347,8 +1428,16 @@ func (m *Method) delete(buf *file.Buffer, deleteOne bool) error {
 			}
 		}
 
+		filterArgs := make([]*Field, 0, len(activeFilters))
+		for _, f := range activeFilters {
+			filterArgs = append(filterArgs, f)
+			if util.IsNeitherFalseNorEmpty(f.Config.Get("nullable")) {
+				filterArgs = append(filterArgs, f)
+			}
+		}
+
 		m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Failed to get \"%s\" prepared statement: %%w", err)`, stmtCodeVar(m.entity, "delete", FieldNames(activeFilters)...)))
-		buf.L("result, err := stmt.Exec(%s)", mapping.FieldParamsMarshal(activeFilters))
+		buf.L("result, err := stmt.Exec(%s)", mapping.FieldParamsMarshal(filterArgs))
 		m.ifErrNotNil(buf, true, fmt.Sprintf(`fmt.Errorf("Delete \"%s\": %%w", err)`, entityTable(m.entity, m.config["table"])))
 	}
 

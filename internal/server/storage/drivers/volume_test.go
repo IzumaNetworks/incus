@@ -63,6 +63,21 @@ func Test_Volume_ConfigSizeFromSource(t *testing.T) {
 			size:   "20GiB",
 		},
 		{
+			// Check an image volume target grows to the source image size when its specified size
+			// is smaller, rather than erroring (the cached image volume must hold the full image).
+			vol:    Volume{driver: &nonBlockBackedDriver, volType: VolumeTypeImage, config: map[string]string{"size": "5GiB"}},
+			srcVol: Volume{volType: VolumeTypeImage, config: map[string]string{"volatile.rootfs.size": "10GiB"}},
+			err:    nil,
+			size:   "10GiB",
+		},
+		{
+			// Same as above but the smaller size comes from the pool's volume.size setting.
+			vol:    Volume{driver: &nonBlockBackedDriver, volType: VolumeTypeImage, poolConfig: map[string]string{"volume.size": "5GiB"}},
+			srcVol: Volume{volType: VolumeTypeImage, config: map[string]string{"volatile.rootfs.size": "10GiB"}},
+			err:    nil,
+			size:   "10GiB",
+		},
+		{
 			// Check returned size is empty when the container volume/pool doesn't specify a size and
 			// the pool is not block backed and the volume is container & fs.
 			vol:    Volume{driver: &nonBlockBackedDriver, volType: VolumeTypeContainer, contentType: ContentTypeFS, config: map[string]string{}},
@@ -108,5 +123,86 @@ func Test_Volume_ConfigSizeFromSource(t *testing.T) {
 		size, err := test.vol.ConfigSizeFromSource(test.srcVol)
 		assert.Equal(t, test.size, size)
 		assert.Equal(t, test.err, err)
+	}
+}
+
+// Test Volume_ConfigSizeFromHint.
+func Test_Volume_ConfigSizeFromHint(t *testing.T) {
+	nonBlockBackedDriver := dir{}
+	blockBackedDriver := lvm{}
+
+	tests := []struct {
+		vol     Volume
+		hint    string
+		minSize int64
+		err     bool
+		size    string
+	}{
+		{
+			// Check the pool's volume.size is used when there is no hint.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS, poolConfig: map[string]string{"volume.size": "5GiB"}},
+			size: "5GiB",
+		},
+		{
+			// Check a hint smaller than the default block size is used.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS},
+			hint: "1GiB",
+			size: "1073741824",
+		},
+		{
+			// Check the pool's volume.size is used when it's smaller than the hint.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS, poolConfig: map[string]string{"volume.size": "1GiB"}},
+			hint: "2GiB",
+			size: "1GiB",
+		},
+		{
+			// Check a cached image volume sized from the pool is reduced to the hint on reuse.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS, config: map[string]string{"block.filesystem": "ext4", "size": "5GiB"}, poolConfig: map[string]string{"volume.size": "5GiB"}},
+			hint: "1GiB",
+			size: "1073741824",
+		},
+		{
+			// Check the hint is ignored on non block backed pools.
+			vol:  Volume{driver: &nonBlockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS, poolConfig: map[string]string{"volume.size": "5GiB"}},
+			hint: "1GiB",
+			size: "5GiB",
+		},
+		{
+			// Check a VM image volume is grown to a hint larger than the default block size.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeBlock},
+			hint: "20GiB",
+			size: "21474836480",
+		},
+		{
+			// Check a VM image volume isn't shrunk to a hint smaller than the default block size.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeBlock},
+			hint: "1GiB",
+			size: "10GiB",
+		},
+		{
+			// Check a VM image volume uses the hint on any pool, as block volumes are always block backed.
+			vol:  Volume{driver: &nonBlockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeBlock, poolConfig: map[string]string{"volume.size": "5GiB"}},
+			hint: "20GiB",
+			size: "21474836480",
+		},
+		{
+			// Check a malformed hint is rejected.
+			vol:  Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS},
+			hint: "abc",
+			err:  true,
+		},
+		{
+			// Check a hint smaller than the image is rejected.
+			vol:     Volume{driver: &blockBackedDriver, volType: VolumeTypeImage, contentType: ContentTypeFS},
+			hint:    "1MiB",
+			minSize: 1024*1024 + 1,
+			err:     true,
+		},
+	}
+
+	for _, test := range tests {
+		size, err := test.vol.ConfigSizeFromHint(test.hint, test.minSize)
+		assert.Equal(t, test.size, size)
+		assert.Equal(t, test.err, err != nil)
 	}
 }

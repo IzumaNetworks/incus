@@ -9,12 +9,13 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdMonitor struct {
@@ -25,17 +26,20 @@ type cmdMonitor struct {
 	flagLogLevel    string
 	flagAllProjects bool
 	flagFormat      string
+	flagTarget      string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdMonitor) Command() *cobra.Command {
+var cmdMonitorUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdMonitor) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("monitor", i18n.G("[<remote>:]"))
+	cmd.Use = cli.U("monitor", cmdMonitorUsage...)
 	cmd.Short = i18n.G("Monitor a local or remote server")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Monitor a local or remote server
 
-By default the monitor will listen to all message types.`))
+By default the monitor will listen to all message types.`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus monitor --type=logging
     Only show log messages.
@@ -44,31 +48,31 @@ incus monitor --pretty --type=logging --loglevel=info
     Show a pretty log of messages with info level or higher.
 
 incus monitor --type=lifecycle
-    Only show lifecycle events.`))
+    Only show lifecycle events.
+
+incus monitor --target=server01 --type=logging
+    Only show log messages from a specific cluster member.`,
+	))
 	cmd.Hidden = true
 
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVar(&c.flagPretty, "pretty", false, i18n.G("Pretty rendering (short for --format=pretty)"))
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("Show events from all projects"))
-	cmd.Flags().StringArrayVar(&c.flagType, "type", nil, i18n.G("Event type to listen for")+"``")
-	cmd.Flags().StringVar(&c.flagLogLevel, "loglevel", "", i18n.G("Minimum level for log messages (only available when using pretty format)")+"``")
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", "yaml", i18n.G("Format (json|pretty|yaml)")+"``")
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagPretty, "pretty", i18n.G("Pretty rendering (short for --format=pretty)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllProjects, "all-projects", i18n.G("Show events from all projects"))
+	cli.AddStringArrayFlag(cmd.Flags(), &c.flagType, "type|t", i18n.G("Event type to listen for (may be passed multiple times)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagLogLevel, "loglevel", "", "", i18n.G("Minimum level for log messages (only available when using pretty format)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagFormat, "format|f", "yaml", "", i18n.G("Format (json|pretty|yaml)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdMonitor) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	var err error
-	var remote string
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
+func (c *cmdMonitor) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdMonitorUsage, cmd, args)
+	if err != nil {
 		return err
 	}
+
+	d := parsed[0].RemoteServer
 
 	if !slices.Contains([]string{"json", "pretty", "yaml"}, c.flagFormat) {
 		return fmt.Errorf(i18n.G("Invalid format: %s"), c.flagFormat)
@@ -83,22 +87,17 @@ func (c *cmdMonitor) Run(cmd *cobra.Command, args []string) error {
 		return errors.New(i18n.G("Log level filtering can only be used with pretty formatting"))
 	}
 
-	// Connect to the event source.
-	if len(args) == 0 {
-		remote, _, err = conf.ParseRemote("")
-		if err != nil {
-			return err
+	// Targeting
+	if c.flagTarget != "" {
+		if !d.IsClustered() {
+			return errors.New(i18n.G("To use --target, the destination remote must be a cluster"))
 		}
-	} else {
-		remote, _, err = conf.ParseRemote(args[0])
-		if err != nil {
-			return err
-		}
-	}
 
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
+		if !d.HasExtension("events_target") {
+			return errors.New(i18n.G("The server doesn't implement monitoring a specific cluster member"))
+		}
+
+		d = d.UseTarget(c.flagTarget)
 	}
 
 	var listener *incus.EventListener
@@ -120,15 +119,12 @@ func (c *cmdMonitor) Run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	chError := make(chan error, 1)
-
-	handler := func(event api.Event) {
+	for event := range listener.AddChannel(c.flagType, 0) {
 		if c.flagFormat == "pretty" {
 			// Parse the event.
 			record, err := event.ToLogging()
 			if err != nil {
-				chError <- err
-				return
+				return err
 			}
 
 			if record.Lvl == "dbug" {
@@ -138,13 +134,12 @@ func (c *cmdMonitor) Run(cmd *cobra.Command, args []string) error {
 			// Get the log level.
 			msgLevel, err := logrus.ParseLevel(record.Lvl)
 			if err != nil {
-				chError <- err
-				return
+				return err
 			}
 
 			// Check log level.
 			if msgLevel > logLevel {
-				return
+				continue
 			}
 
 			// Setup logrus.
@@ -167,60 +162,46 @@ func (c *cmdMonitor) Run(cmd *cobra.Command, args []string) error {
 
 			line, err := format.Format(entry)
 			if err != nil {
-				chError <- err
-				return
+				return err
 			}
 
 			fmt.Print(string(line))
-			return
+			continue
 		}
 
 		// Render as JSON (to expand RawMessage)
 		jsonRender, err := json.Marshal(&event)
 		if err != nil {
-			chError <- err
-			return
+			return err
 		}
 
 		// Read back to a clean interface
 		var rawEvent any
 		err = json.Unmarshal(jsonRender, &rawEvent)
 		if err != nil {
-			chError <- err
-			return
+			return err
 		}
 
 		// And now print the result.
 		var render []byte
 		switch c.flagFormat {
 		case "yaml":
-			render, err = yaml.Marshal(&rawEvent)
+			render, err = yaml.Dump(&rawEvent, yaml.WithV2Defaults())
 			if err != nil {
-				chError <- err
-				return
+				return err
 			}
 
 		case "json":
 			render, err = json.Marshal(&rawEvent)
 			if err != nil {
-				chError <- err
-				return
+				return err
 			}
 		}
 
 		fmt.Printf("%s\n\n", render)
 	}
 
-	_, err = listener.AddHandler(c.flagType, handler)
-	if err != nil {
-		return err
-	}
-
-	go func() {
-		chError <- listener.Wait()
-	}()
-
-	return <-chError
+	return listener.Wait()
 }
 
 func (c *cmdMonitor) unpackCtx(ctx []any) logrus.Fields {

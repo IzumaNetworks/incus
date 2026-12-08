@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/packages"
 
-	"github.com/lxc/incus/v6/cmd/generate-database/db"
+	"github.com/lxc/incus/v7/cmd/generate-database/db"
 )
 
 type Person struct {
@@ -34,7 +34,7 @@ func TestParse(t *testing.T) {
 	pkg, err := packages.Load(&packages.Config{
 		Mode:  packages.LoadTypes | packages.NeedTypesInfo,
 		Tests: true,
-	}, "")
+	}, ".")
 	require.NoError(t, err)
 
 	m, err := db.Parse(pkg[1].PkgPath, []*types.Package{pkg[1].Types}, "Teacher", "objects")

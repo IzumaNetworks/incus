@@ -11,9 +11,9 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 const fixtures string = `
@@ -68,7 +68,7 @@ func (s *dbTestSuite) CreateTestDb() (*Cluster, func()) {
 
 // Enter a transaction on the test in-memory DB.
 func (s *dbTestSuite) CreateTestTx() (*sql.Tx, func()) {
-	tx, err := s.db.DB().Begin()
+	tx, err := s.db.DB.Begin()
 	s.Nil(err)
 	commit := func() {
 		s.Nil(tx.Commit())

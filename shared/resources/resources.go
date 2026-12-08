@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // Cache to speed up concurrent runs.
@@ -81,6 +81,11 @@ func GetResources() (*api.Resources, error) {
 		return nil, fmt.Errorf("Failed to retrieve load information: %w", err)
 	}
 
+	serial, err := GetSerial()
+	if err != nil {
+		return nil, fmt.Errorf("Failed to retrieve serial information: %w", err)
+	}
+
 	// Build the final struct
 	resources := api.Resources{
 		CPU:     *cpu,
@@ -92,6 +97,7 @@ func GetResources() (*api.Resources, error) {
 		PCI:     *pci,
 		System:  *system,
 		Load:    *load,
+		Serial:  *serial,
 	}
 
 	// Update the cache.

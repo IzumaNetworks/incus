@@ -7,9 +7,9 @@ import (
 	_ "net/http/pprof" // pprof magic
 	"time"
 
-	"github.com/lxc/incus/v6/internal/ports"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/ports"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 func pprofCreateServer() *http.Server {
@@ -48,7 +48,9 @@ func (e *Endpoints) PprofUpdateAddress(address string) error {
 		address = internalUtil.CanonicalNetworkAddress(address, ports.HTTPDebugDefaultPort)
 	}
 
-	oldAddress := e.NetworkAddress()
+	e.cancelRetry(pprof)
+
+	oldAddress := e.PprofAddress()
 	if address == oldAddress {
 		return nil
 	}
@@ -92,10 +94,12 @@ func (e *Endpoints) PprofUpdateAddress(address string) error {
 		listener, err := getListener(address)
 		if err != nil {
 			// Attempt to revert to the previous address
-			listener, err1 := getListener(oldAddress)
-			if err1 == nil {
-				e.listeners[pprof] = *listener
-				e.serve(pprof)
+			if oldAddress != "" {
+				listener, err1 := getListener(oldAddress)
+				if err1 == nil {
+					e.listeners[pprof] = *listener
+					e.serve(pprof)
+				}
 			}
 
 			return err

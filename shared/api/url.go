@@ -61,7 +61,7 @@ func (u *URL) Project(projectName string) *URL {
 	return u
 }
 
-// Target sets the "target" query parameter in the URL if the clusterMemberName is not empty or "default".
+// Target sets the "target" query parameter in the URL if the clusterMemberName is not empty and not "none".
 func (u *URL) Target(clusterMemberName string) *URL {
 	if clusterMemberName != "" && clusterMemberName != "none" {
 		queryArgs := u.Query()
@@ -77,6 +77,13 @@ func (u *URL) WithQuery(key string, value string) *URL {
 	queryArgs := u.Query()
 	queryArgs.Add(key, value)
 	u.RawQuery = queryArgs.Encode()
+
+	return u
+}
+
+// Fragment sets the fragment of the URL.
+func (u *URL) Fragment(fragment string) *URL {
+	u.URL.Fragment = fragment
 
 	return u
 }

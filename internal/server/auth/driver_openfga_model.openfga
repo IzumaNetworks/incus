@@ -27,13 +27,16 @@ type image_alias
 type instance
   relations
     define project: [project]
+    define tag: [security_tag]
     define admin: [user, group#member] or admin from project
     define operator: [user, group#member] or admin or operator from project
     define user: [user, group#member] or operator or user from project
     define viewer: [user, group#member] or user or viewer from project
     define can_access_console: [user, group#member] or user
     define can_access_files: [user, group#member] or user
+    define can_connect_nbd: [user, group#member] or user
     define can_connect_sftp: [user, group#member] or user
+    define can_connect_tcp: [user, group#member] or user
     define can_edit: operator
     define can_exec: [user, group#member] or user
     define can_manage_backups: [user, group#member] or operator
@@ -44,8 +47,9 @@ type instance
 type network
   relations
     define project: [project]
+    define shared_with: [project]
     define can_edit: [user, group#member] or operator from project
-    define can_view: [user, group#member] or can_edit or viewer from project
+    define can_view: [user, group#member] or can_edit or viewer from project or viewer from shared_with
 
 type network_acl
   relations
@@ -99,6 +103,10 @@ type project
     define can_view_operations: [user, group#member] or user
     define can_view: viewer
 
+type security_tag
+  relations
+    define server: [server]
+
 type server
   relations
     define admin: [user, group#member]
@@ -137,3 +145,6 @@ type storage_volume
     define can_manage_backups: [user, group#member] or can_edit
     define can_manage_snapshots: [user, group#member] or can_edit
     define can_view: [user, group#member] or can_edit or viewer from project
+    define can_access_files: [user, group#member] or can_edit
+    define can_connect_nbd: [user, group#member] or can_edit
+    define can_connect_sftp: [user, group#member] or can_edit

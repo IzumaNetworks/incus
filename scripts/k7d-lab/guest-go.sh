@@ -44,7 +44,7 @@ done
 
 exec incus exec "${GUEST}" -- env HOME=/root sh -c '
 D=/root/go/deps
-export PATH=/usr/local/go/bin:/root/go/bin:$PATH GOTOOLCHAIN=local GOFLAGS=-tags=libsqlite3
+export PATH=/usr/local/go/bin:/root/go/bin:$PATH GOTOOLCHAIN=auto GOFLAGS=-tags=libsqlite3
 export CGO_CFLAGS="-I$D/raft/include/ -I$D/cowsql/include/" CGO_LDFLAGS="-L$D/raft/.libs -L$D/cowsql/.libs/"
 export LD_LIBRARY_PATH="$D/raft/.libs/:$D/cowsql/.libs/" CGO_LDFLAGS_ALLOW="(-Wl,-wrap,pthread_create)|(-Wl,-z,now)"
 cd '"${REMOTE_ROOT}${REL}"' && exec go '"${ARGS}"

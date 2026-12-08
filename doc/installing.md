@@ -101,7 +101,6 @@ There are two options currently available to Debian users.
 
     On Debian systems, running `apt install incus` will get Incus installed with all dependencies required for running containers and virtual machines.
     If you only wish to run containers in Incus, you can run just `apt install incus-base`.
-    If migrating from LXD, also run `apt install incus-extra` to get the `lxd-to-incus` command.
 
 1. Zabbly package repository
 
@@ -189,8 +188,6 @@ Install Incus with:
 
     zypper in incus
 
-If migrating from LXD, please also install `incus-tools` for `lxd-to-incus`.
-
 The default setup should work fine for most users, but if you intend to run many containers on your system you may wish to apply some custom `sysctl` settings [as suggested in the production deployments guide](./reference/server_settings.md).
 
 Please report packaging issues [here](https://bugzilla.opensuse.org/).
@@ -198,12 +195,12 @@ Make sure to mark the bug as being in the "Containers" component, to make sure t
 ```
 
 ```{group-tab} Rocky Linux
-RPM packages and their dependencies are not yet available from the Extra Packages for Enterprise Linux (EPEL) repository, but via the [`neil/incus`](https://copr.fedorainfracloud.org/coprs/neil/incus/) Community Project (COPR) repository for Rocky Linux 9 and the [`neelc/incus`](https://copr.fedorainfracloud.org/coprs/neelc/incus/) repository for Rocky Linux 10.
+RPM packages and their dependencies are not yet available from the Extra Packages for Enterprise Linux (EPEL) repository, but via the [`neelc/incus`](https://copr.fedorainfracloud.org/coprs/neelc/incus/) Community Project (COPR) repository for Rocky Linux 9 and 10.
 
 On Rocky Linux 9, ensure that the EPEL repository is installed for package dependencies and then install the COPR repository:
 
     dnf -y install epel-release
-    dnf copr enable neil/incus
+    dnf copr enable neelc/incus
 
 Ensure that the `CodeReady Builder` (`CRB`) is available for other package dependencies:
 
@@ -211,7 +208,7 @@ Ensure that the `CodeReady Builder` (`CRB`) is available for other package depen
 
 On Rocky Linux 10, ensure that the EPEL repository is installed for package dependencies and then install the COPR repository:
 
-    dnf config-manager --enable crb
+    dnf -y install epel-release
     cd /etc/yum.repos.d
     wget https://copr.fedorainfracloud.org/coprs/neelc/incus/repo/rhel+epel-10/neelc-incus-rhel+epel-10.repo
 
@@ -233,11 +230,10 @@ There are two options currently available to Ubuntu users.
     A native `incus` package is currently available in Ubuntu 24.04 LTS and later.
     On such systems, just running `apt install incus` will get Incus installed.
     To run virtual machines, also run `apt install qemu-system`.
-    If migrating from LXD, also run `apt install incus-tools` to get the `lxd-to-incus` command.
 
 1. Zabbly package repository
 
-    [Zabbly](https://zabbly.com) provides up to date and supported Incus packages for Ubuntu LTS releases (22.04 and 24.04).
+    [Zabbly](https://zabbly.com) provides up to date and supported Incus packages for Ubuntu LTS releases (22.04, 24.04, and 26.04).
     Those packages contain everything needed to use all Incus features.
 
     Up to date installation instructions may be found here: [`https://github.com/zabbly/incus`](https://github.com/zabbly/incus)
@@ -269,6 +265,13 @@ The builds for other operating systems include only the client, not the server.
 ```
 
 ````{tabs}
+
+```{group-tab} FreeBSD
+
+The Incus client is packaged in FreeBSD Ports and can be installed with:
+
+    pkg install incus-client
+```
 
 ```{group-tab} macOS
 
@@ -321,8 +324,9 @@ To install it using Chocolatey or Winget, follow the instructions below:
 You can also find native builds of the Incus client on [GitHub](https://github.com/lxc/incus/actions):
 
 - Incus client for Linux: [`bin.linux.incus.aarch64`](https://github.com/lxc/incus/releases/latest/download/bin.linux.incus.aarch64), [`bin.linux.incus.x86_64`](https://github.com/lxc/incus/releases/latest/download/bin.linux.incus.x86_64)
-- Incus client for Windows: [`bin.windows.incus.aarch64.exe`](https://github.com/lxc/incus/releases/latest/download/bin.windows.incus.aarch64.exe), [`bin.windows.incus.x86_64.exe`](https://github.com/lxc/incus/releases/latest/download/bin.windows.incus.x86_64.exe)
+- Incus client for FreeBSD: [`bin.freebsd.incus.aarch64`](https://github.com/lxc/incus/releases/latest/download/bin.freebsd.incus.aarch64), [`bin.freebsd.incus.x86_64`](https://github.com/lxc/incus/releases/latest/download/bin.freebsd.incus.x86_64)
 - Incus client for macOS: [`bin.macos.incus.aarch64`](https://github.com/lxc/incus/releases/latest/download/bin.macos.incus.aarch64), [`bin.macos.incus.x86_64`](https://github.com/lxc/incus/releases/latest/download/bin.macos.incus.x86_64)
+- Incus client for Windows: [`bin.windows.incus.aarch64.exe`](https://github.com/lxc/incus/releases/latest/download/bin.windows.incus.aarch64.exe), [`bin.windows.incus.x86_64.exe`](https://github.com/lxc/incus/releases/latest/download/bin.windows.incus.x86_64.exe)
 
 (installing_from_source)=
 ## Install Incus from source
@@ -346,7 +350,7 @@ Also you can find the package you need with the binary name from [Alpine Linux p
 
 Install the main dependencies:
 
-    apk add acl attr ca-certificates cgmanager dbus dnsmasq lxc libintl iproute2 iptables netcat-openbsd rsync squashfs-tools shadow-uidmap tar xz
+    apk add acl attr ca-certificates cgmanager dbus dnsmasq lxc libintl iproute2 nftables netcat-openbsd rsync squashfs-tools shadow-uidmap tar xz
 
 Install the extra dependencies for running virtual machines:
 
@@ -366,7 +370,7 @@ Also, due to a [`gettext` issue](https://github.com/gosexy/gettext/issues/1), yo
 Install the build and required runtime dependencies with:
 
     sudo apt update
-    sudo apt install acl attr autoconf automake dnsmasq-base git golang-go libacl1-dev libcap-dev liblxc1 lxc-dev libsqlite3-dev libtool libudev-dev liblz4-dev libuv1-dev make pkg-config rsync squashfs-tools tar tcl xz-utils ebtables
+    sudo apt install acl attr autoconf automake dnsmasq-base git golang-go libacl1-dev libcap-dev liblxc1 lxc-dev libsqlite3-dev libtool libudev-dev liblz4-dev libuv1-dev make pkg-config rsync squashfs-tools tar tcl xz-utils nftables
 
 ****NOTE:**** The version of `golang-go` in your version of Debian or Ubuntu may not be sufficient to build Incus (see {ref}`requirements-go`).
 In such cases, you may need to install a newer Go version [from upstream](https://go.dev/doc/install).
@@ -398,7 +402,7 @@ You can get the development resources required to build Incus on your OpenSUSE T
 
 In addition, for normal operation, you'll also likely need:
 
-    sudo zypper install dnsmasq squashfs xz rsync tar attr acl qemu qemu-img qemu-spice qemu-hw-display-virtio-gpu-pci iptables ebtables nftables
+    sudo zypper install dnsmasq squashfs xz rsync tar attr acl qemu qemu-img qemu-spice qemu-hw-display-virtio-gpu-pci nftables
 
 For using NVIDIA GPUs inside containers, you will need the NVIDIA container tools and LXC hooks:
 
@@ -435,8 +439,8 @@ The Incus release tarballs bundle a complete dependency tree as well as a
 local copy of `libraft` and `libcowsql` for Incus' database setup.
 
 ```bash
-tar zxvf incus-6.0.0.tar.gz
-cd incus-6.0.0
+tar zxvf incus-7.0.0.tar.gz
+cd incus-7.0.0
 ```
 
 This will unpack the release tarball and place you inside of the source tree.

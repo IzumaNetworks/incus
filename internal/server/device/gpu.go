@@ -3,25 +3,27 @@ package device
 import (
 	"fmt"
 
-	"github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 func gpuValidationRules(requiredFields []string, optionalFields []string) map[string]func(value string) error {
 	// Define a set of default validators for each field name.
 	defaultValidators := map[string]func(value string) error{
-		"vendorid":  validate.Optional(validate.IsDeviceID),
-		"productid": validate.Optional(validate.IsDeviceID),
-		"id":        validate.IsAny,
-		"pci":       validate.IsPCIAddress,
-		"uid":       unixValidUserID,
-		"gid":       unixValidUserID,
-		"mode":      unixValidOctalFileMode,
-		"mig.gi":    validate.IsUint8,
-		"mig.ci":    validate.IsUint8,
-		"mig.uuid":  gpuValidMigUUID,
-		"mdev":      validate.IsAny,
+		"vendorid":      validate.Optional(validate.IsDeviceID),
+		"productid":     validate.Optional(validate.IsDeviceID),
+		"id":            validate.IsAny,
+		"pci":           validate.IsPCIAddress,
+		"uid":           unixValidUserID,
+		"gid":           unixValidUserID,
+		"mode":          unixValidOctalFileMode,
+		"mig.gi":        validate.IsUint8,
+		"mig.ci":        validate.IsUint8,
+		"mig.uuid":      gpuValidMigUUID,
+		"mdev":          validate.IsAny,
+		"blob.size":     validate.Optional(validate.IsSize),
+		"nvidia.clique": validate.IsInRange(0, 15),
 	}
 
 	validators := map[string]func(value string) error{}
@@ -71,8 +73,8 @@ func gpuValidationRules(requiredFields []string, optionalFields []string) map[st
 // Check if the device matches the given GPU card.
 // It matches based on vendorid, pci, productid or id setting of the device.
 func gpuSelected(device config.Device, gpu api.ResourcesGPUCard) bool {
-	return !((device["vendorid"] != "" && gpu.VendorID != device["vendorid"]) ||
-		(device["pci"] != "" && gpu.PCIAddress != device["pci"]) ||
-		(device["productid"] != "" && gpu.ProductID != device["productid"]) ||
-		(device["id"] != "" && (gpu.DRM == nil || fmt.Sprintf("%d", gpu.DRM.ID) != device["id"])))
+	return (device["vendorid"] == "" || gpu.VendorID == device["vendorid"]) &&
+		(device["pci"] == "" || gpu.PCIAddress == device["pci"]) &&
+		(device["productid"] == "" || gpu.ProductID == device["productid"]) &&
+		(device["id"] == "" || (gpu.DRM != nil && fmt.Sprintf("%d", gpu.DRM.ID) == device["id"]))
 }

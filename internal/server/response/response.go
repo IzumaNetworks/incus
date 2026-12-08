@@ -14,11 +14,12 @@ import (
 	"sync"
 	"time"
 
-	incus "github.com/lxc/incus/v6/client"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/tcp"
+	incus "github.com/lxc/incus/v7/client"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/tcp"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var debug bool
@@ -40,10 +41,18 @@ type devIncusResponse struct {
 	content     any
 	code        int
 	contentType string
+	headers     map[string]string
 }
 
+// Render writes the response to the provided http.ResponseWriter.
 func (r *devIncusResponse) Render(w http.ResponseWriter) error {
 	var err error
+
+	if r.headers != nil {
+		for h, v := range r.headers {
+			w.Header().Set(h, v)
+		}
+	}
 
 	if r.code != http.StatusOK {
 		http.Error(w, fmt.Sprintf("%s", r.content), r.code)
@@ -105,6 +114,15 @@ func DevIncusResponse(code int, content any, contentType string, rawResponse boo
 	return &devIncusResponse{content: content, code: code, contentType: contentType}
 }
 
+// DevIncusResponseHeaders returns a new devIncusResponse with headers.
+func DevIncusResponseHeaders(code int, content any, contentType string, rawResponse bool, headers map[string]string) Response {
+	if rawResponse {
+		return SyncResponseHeaders(true, content, headers)
+	}
+
+	return &devIncusResponse{content: content, code: code, contentType: contentType, headers: headers}
+}
+
 // Sync response.
 type syncResponse struct {
 	success   bool
@@ -152,6 +170,7 @@ func SyncResponsePlain(success bool, compress bool, metadata string) Response {
 	return &syncResponse{success: success, metadata: metadata, plaintext: true, compress: compress}
 }
 
+// Render writes the response to the provided http.ResponseWriter.
 func (r *syncResponse) Render(w http.ResponseWriter) error {
 	// Set an appropriate ETag header
 	if r.etag != nil {
@@ -211,7 +230,7 @@ func (r *syncResponse) Render(w http.ResponseWriter) error {
 		if r.metadata != nil {
 			if r.compress {
 				comp := gzip.NewWriter(w)
-				defer comp.Close()
+				defer logger.WarnOnError(comp.Close, "Failed to close gzip writer")
 
 				_, err := comp.Write([]byte(r.metadata.(string)))
 				if err != nil {
@@ -343,6 +362,7 @@ func (r *errorResponse) Code() int {
 	return r.code
 }
 
+// Render writes the response to the provided http.ResponseWriter.
 func (r *errorResponse) Render(w http.ResponseWriter) error {
 	var output io.Writer
 
@@ -411,6 +431,7 @@ func FileResponse(r *http.Request, files []FileResponseEntry, headers map[string
 	return &fileResponse{r, files, headers}
 }
 
+// Render writes the response to the provided http.ResponseWriter.
 func (r *fileResponse) Render(w http.ResponseWriter) error {
 	if r.headers != nil {
 		for k, v := range r.headers {
@@ -443,7 +464,7 @@ func (r *fileResponse) Render(w http.ResponseWriter) error {
 				return err
 			}
 
-			defer func() { _ = f.Close() }()
+			defer logger.WarnOnError(f.Close, "Failed to close file")
 
 			fi, err := f.Stat()
 			if err != nil {
@@ -470,38 +491,45 @@ func (r *fileResponse) Render(w http.ResponseWriter) error {
 
 	// Now the complex multipart answer.
 	mw := multipart.NewWriter(w)
-	defer func() { _ = mw.Close() }()
+	defer logger.WarnOnError(mw.Close, "Failed to close multipart writer")
 
 	w.Header().Set("Content-Type", mw.FormDataContentType())
 	w.Header().Set("Transfer-Encoding", "chunked")
 
 	for _, entry := range r.files {
-		var rd io.Reader
-		if entry.File != nil {
-			rd = entry.File
-		} else {
-			fd, err := os.Open(entry.Path)
+		err := func() error {
+			var rd io.Reader
+			if entry.File != nil {
+				rd = entry.File
+			} else {
+				fd, err := os.Open(entry.Path)
+				if err != nil {
+					return err
+				}
+
+				defer logger.WarnOnError(fd.Close, "Failed to close file")
+
+				rd = fd
+			}
+
+			fw, err := mw.CreateFormFile(entry.Identifier, entry.Filename)
 			if err != nil {
 				return err
 			}
 
-			defer func() { _ = fd.Close() }()
+			_, err = util.SafeCopy(fw, rd)
+			if err != nil {
+				return err
+			}
 
-			rd = fd
-		}
+			if entry.Cleanup != nil {
+				entry.Cleanup()
+			}
 
-		fw, err := mw.CreateFormFile(entry.Identifier, entry.Filename)
+			return nil
+		}()
 		if err != nil {
 			return err
-		}
-
-		_, err = io.Copy(fw, rd)
-		if err != nil {
-			return err
-		}
-
-		if entry.Cleanup != nil {
-			entry.Cleanup()
 		}
 	}
 
@@ -531,6 +559,7 @@ func ForwardedResponse(client incus.InstanceServer, request *http.Request) Respo
 	}
 }
 
+// Render writes the response to the provided http.ResponseWriter.
 func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 	info, err := r.client.GetConnectionInfo()
 	if err != nil {
@@ -547,6 +576,8 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 		forwarded.Header.Set(key, r.request.Header.Get(key))
 	}
 
+	forwarded.Header.Set("X-Incus-forwarded-host", r.request.Host)
+
 	httpClient, err := r.client.GetHTTPClient()
 	if err != nil {
 		return err
@@ -561,11 +592,14 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 		w.Header().Set(key, response.Header.Get(key))
 	}
 
-	if w.Header().Get("Connection") != "keep-alive" {
-		w.WriteHeader(response.StatusCode)
+	// Send the headers with no wait, long operations send body after completion this avoids ResponseHeaderTimeout errors on clients.
+	w.WriteHeader(response.StatusCode)
+	f, ok := w.(http.Flusher)
+	if ok {
+		f.Flush()
 	}
 
-	_, err = io.Copy(w, response.Body)
+	_, err = util.SafeCopy(w, response.Body)
 	return err
 }
 
@@ -587,6 +621,7 @@ func ManualResponse(hook func(w http.ResponseWriter) error) Response {
 	return &manualResponse{hook: hook}
 }
 
+// Render writes the response to the provided http.ResponseWriter.
 func (r *manualResponse) Render(w http.ResponseWriter) error {
 	return r.hook(w)
 }
@@ -610,29 +645,52 @@ func Unauthorized(err error) Response {
 	return &errorResponse{http.StatusUnauthorized, message}
 }
 
-// SFTPResponse upgrades the connection for sftp and connects to the backend server.
-func SFTPResponse(r *http.Request, conn net.Conn) Response {
-	return &sftpResponse{req: r, conn: conn}
+// UpgradeResponse upgrades the connection and connects to the backend server.
+func UpgradeResponse(r *http.Request, conn net.Conn, protocol string, cleanup func()) Response {
+	return &upgradeResponse{req: r, conn: conn, protocol: protocol, cleanup: cleanup}
 }
 
-type sftpResponse struct {
-	req  *http.Request
-	conn net.Conn
+type upgradeResponse struct {
+	req      *http.Request
+	conn     net.Conn
+	protocol string
+	cleanup  func()
+}
+
+var (
+	upgradedConnsMu sync.Mutex
+	upgradedConns   = map[*upgradeResponse]net.Conn{}
+)
+
+// CloseUpgradedConnections closes the hijacked connections whose request matches.
+func CloseUpgradedConnections(match func(r *http.Request) bool) {
+	upgradedConnsMu.Lock()
+	defer upgradedConnsMu.Unlock()
+
+	for resp, conn := range upgradedConns {
+		if match(resp.req) {
+			_ = conn.Close()
+		}
+	}
 }
 
 // String returns the response type name.
-func (r *sftpResponse) String() string {
-	return "sftp handler"
+func (r *upgradeResponse) String() string {
+	return r.protocol + " handler"
 }
 
 // Code returns the HTTP code.
-func (r *sftpResponse) Code() int {
+func (r *upgradeResponse) Code() int {
 	return http.StatusOK
 }
 
 // Render handles the HTTP connection.
-func (r *sftpResponse) Render(w http.ResponseWriter) error {
-	defer func() { _ = r.conn.Close() }()
+func (r *upgradeResponse) Render(w http.ResponseWriter) error {
+	if r.cleanup != nil {
+		defer r.cleanup()
+	}
+
+	defer logger.WarnOnErrorExcept(r.conn.Close, []error{net.ErrClosed}, "Failed to close connection")
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -644,7 +702,18 @@ func (r *sftpResponse) Render(w http.ResponseWriter) error {
 		return api.StatusErrorf(http.StatusInternalServerError, "Failed to hijack connection: %v", err)
 	}
 
-	defer func() { _ = remoteConn.Close() }()
+	defer logger.WarnOnErrorExcept(remoteConn.Close, []error{net.ErrClosed}, "Failed to close remote connection")
+
+	// Keep track of it so a lost trust can end it.
+	upgradedConnsMu.Lock()
+	upgradedConns[r] = remoteConn
+	upgradedConnsMu.Unlock()
+
+	defer func() {
+		upgradedConnsMu.Lock()
+		delete(upgradedConns, r)
+		upgradedConnsMu.Unlock()
+	}()
 
 	remoteTCP, _ := tcp.ExtractConn(remoteConn)
 	if remoteTCP != nil {
@@ -655,9 +724,18 @@ func (r *sftpResponse) Render(w http.ResponseWriter) error {
 		}
 	}
 
-	err = Upgrade(remoteConn, "sftp")
+	err = Upgrade(remoteConn, r.protocol)
 	if err != nil {
 		return api.StatusErrorf(http.StatusInternalServerError, "%s", err.Error())
+	}
+
+	if r.protocol == "nbd" {
+		// A bit of a hack to handle the fact that NBD is a protocol where
+		// the server speaks first, immediately sending a connection header when
+		// processing a new connection. This immediate bit of raw data can hit the
+		// client prior to it having completed the HTTP part of the upgrade,
+		// causing that header message to get dropped.
+		time.Sleep(250 * time.Millisecond)
 	}
 
 	ctx, cancel := context.WithCancel(r.req.Context())
@@ -667,28 +745,28 @@ func (r *sftpResponse) Render(w http.ResponseWriter) error {
 	})
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, err := io.Copy(remoteConn, r.conn)
+	wg.Go(func() {
+		_, err := util.SafeCopy(remoteConn, r.conn)
 		if err != nil {
 			if ctx.Err() == nil {
-				l.Warn("Failed copying SFTP instance connection to remote connection", logger.Ctx{"err": err})
+				l.Warn("Failed copying data from local to remote connection", logger.Ctx{"err": err})
 			}
 		}
-		cancel()               // Cancel context first so when remoteConn is closed it doesn't cause a warning.
-		_ = remoteConn.Close() // Trigger the cancellation of the io.Copy reading from remoteConn.
-	}()
 
-	_, err = io.Copy(r.conn, remoteConn)
+		cancel()               // Cancel context first so when remoteConn is closed it doesn't cause a warning.
+		_ = remoteConn.Close() // Trigger the cancellation of the util.SafeCopy reading from remoteConn.
+	})
+
+	_, err = util.SafeCopy(r.conn, remoteConn)
 	if err != nil {
 		if ctx.Err() == nil {
-			l.Warn("Failed copying SFTP remote connection to instance connection", logger.Ctx{"err": err})
+			l.Warn("Failed copying data from remote to local connection", logger.Ctx{"err": err})
 		}
 	}
+
 	cancel() // Cancel context first so when conn is closed it doesn't cause a warning.
 
-	err = r.conn.Close() // Trigger the cancellation of the io.Copy reading from conn.
+	err = r.conn.Close() // Trigger the cancellation of the util.SafeCopy reading from conn.
 	if err != nil {
 		return fmt.Errorf("Failed closing connection to remote server: %w", err)
 	}
@@ -696,4 +774,48 @@ func (r *sftpResponse) Render(w http.ResponseWriter) error {
 	wg.Wait() // Wait for copy go routine to finish.
 
 	return nil
+}
+
+type pipeResponse struct {
+	req    *http.Request
+	reader *io.PipeReader
+}
+
+// PipeResponse returns a new pipe response.
+func PipeResponse(r *http.Request, reader *io.PipeReader) Response {
+	return &pipeResponse{r, reader}
+}
+
+// Code returns the HTTP code.
+func (r *pipeResponse) Code() int {
+	return http.StatusOK
+}
+
+// Render writes the response.
+func (r *pipeResponse) Render(w http.ResponseWriter) error {
+	defer logger.WarnOnError(r.reader.Close, "Failed to close reader")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(r.Code())
+
+	// We really want to flush the headers now, so that we do not hit a timeout on the receiver side
+	// in the case of slow optimized storage export.
+	flusher, ok := w.(http.Flusher)
+	if ok {
+		flusher.Flush()
+	}
+
+	_, err := util.SafeCopy(w, r.reader)
+	if err != nil {
+		// It's too late to send a clean error back to the client, so
+		// instead use the Go HTTP ErrAbortHandler logic to terminate the
+		// connection. This does not cause the daemon itself to panic.
+		panic(http.ErrAbortHandler)
+	}
+
+	return nil
+}
+
+// String returns a quick description of the response.
+func (r *pipeResponse) String() string {
+	return "pipe handler"
 }

@@ -12,16 +12,17 @@ import (
 
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/linux"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/logger"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/linux"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 var (
 	mu           sync.RWMutex
 	connections  uint64
 	transactions uint64
+	setupMu      sync.Mutex
 )
 
 var projectNames []string
@@ -30,16 +31,16 @@ type cmdDaemon struct {
 	flagGroup string
 }
 
-func (c *cmdDaemon) Command() *cobra.Command {
+func (c *cmdDaemon) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "incus-user"
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 	cmd.Flags().StringVar(&c.flagGroup, "group", "", "The group of users that will be allowed to talk to incus-user"+"``")
 
 	return cmd
 }
 
-func (c *cmdDaemon) Run(cmd *cobra.Command, args []string) error {
+func (c *cmdDaemon) run(cmd *cobra.Command, args []string) error {
 	// Only root should run this.
 	if os.Geteuid() != 0 {
 		return errors.New("This must be run as root")
@@ -106,7 +107,7 @@ func (c *cmdDaemon) Run(cmd *cobra.Command, args []string) error {
 		listener = unixListener
 
 		// Automatically shutdown after inactivity.
-		go func() {
+		go func(unixListener *net.UnixListener) {
 			for {
 				time.Sleep(30 * time.Second)
 
@@ -128,12 +129,18 @@ func (c *cmdDaemon) Run(cmd *cobra.Command, args []string) error {
 					mu.RUnlock()
 
 					// Daemon has been inactive for 10s, exit.
-					os.Exit(0)
+					logger.Info("Daemon has been inactive, shutting down")
+					err := unixListener.Close()
+					if err != nil {
+						logger.Errorf("Failed to close Unix listener: %v", err)
+					}
+
+					return
 				}
 
 				mu.RUnlock()
 			}
-		}()
+		}(listener)
 	} else {
 		// Create our own socket.
 		unixPath := internalUtil.VarPath("unix.socket.user")
@@ -186,6 +193,10 @@ func (c *cmdDaemon) Run(cmd *cobra.Command, args []string) error {
 		// Accept new connection.
 		conn, err := listener.AcceptUnix()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+
 			logger.Errorf("Failed to accept new connection: %v", err)
 			continue
 		}

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
+	"time"
 
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // Action indicates the operation action type.
@@ -36,6 +38,9 @@ const ActionUpdate Action = "update"
 // ActionDelete for deleting an instance.
 const ActionDelete Action = "delete"
 
+// ActionRename for renaming an instance.
+const ActionRename Action = "rename"
+
 // ActionMigrate for migrating an instance.
 const ActionMigrate Action = "migrate"
 
@@ -44,7 +49,7 @@ const ActionConsoleRetrieve Action = "console_retrieve"
 
 // ErrNonReusuableSucceeded is returned when no operation is created due to having to wait for a matching
 // non-reusuable operation that has now completed successfully.
-var ErrNonReusuableSucceeded error = errors.New("A matching non-reusable operation has now succeeded")
+var ErrNonReusuableSucceeded = errors.New("A matching non-reusable operation has now succeeded")
 
 var (
 	instanceOperationsLock sync.Mutex
@@ -54,13 +59,25 @@ var (
 // InstanceOperation operation locking.
 type InstanceOperation struct {
 	action            Action
-	chanDone          chan error
+	chanDone          chan struct{}
 	err               error
 	projectName       string
 	instanceName      string
 	reusable          bool
 	instanceInitiated bool
 	op                *operations.Operation
+	createdAt         time.Time
+}
+
+// Info describes a held instance operation lock.
+type Info struct {
+	Project           string    `json:"project"`
+	Instance          string    `json:"instance"`
+	Action            Action    `json:"action"`
+	Reusable          bool      `json:"reusable"`
+	InstanceInitiated bool      `json:"instance_initiated"`
+	Operation         string    `json:"operation"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // Create creates a new operation lock for an Instance if one does not already exist and returns it.
@@ -93,8 +110,9 @@ func Create(projectName string, instanceName string, apiOp *operations.Operation
 	op.instanceName = instanceName
 	op.action = action
 	op.reusable = createReusuable
-	op.chanDone = make(chan error)
+	op.chanDone = make(chan struct{})
 	op.op = apiOp
+	op.createdAt = time.Now()
 
 	instanceOperations[opKey] = op
 	logger.Debug("Instance operation lock created", logger.Ctx{"project": op.projectName, "instance": op.instanceName, "action": op.action, "reusable": op.reusable})
@@ -139,7 +157,8 @@ func CreateWaitGet(projectName string, instanceName string, apiOp *operations.Op
 	}
 
 	// Operation action matches one the inheritable actions, return the operation.
-	if op.ActionMatch(inheritableActions...) {
+	// Locks taken by the instance itself (stop hook) are never shared with other requests.
+	if op.ActionMatch(inheritableActions...) && !op.GetInstanceInitiated() {
 		logger.Debug("Instance operation lock inherited", logger.Ctx{"project": op.projectName, "instance": op.instanceName, "action": op.action, "reusable": op.reusable, "inheritedByAction": action})
 
 		return op, nil
@@ -159,6 +178,40 @@ func Get(projectName string, instanceName string) *InstanceOperation {
 	opKey := project.Instance(projectName, instanceName)
 
 	return instanceOperations[opKey]
+}
+
+// List returns the currently held instance operation locks, sorted by project and instance.
+func List() []Info {
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	infos := make([]Info, 0, len(instanceOperations))
+	for _, op := range instanceOperations {
+		info := Info{
+			Project:           op.projectName,
+			Instance:          op.instanceName,
+			Action:            op.action,
+			Reusable:          op.reusable,
+			InstanceInitiated: op.instanceInitiated,
+			CreatedAt:         op.createdAt,
+		}
+
+		if op.op != nil {
+			info.Operation = op.op.ID()
+		}
+
+		infos = append(infos, info)
+	}
+
+	sort.Slice(infos, func(i, j int) bool {
+		if infos[i].Project != infos[j].Project {
+			return infos[i].Project < infos[j].Project
+		}
+
+		return infos[i].Instance < infos[j].Instance
+	})
+
+	return infos
 }
 
 // Action returns operation's action.

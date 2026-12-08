@@ -5,18 +5,22 @@ test_network_acl() {
     # Check basic ACL creation, listing, deletion and project namespacing support.
     ! incus network acl create 192.168.1.1 || false # Don't allow non-hostname compatible names.
     incus network acl create testacl
-    incus project create testproj -c features.networks=true
-    incus project create testproj2 -c features.networks=false
-    incus network acl create testacl --project testproj
-    incus project show testproj | grep testacl # Check project sees testacl using it.
-    ! incus network acl create testacl --project testproj2 || false
     incus network acl ls | grep testacl
-    incus network acl ls --project testproj | grep testacl
+    if incus project create testproj -c features.networks=true; then
+        incus project create testproj2 -c features.networks=false
+        incus network acl create testacl --project testproj
+        incus project show testproj | grep testacl # Check project sees testacl using it.
+        ! incus network acl create testacl --project testproj2 || false
+        incus network acl ls --project testproj | grep testacl
+        incus network acl delete testacl --project testproj
+        ! incus network acl ls --project testproj | grep testacl || false
+        incus project delete testproj
+        incus project delete testproj2
+    else
+        echo "==> SKIP: Skipping project-specific network ACL tests as OVN isn't available"
+    fi
     incus network acl delete testacl
-    incus network acl delete testacl --project testproj
     ! incus network acl ls | grep testacl || false
-    ! incus network acl ls --project testproj | grep testacl || false
-    incus project delete testproj
     incus network acl create testacl --description "Test description"
     incus network acl list | grep -q -F 'Test description'
     incus network acl show testacl | grep -q -F 'description: Test description'
@@ -120,4 +124,22 @@ EOF
     ! incus network acl get testacl2 user.somekey | grep foo || false
 
     incus network acl delete testacl2
+
+    # Verify ACL changes work when the ACL is used by an instance NIC in a different project.
+    brName="inct$$"
+    projName="testacl3306"
+    incus network create "${brName}" ipv4.address=192.0.2.1/24 ipv6.address=none
+    incus network acl create "${brName}A"
+    incus project create "${projName}" -c features.images=false
+    incus profile device add default root disk path="/" pool="incustest-$(basename "${INCUS_DIR}")" --project "${projName}"
+    incus init testimage "${projName}c1" --project "${projName}"
+    incus config device add "${projName}c1" eth0 nic network="${brName}" security.acls="${brName}A" --project "${projName}"
+
+    incus network acl rule add "${brName}A" ingress action=allow source=192.0.2.2/32
+
+    incus delete -f "${projName}c1" --project "${projName}"
+    incus profile device remove default root --project "${projName}"
+    incus project delete "${projName}"
+    incus network acl delete "${brName}A"
+    incus network delete "${brName}"
 }

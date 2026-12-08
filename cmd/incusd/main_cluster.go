@@ -7,26 +7,23 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	"github.com/cowsql/go-cowsql/client"
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/sys/unix"
-	"gopkg.in/yaml.v2"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/ports"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/sys"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/termios"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/ports"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 type cmdAdmin struct {
@@ -103,12 +100,10 @@ type ClusterConfig struct {
 
 // ToRaftNode converts a ClusterConfig struct to a RaftNode struct.
 func (c ClusterMember) ToRaftNode() (*db.RaftNode, error) {
-	node := &db.RaftNode{
-		NodeInfo: client.NodeInfo{
-			ID:      c.ID,
-			Address: c.Address,
-		},
-		Name: c.Name,
+	raftNode := &db.RaftNode{
+		ID:      c.ID,
+		Address: c.Address,
+		Name:    c.Name,
 	}
 
 	var role db.RaftRole
@@ -123,9 +118,9 @@ func (c ClusterMember) ToRaftNode() (*db.RaftNode, error) {
 		return nil, fmt.Errorf("unknown raft role: %q", c.Role)
 	}
 
-	node.Role = role
+	raftNode.Role = role
 
-	return node, nil
+	return raftNode, nil
 }
 
 type cmdClusterEdit struct {
@@ -174,19 +169,19 @@ func (c *cmdClusterEdit) run(_ *cobra.Command, _ []string) error {
 		return err
 	}
 
-	segmentID, err := db.DqliteLatestSegment()
+	segmentID, err := db.CowsqlLatestSegment()
 	if err != nil {
 		return err
 	}
 
 	config := ClusterConfig{Members: []ClusterMember{}}
 
-	for _, node := range nodes {
-		member := ClusterMember{ID: node.ID, Name: node.Name, Address: node.Address, Role: node.Role.String()}
+	for _, raftNode := range nodes {
+		member := ClusterMember{ID: raftNode.ID, Name: raftNode.Name, Address: raftNode.Address, Role: raftNode.Role.String()}
 		config.Members = append(config.Members, member)
 	}
 
-	data, err := yaml.Marshal(config)
+	data, err := yaml.Dump(config, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -202,7 +197,7 @@ func (c *cmdClusterEdit) run(_ *cobra.Command, _ []string) error {
 			data = []byte(fmt.Sprintf(SegmentComment, segmentID) + "\n\n" + string(data))
 		}
 
-		content, err = textEditor("", data)
+		content, err = cli.TextEditor("", data)
 		if err != nil {
 			return err
 		}
@@ -210,13 +205,13 @@ func (c *cmdClusterEdit) run(_ *cobra.Command, _ []string) error {
 
 	for {
 		newConfig := ClusterConfig{}
-		err = yaml.Unmarshal(content, &newConfig)
+		err = yaml.Load(content, &newConfig)
 		if err == nil {
 			// Convert ClusterConfig back to RaftNodes.
 			newNodes := []db.RaftNode{}
 			var newNode *db.RaftNode
-			for _, node := range newConfig.Members {
-				newNode, err = node.ToRaftNode()
+			for _, raftNode := range newConfig.Members {
+				newNode, err = raftNode.ToRaftNode()
 				if err != nil {
 					break
 				}
@@ -241,7 +236,7 @@ func (c *cmdClusterEdit) run(_ *cobra.Command, _ []string) error {
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -327,19 +322,19 @@ func (c *cmdClusterShow) run(_ *cobra.Command, _ []string) error {
 		return err
 	}
 
-	segmentID, err := db.DqliteLatestSegment()
+	segmentID, err := db.CowsqlLatestSegment()
 	if err != nil {
 		return err
 	}
 
 	config := ClusterConfig{Members: []ClusterMember{}}
 
-	for _, node := range nodes {
-		member := ClusterMember{ID: node.ID, Name: node.Name, Address: node.Address, Role: node.Role.String()}
+	for _, raftNode := range nodes {
+		member := ClusterMember{ID: raftNode.ID, Name: raftNode.Name, Address: raftNode.Address, Role: raftNode.Role.String()}
 		config.Members = append(config.Members, member)
 	}
 
-	data, err := yaml.Marshal(config)
+	data, err := yaml.Dump(config, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -347,7 +342,7 @@ func (c *cmdClusterShow) run(_ *cobra.Command, _ []string) error {
 	if len(config.Members) > 0 {
 		fmt.Printf(SegmentComment+"\n\n%s", segmentID, data)
 	} else {
-		fmt.Print(data)
+		fmt.Print(string(data))
 	}
 
 	return nil
@@ -431,14 +426,14 @@ func (c *cmdClusterRecoverFromQuorumLoss) run(_ *cobra.Command, _ []string) erro
 		}
 	}
 
-	os := sys.DefaultOS()
+	localOS := sys.DefaultOS()
 
-	db, err := db.OpenNode(filepath.Join(os.VarDir, "database"), nil)
+	database, err := db.OpenNode(filepath.Join(localOS.VarDir, "database"), nil)
 	if err != nil {
 		return fmt.Errorf("Failed to open local database: %w", err)
 	}
 
-	return cluster.Recover(db)
+	return cluster.Recover(database)
 }
 
 func (c *cmdClusterRecoverFromQuorumLoss) promptConfirmation() error {
@@ -502,13 +497,13 @@ func (c *cmdClusterRemoveRaftNode) run(cmd *cobra.Command, args []string) error 
 		}
 	}
 
-	client, err := incus.ConnectIncusUnix("", nil)
+	server, err := incus.ConnectIncusUnix("", nil)
 	if err != nil {
 		return fmt.Errorf("Failed to connect to daemon: %w", err)
 	}
 
 	endpoint := fmt.Sprintf("/internal/cluster/raft-node/%s", address)
-	_, _, err = client.RawQuery("DELETE", endpoint, nil, "")
+	_, _, err = server.RawQuery("DELETE", endpoint, nil, "")
 	if err != nil {
 		return err
 	}
@@ -531,87 +526,4 @@ Do you want to proceed? (yes/no): `)
 	}
 
 	return nil
-}
-
-// Spawn the editor with a temporary YAML file for editing configs.
-func textEditor(inPath string, inContent []byte) ([]byte, error) {
-	var f *os.File
-	var err error
-	var path string
-
-	// Detect the text editor to use
-	editor := os.Getenv("VISUAL")
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-		if editor == "" {
-			for _, p := range []string{"editor", "vi", "emacs", "nano"} {
-				_, err := exec.LookPath(p)
-				if err == nil {
-					editor = p
-					break
-				}
-			}
-			if editor == "" {
-				return []byte{}, errors.New("No text editor found, please set the EDITOR environment variable")
-			}
-		}
-	}
-
-	if inPath == "" {
-		// If provided input, create a new file
-		f, err = os.CreateTemp("", "incus_editor_")
-		if err != nil {
-			return []byte{}, err
-		}
-
-		reverter := revert.New()
-		defer reverter.Fail()
-		reverter.Add(func() {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		})
-
-		err = os.Chmod(f.Name(), 0o600)
-		if err != nil {
-			return []byte{}, err
-		}
-
-		_, err = f.Write(inContent)
-		if err != nil {
-			return []byte{}, err
-		}
-
-		err = f.Close()
-		if err != nil {
-			return []byte{}, err
-		}
-
-		path = fmt.Sprintf("%s.yaml", f.Name())
-		err = os.Rename(f.Name(), path)
-		if err != nil {
-			return []byte{}, err
-		}
-
-		reverter.Success()
-		reverter.Add(func() { _ = os.Remove(path) })
-	} else {
-		path = inPath
-	}
-
-	cmdParts := strings.Fields(editor)
-	cmd := exec.Command(cmdParts[0], append(cmdParts[1:], path)...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	err = cmd.Run()
-	if err != nil {
-		return []byte{}, err
-	}
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return []byte{}, err
-	}
-
-	return content, nil
 }

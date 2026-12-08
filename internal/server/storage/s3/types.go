@@ -9,20 +9,36 @@ import (
 // ErrorCodeNoSuchBucket means the specified bucket does not exist.
 const ErrorCodeNoSuchBucket = "NoSuchBucket"
 
+// ErrorCodeNoSuchKey means the specified object does not exist.
+const ErrorCodeNoSuchKey = "NoSuchKey"
+
 // ErrorCodeInternalError means there was an internal error.
 const ErrorCodeInternalError = "InternalError"
 
 // ErrorCodeInvalidAccessKeyID means there was an invalid access key provided.
 const ErrorCodeInvalidAccessKeyID = "InvalidAccessKeyId"
 
+// ErrorCodeAccessDenied means the request isn't permitted.
+const ErrorCodeAccessDenied = "AccessDenied"
+
 // ErrorInvalidRequest means there was an invalid request.
 const ErrorInvalidRequest = "InvalidRequest"
 
+// ErrorCodePreconditionFailed means a conditional request precondition wasn't met.
+const ErrorCodePreconditionFailed = "PreconditionFailed"
+
+// ErrorCodeNotImplemented means the requested functionality isn't implemented.
+const ErrorCodeNotImplemented = "NotImplemented"
+
 var errorHTTPStatusCodes = map[string]int{
 	ErrorCodeNoSuchBucket:       http.StatusNotFound,
+	ErrorCodeNoSuchKey:          http.StatusNotFound,
 	ErrorCodeInternalError:      http.StatusInternalServerError,
 	ErrorCodeInvalidAccessKeyID: http.StatusForbidden,
+	ErrorCodeAccessDenied:       http.StatusForbidden,
 	ErrorInvalidRequest:         http.StatusBadRequest,
+	ErrorCodePreconditionFailed: http.StatusPreconditionFailed,
+	ErrorCodeNotImplemented:     http.StatusNotImplemented,
 }
 
 // Error S3 error response.
@@ -32,6 +48,7 @@ type Error struct {
 	Resource   string
 	RequestID  string `xml:"RequestId"`
 	BucketName string `xml:"BucketName,omitempty"`
+	Key        string `xml:"Key,omitempty"`
 	HostID     string `xml:"HostId"`
 }
 

@@ -7,24 +7,26 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/ports"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/ws"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/ports"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 // MigrationType represents the type of the migration.
@@ -84,13 +86,17 @@ func transferRootfs(ctx context.Context, op incus.Operation, rootfs string, rsyn
 
 	if migrationType == MigrationTypeVM || migrationType == MigrationTypeVolumeBlock {
 		sourcePath := filepath.Join(rootfs, "root.img")
-		size, err := BlockDiskSizeBytes(sourcePath)
+		size, err := blockDiskSizeBytes(sourcePath)
 		if err != nil {
 			return abort(err)
 		}
 
 		offerHeader.VolumeSize = &size
 		rootfs = internalUtil.AddSlash(rootfs)
+
+		// Offer to compress the block volume.
+		blockCompress := true
+		offerHeader.BlockFeatures = &migration.BlockFeatures{Compress: &blockCompress}
 	}
 
 	err = migration.ProtoSend(wsControl, &offerHeader)
@@ -126,9 +132,14 @@ func transferRootfs(ctx context.Context, op incus.Operation, rootfs string, rsyn
 			return abort(err)
 		}
 
-		defer func() { _ = f.Close() }()
+		defer logger.WarnOnError(f.Close, "Failed to close file")
 
 		conn := ws.NewWrapper(wsFs)
+
+		to, err := migration.NewBlockWriter(conn, slices.Contains(respHeader.GetBlockFeaturesSlice(), migration.BlockFeatureCompress))
+		if err != nil {
+			return abort(err)
+		}
 
 		go func() {
 			<-ctx.Done()
@@ -136,9 +147,15 @@ func transferRootfs(ctx context.Context, op incus.Operation, rootfs string, rsyn
 			_ = f.Close()
 		}()
 
-		_, err = io.Copy(conn, f)
+		_, err = util.SafeCopy(to, f)
 		if err != nil {
-			return abort(fmt.Errorf("Failed sending block volume: %w", err))
+			_ = to.Close()
+			return abort(err)
+		}
+
+		err = to.Close()
+		if err != nil {
+			return abort(err)
 		}
 
 		err = conn.Close()
@@ -344,8 +361,8 @@ func parseURL(URL string) (string, error) {
 	return uri.String(), nil
 }
 
-// BlockDiskSizeBytes returns the size of a block disk (path can be either block device or raw file).
-func BlockDiskSizeBytes(blockDiskPath string) (int64, error) {
+// blockDiskSizeBytes returns the size of a block disk (path can be either block device or raw file).
+func blockDiskSizeBytes(blockDiskPath string) (int64, error) {
 	if linux.IsBlockdevPath(blockDiskPath) {
 		// Attempt to open the device path.
 		f, err := os.Open(blockDiskPath)
@@ -353,7 +370,7 @@ func BlockDiskSizeBytes(blockDiskPath string) (int64, error) {
 			return -1, err
 		}
 
-		defer func() { _ = f.Close() }()
+		defer logger.WarnOnError(f.Close, "Failed to close file")
 		fd := int(f.Fd())
 
 		// Retrieve the block device size.
@@ -366,7 +383,7 @@ func BlockDiskSizeBytes(blockDiskPath string) (int64, error) {
 	}
 
 	// Block device is assumed to be a raw file.
-	fi, err := os.Lstat(blockDiskPath)
+	fi, err := os.Stat(blockDiskPath)
 	if err != nil {
 		return -1, err
 	}

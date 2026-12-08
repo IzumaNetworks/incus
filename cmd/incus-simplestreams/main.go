@@ -1,12 +1,11 @@
 package main
 
 import (
-	"errors"
 	"os"
 
 	"github.com/spf13/cobra"
 
-	"github.com/lxc/incus/v6/internal/version"
+	"github.com/lxc/incus/v7/internal/version"
 )
 
 type cmdGlobal struct {
@@ -44,45 +43,30 @@ func main() {
 
 	// add sub-command.
 	addCmd := cmdAdd{global: &globalCmd}
-	app.AddCommand(addCmd.Command())
+	app.AddCommand(addCmd.command())
 
 	// generate-metadata sub-command.
 	generateMetadataCmd := cmdGenerateMetadata{global: &globalCmd}
-	app.AddCommand(generateMetadataCmd.Command())
+	app.AddCommand(generateMetadataCmd.command())
 
 	// list sub-command.
 	listCmd := cmdList{global: &globalCmd}
-	app.AddCommand(listCmd.Command())
+	app.AddCommand(listCmd.command())
 
 	// remove sub-command.
 	removeCmd := cmdRemove{global: &globalCmd}
-	app.AddCommand(removeCmd.Command())
+	app.AddCommand(removeCmd.command())
 
 	// verify sub-command.
 	verifyCmd := cmdVerify{global: &globalCmd}
-	app.AddCommand(verifyCmd.Command())
+	app.AddCommand(verifyCmd.command())
 
 	pruneCmd := cmdPrune{global: &globalCmd}
-	app.AddCommand(pruneCmd.Command())
+	app.AddCommand(pruneCmd.command())
 
 	// Run the main command and handle errors.
 	err := app.Execute()
 	if err != nil {
 		os.Exit(1)
 	}
-}
-
-// CheckArgs validates the number of arguments passed to the function and shows the help if incorrect.
-func (c *cmdGlobal) CheckArgs(cmd *cobra.Command, args []string, minArgs int, maxArgs int) (bool, error) {
-	if len(args) < minArgs || (maxArgs != -1 && len(args) > maxArgs) {
-		_ = cmd.Help()
-
-		if len(args) == 0 {
-			return true, nil
-		}
-
-		return true, errors.New("Invalid number of arguments")
-	}
-
-	return false, nil
 }

@@ -8,13 +8,13 @@ import (
 	"strings"
 	"time"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/device"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/device"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // k7d boots each VM from the parameters of one create_vm call: vCPU count, memory size, an
@@ -232,7 +232,7 @@ func k7dCheckDevices(devices deviceConfig.Devices, skip func(name string, dev de
 // checkDevices rejects devices the k7d driver can't provide.
 func (d *k7d) checkDevices() error {
 	return k7dCheckDevices(d.expandedDevices, func(name string, dev deviceConfig.Device) bool {
-		err := device.Validate(d, d.state, name, dev.Clone())
+		err := device.Validate(d, d.state, name, dev.Clone(), false)
 		return errors.Is(err, device.ErrUnsupportedDevType)
 	})
 }
