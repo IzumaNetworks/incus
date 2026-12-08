@@ -64,6 +64,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/locking"
 	"github.com/lxc/incus/v7/internal/server/metrics"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/mirror"
@@ -231,7 +232,7 @@ func qemuInstantiate(s *state.State, args db.InstanceArgs, expandedDevices devic
 	}
 
 	// Cleanup the zero values.
-	if d.expiryDate.IsZero() {
+	if d.expiryDate.Unix() <= 0 {
 		d.expiryDate = time.Time{}
 	}
 
@@ -290,7 +291,7 @@ func qemuCreate(s *state.State, args db.InstanceArgs, p api.Project, partialDevi
 	}
 
 	// Cleanup the zero values.
-	if d.expiryDate.IsZero() {
+	if d.expiryDate.Unix() <= 0 {
 		d.expiryDate = time.Time{}
 	}
 
@@ -426,6 +427,9 @@ type qemu struct {
 
 	// Indicates whether this is an inner-cluster or cross-cluster move.
 	migrationClusterMove bool
+
+	// Indicates that the source still has the config volume mounted.
+	migrationSharedConfig bool
 
 	// Keep a reference to the console socket when switching backends, so we can properly cleanup when switching back to a ring buffer.
 	consoleSocket     *net.UnixListener
@@ -607,9 +611,9 @@ func (d *qemu) getMonitorEventHandler() func(event string, data map[string]any) 
 
 			devID, ok := data["device"].(string)
 			if ok && strings.HasPrefix(devID, qemuDeviceIDPrefix) {
-				err = d.savePCIPorts(monitor)
+				err = d.saveDeviceAddresses(monitor)
 				if err != nil {
-					d.logger.Warn("Failed recording PCIe ports", logger.Ctx{"err": err})
+					d.logger.Warn("Failed recording device addresses", logger.Ctx{"err": err})
 				}
 
 				break
@@ -758,12 +762,40 @@ func (d *qemu) mount() (*storagePools.MountInfo, error) {
 		return mountInfo, nil
 	}
 
+	// Nothing may be written to the volume until the source hands it over.
+	if d.migrationSharedConfig {
+		return pool.MountInstanceReadOnly(d, nil)
+	}
+
 	mountInfo, err := pool.MountInstance(d, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	return mountInfo, nil
+}
+
+// migrationTakeOverConfig makes the config volume writable once the source has handed it over.
+func (d *qemu) migrationTakeOverConfig() error {
+	d.migrationSharedConfig = false
+
+	err := linux.SetMountReadOnly(d.Path(), false)
+	if err != nil {
+		return fmt.Errorf("Failed making config volume writable: %w", err)
+	}
+
+	// Write what was held back during the migration.
+	err = mirror.Resume(d.RunPath())
+	if err != nil {
+		return fmt.Errorf("Failed saving local instance state: %w", err)
+	}
+
+	err = d.UpdateBackupFile()
+	if err != nil {
+		return fmt.Errorf("Failed updating backup file: %w", err)
+	}
+
+	return nil
 }
 
 // unmount the instance's config volume if needed.
@@ -1000,6 +1032,9 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	// A guest stopping during its own live migration aborts it, let the transfer clean up first.
 	d.liveMigrationAbort()
 
+	// Let temporary disk overlays be merged back before QEMU goes away.
+	d.diskOverlaysWait()
+
 	// If QEMU is still running, stop it (handles reboot).
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, nil, d.QMPLogFilePath(), qemuDetachDisk(d.state, d.id))
 	if err == nil {
@@ -1030,11 +1065,13 @@ func (d *qemu) runStopHook(target string, reason string) error {
 		monitor.Disconnect()
 	}
 
-	// Record power state.
-	err = d.VolatileSet(map[string]string{
-		"volatile.last_state.power": instance.PowerStateStopped,
-		"volatile.last_state.ready": "false",
-	})
+	// Record power state, keeping it on server shutdown so the instance gets started back.
+	volatile := map[string]string{"volatile.last_state.ready": "false"}
+	if d.state.HostShutdownCtx.Err() == nil {
+		volatile["volatile.last_state.power"] = instance.PowerStateStopped
+	}
+
+	err = d.VolatileSet(volatile)
 	if err != nil {
 		// Don't return an error here as we still want to cleanup the instance even if DB not available.
 		d.logger.Error("Failed recording last power state", logger.Ctx{"err": err})
@@ -1872,8 +1909,8 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 		return err
 	}
 
-	// The same goes for the PCIe ports the devices sit on.
-	err = d.savePCIPorts(monitor)
+	// The same goes for where the devices sit.
+	err = d.saveDeviceAddresses(monitor)
 	if err != nil {
 		return err
 	}
@@ -2227,6 +2264,12 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 	}
 
 	reverter.Add(func() { _ = d.unmount() })
+
+	// Hold back the writes to the config volume until the source hands it over.
+	if d.migrationSharedConfig {
+		mirror.Hold(d.RunPath())
+		defer mirror.Release(d.RunPath())
+	}
 
 	// Define a set of files to open and pass their file descriptors to QEMU command.
 	fdFiles := make([]*os.File, 0)
@@ -2764,8 +2807,23 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 		}
 	}
 
-	// Attempt to drop privileges (doesn't work when restoring state).
-	if !stateful && d.state.OS.UnprivUser != "" {
+	// Attempt to drop privileges.
+	dropPrivileges := d.state.OS.UnprivUser != ""
+	if dropPrivileges && d.migrationSharedConfig && seCtx == "" {
+		// The shared config volume is read-only, so only drop privileges if the source already did.
+		var stat unix.Stat_t
+
+		err = unix.Stat(d.Path(), &stat)
+		if err != nil {
+			return err
+		}
+
+		if int(stat.Uid) != int(d.state.OS.UnprivUID) {
+			dropPrivileges = false
+		}
+	}
+
+	if dropPrivileges {
 		qemuUID := int(d.state.OS.UnprivUID)
 
 		// SELinux policies don't let the confined QEMU domain switch user, the domain confines it instead.
@@ -2799,35 +2857,38 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 			}
 		}
 
-		// Change ownership of main instance directory.
-		err = os.Chown(d.Path(), qemuUID, -1)
-		if err != nil {
-			err = fmt.Errorf("Failed to chown instance path: %w", err)
-			return err
-		}
+		// A shared config volume is read-only here and was set up by the source.
+		if !d.migrationSharedConfig {
+			// Change ownership of main instance directory.
+			err = os.Chown(d.Path(), qemuUID, -1)
+			if err != nil {
+				err = fmt.Errorf("Failed to chown instance path: %w", err)
+				return err
+			}
 
-		// Change ownership of config directory files so they are accessible to the
-		// unprivileged qemu process so that the 9p share can work.
-		//
-		// Security note: The 9P share will present the UID owner of these files on the host
-		// to the VM. In order to ensure that non-root users in the VM cannot access these
-		// files be sure to mount the 9P share in the VM with the "access=0" option to allow
-		// only root user in VM to access the mounted share.
-		err = filepath.Walk(filepath.Join(d.Path(), "config"),
-			func(path string, info os.FileInfo, err error) error {
-				if err != nil {
-					return err
-				}
+			// Change ownership of config directory files so they are accessible to the
+			// unprivileged qemu process so that the 9p share can work.
+			//
+			// Security note: The 9P share will present the UID owner of these files on the host
+			// to the VM. In order to ensure that non-root users in the VM cannot access these
+			// files be sure to mount the 9P share in the VM with the "access=0" option to allow
+			// only root user in VM to access the mounted share.
+			err = filepath.Walk(filepath.Join(d.Path(), "config"),
+				func(path string, info os.FileInfo, err error) error {
+					if err != nil {
+						return err
+					}
 
-				err = os.Chown(path, qemuUID, -1)
-				if err != nil {
-					return err
-				}
+					err = os.Chown(path, qemuUID, -1)
+					if err != nil {
+						return err
+					}
 
-				return nil
-			})
-		if err != nil {
-			return err
+					return nil
+				})
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -2938,10 +2999,13 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 	// Update the backup.yaml file just before starting the instance process, but after all devices have been
 	// setup, so that the backup file contains the volatile keys used for this instance start, so that they can
 	// be used for instance cleanup.
-	err = d.UpdateBackupFile()
-	if err != nil {
-		err = fmt.Errorf("Failed updating backup file: %w", err)
-		return err
+	// This is done after the hand-over when the source still has the config volume mounted.
+	if !d.migrationSharedConfig {
+		err = d.UpdateBackupFile()
+		if err != nil {
+			err = fmt.Errorf("Failed updating backup file: %w", err)
+			return err
+		}
 	}
 
 	err = p.StartWithFiles(context.Background(), fdFiles)
@@ -3131,6 +3195,14 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 		err = d.advertiseVsockAddress()
 		if err != nil {
 			d.logger.Debug("Failed to advertise vsock address to instance agent", logger.Ctx{"err": err})
+		}
+
+		// The guest already runs here, so don't fail the start over this.
+		if d.migrationSharedConfig {
+			err = d.migrationTakeOverConfig()
+			if err != nil {
+				d.logger.Warn("Failed taking over config volume", logger.Ctx{"err": err})
+			}
 		}
 
 		// Cleanup state.
@@ -3712,6 +3784,160 @@ func (d *qemu) RegisterDevices() {
 		if err != nil {
 			d.logger.Error("Failed mirroring UEFI variables", logger.Ctx{"err": err})
 		}
+
+		d.recoverEphemeralSnapshots()
+	}
+}
+
+// recoverEphemeralSnapshots merges the temporary disk snapshots that an earlier daemon left on a running VM.
+// A live migration redirects the guest writes to an ephemeral snapshot whose file is already unlinked, and only
+// the migration merges it back. If the daemon stopped during the migration, the guest keeps writing to that
+// snapshot: its writes are lost when the VM stops, and every later migration fails on the existing node.
+func (d *qemu) recoverEphemeralSnapshots() {
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return
+	}
+
+	nodes, err := monitor.QueryNamedBlockNodes()
+	if err != nil {
+		d.logger.Warn("Failed listing block nodes to find left over temporary snapshots", logger.Ctx{"err": err})
+		return
+	}
+
+	// A temporary snapshot is named after the disk's node or its top qcow2 layer.
+	snapshots := []string{}
+	for _, dev := range d.expandedDevices.Sorted() {
+		if dev.Config["type"] != "disk" {
+			continue
+		}
+
+		nodeName := d.blockNodeName(linux.PathNameEncode(dev.Name))
+		for _, layer := range filterAndSortQcow2Blockdevs(nodes, nodeName) {
+			snapshot := ephemeralSnapshotName(layer)
+			if slices.Contains(nodes, snapshot) {
+				snapshots = append(snapshots, snapshot)
+			}
+		}
+	}
+
+	if len(snapshots) == 0 {
+		return
+	}
+
+	// A temporary snapshot can only be left over from an earlier daemon, unless an operation runs now.
+	op, err := operationlock.Create(d.Project().Name, d.Name(), nil, operationlock.ActionUpdate, false, false)
+	if err != nil {
+		return
+	}
+
+	// Merging can take minutes, so don't hold the daemon startup for it.
+	go func() {
+		defer op.Done(nil)
+
+		d.mergeLeftOverSnapshots(monitor, nodes, snapshots)
+	}()
+}
+
+// mergeLeftOverSnapshots merges or removes the given left over temporary disk snapshots.
+func (d *qemu) mergeLeftOverSnapshots(monitor *qmp.Monitor, nodes []string, snapshots []string) {
+	// The target can't run the guest before the migration completes, so abort it to get the guest back.
+	migrateStatus, err := monitor.QueryMigrate()
+	if err == nil && slices.Contains([]string{"setup", "active", "pre-switchover", "device", "wait-unplug"}, migrateStatus.Status) {
+		d.logger.Warn("Cancelling left over migration", logger.Ctx{"status": migrateStatus.Status})
+
+		err = monitor.MigrateCancel()
+		if err != nil {
+			d.logger.Warn("Failed cancelling left over migration", logger.Ctx{"err": err})
+		}
+
+		// Wait for QEMU to hand the guest back.
+		for range 20 {
+			migrateStatus, err = monitor.QueryMigrate()
+			if err != nil || migrateStatus.Status == "cancelled" || migrateStatus.Status == "completed" {
+				break
+			}
+
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+
+	// A VM that is still paused may be the source of a live migration that its target already runs.
+	// Resuming it for the merge would run the instance twice, so leave that decision to the user.
+	status, err := monitor.Status()
+	if err != nil {
+		d.logger.Error("Failed checking the instance status to merge left over temporary disk snapshots", logger.Ctx{"snapshots": snapshots, "err": err})
+		return
+	}
+
+	if status != "running" {
+		d.logger.Error("Not merging left over temporary disk snapshots, the instance isn't running", logger.Ctx{"snapshots": snapshots, "status": status})
+		return
+	}
+
+	// An NBD session of the earlier daemon keeps exporting its snapshot, which blocks the removal.
+	exports, err := monitor.QueryNBDBlockExports()
+	if err == nil && slices.ContainsFunc(exports, func(export qmp.BlockExport) bool { return slices.Contains(snapshots, export.NodeName) }) {
+		d.logger.Warn("Stopping left over NBD server")
+
+		err = monitor.NBDServerStop()
+		if err != nil {
+			d.logger.Warn("Failed stopping left over NBD server", logger.Ctx{"err": err})
+		}
+	}
+
+	for _, snapshot := range snapshots {
+		l := d.logger.AddContext(logger.Ctx{"snapshot": snapshot})
+		l.Warn("Found left over temporary disk snapshot")
+
+		// Stop a migration transfer or a backup job that still uses the snapshot, as it blocks the merge.
+		err = monitor.BlockJobCancelWait(snapshot)
+		if err != nil {
+			l.Debug("No block job to cancel on left over temporary disk snapshot", logger.Ctx{"err": err})
+		}
+
+		nbdNode := strings.TrimSuffix(snapshot, "-snap") + "-nbd"
+		if slices.Contains(nodes, nbdNode) {
+			time.Sleep(time.Second) // Wait for the cancelled job to release it.
+
+			err = monitor.RemoveBlockDevice(nbdNode)
+			if err != nil {
+				l.Warn("Failed removing left over NBD migration target", logger.Ctx{"node": nbdNode, "err": err})
+			}
+		}
+
+		// The guest writes to the snapshot if it is the top node of a device. Otherwise it is a
+		// copy-before-write overlay of a backup or export, which holds no guest data.
+		inserted, err := monitor.InsertedBlockNodes()
+		if err != nil {
+			l.Error("Failed checking if the guest uses the left over temporary disk snapshot", logger.Ctx{"err": err})
+			continue
+		}
+
+		if slices.Contains(inserted, snapshot) {
+			err = d.mergeEphemeralSnapshot(monitor, snapshot)
+			if err != nil {
+				l.Error("Failed merging left over temporary disk snapshot, the guest writes stay in it until it is merged", logger.Ctx{"err": err})
+				continue
+			}
+
+			l.Warn("Merged left over temporary disk snapshot back into the disk")
+			continue
+		}
+
+		err = d.removeEphemeralOverlay(monitor, snapshot)
+		if err != nil {
+			l.Error("Failed removing left over temporary snapshot overlay", logger.Ctx{"err": err})
+			continue
+		}
+
+		l.Warn("Removed left over temporary snapshot overlay")
+	}
+
+	// The migration keeps QEMU around on guest shutdown, so restore the default.
+	err = monitor.SetAction(map[string]string{"shutdown": "poweroff"})
+	if err != nil {
+		d.logger.Warn("Failed restoring the shutdown action", logger.Ctx{"err": err})
 	}
 }
 
@@ -3820,14 +4046,14 @@ func (d *qemu) deviceStart(dev device.Device, instanceRunning bool) (*deviceConf
 				return nil, err
 			}
 
-			// Record the port the device was plugged into, the device itself is in place by now.
+			// Record where the device was plugged in, the device itself is in place by now.
 			monitor, err := d.qmpConnect()
 			if err == nil {
-				err = d.savePCIPorts(monitor)
+				err = d.saveDeviceAddresses(monitor)
 			}
 
 			if err != nil {
-				l.Warn("Failed recording PCIe ports", logger.Ctx{"err": err})
+				l.Warn("Failed recording device addresses", logger.Ctx{"err": err})
 			}
 		}
 	}
@@ -4271,14 +4497,14 @@ func (d *qemu) deviceStop(dev device.Device, instanceRunning bool, _ string) err
 			}
 		}
 
-		// Record the port the device was unplugged from, the device itself is gone by now.
+		// Record where the device was unplugged from, the device itself is gone by now.
 		monitor, err := d.qmpConnect()
 		if err == nil {
-			err = d.savePCIPorts(monitor)
+			err = d.saveDeviceAddresses(monitor)
 		}
 
 		if err != nil {
-			l.Warn("Failed recording PCIe ports", logger.Ctx{"err": err})
+			l.Warn("Failed recording device addresses", logger.Ctx{"err": err})
 		}
 	}
 
@@ -5697,6 +5923,15 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 					qemuDev["multifunction"] = multi
 				}
 
+				scsiID, ok := bs.SCSIIDs[drive.DevName]
+				if ok && busName == "virtio-scsi" {
+					if scsiID < 0 || scsiID > 255 {
+						return nil, fmt.Errorf("Invalid SCSI id %d for device %q in the boot state", scsiID, drive.DevName)
+					}
+
+					qemuDev["scsi-id"] = scsiID
+				}
+
 				if drive.TargetPath == "/" {
 					monHook, err = d.addRootDriveConfig(qemuDev, mountInfo, bootIndexes, drive)
 				} else if drive.FSType == "9p" {
@@ -5822,7 +6057,8 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 	// Allocate the PCI slots for hotplug devices.
 	bus.reserve()
 
-	if !isWindows {
+	// A live migration target keeps the config drive as is, the running guest relies on it.
+	if !isWindows && !d.IsLiveMigration() {
 		// Write the agent mount config.
 		agentMountJSON, err := json.Marshal(agentMounts)
 		if err != nil {
@@ -7461,6 +7697,11 @@ func (d *qemu) writeNICDevConfig(mtuStr string, devName string, nicName string, 
 		nicConfig.MTU = uint32(mtuInt)
 	}
 
+	// A live migration target keeps the config drive as is, the running guest relies on it.
+	if d.IsLiveMigration() {
+		return nil
+	}
+
 	nicConfigBytes, err := json.Marshal(nicConfig)
 	if err != nil {
 		return fmt.Errorf("Failed encoding NIC config: %w", err)
@@ -7937,6 +8178,9 @@ func (d *qemu) Stop(stateful bool) error {
 			return err
 		}
 	} else {
+		// Let temporary disk overlays be merged back before QEMU goes away.
+		d.diskOverlaysWait()
+
 		// Request the VM stop immediately.
 		err = monitor.Quit()
 		if err != nil {
@@ -8244,6 +8488,15 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 
 	if d.IsRunning() {
 		return errors.New("Renaming of running instance not allowed")
+	}
+
+	if d.IsSnapshot() {
+		parentName, _, _ := api.GetParentAndSnapshotName(d.name)
+
+		err := d.checkSnapshotChange(parentName)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Setup a new operation so a rename can't race another operation on the instance.
@@ -9445,6 +9698,15 @@ func (d *qemu) init() error {
 // and related state) are removed along with the instance.
 // When false, dependencies are preserved (e.g. storage-only moves).
 func (d *qemu) Delete(force bool, cleanupDependencies bool) error {
+	if d.IsSnapshot() {
+		parentName, _, _ := api.GetParentAndSnapshotName(d.name)
+
+		err := d.checkSnapshotChange(parentName)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Setup a new operation.
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionDelete, nil, false, false)
 	if err != nil {
@@ -9915,6 +10177,9 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	if args.Live {
 		defer d.waitStopHook()
 		defer d.liveMigrationDone(d.liveMigrationTrack(cancelMigrate))
+
+		// Both use the same overlays, let an ongoing snapshot finish first.
+		d.diskOverlaysWait()
 	}
 
 	// Wait for essential migration connections before negotiation.
@@ -10200,7 +10465,11 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	var stateConn io.ReadWriteCloser
 	var stateConnExtra []io.ReadWriteCloser
 	if args.Live && respHeader.Criu != nil && *respHeader.Criu == migration.CRIUType_VM_QEMU {
-		stateConn, err = args.StateConn(connectionsCtx)
+		// Negotiation can take a while on a busy server, so the state connections get their own timeout.
+		stateCtx, stateCancel := context.WithTimeout(context.Background(), time.Second*10)
+		defer stateCancel()
+
+		stateConn, err = args.StateConn(stateCtx)
 		if err != nil {
 			op.Done(err)
 			return err
@@ -10216,7 +10485,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 				return err
 			}
 
-			stateConnExtra, err = args.StateConnExtra(connectionsCtx, int(channels))
+			stateConnExtra, err = args.StateConnExtra(stateCtx, int(channels))
 			if err != nil {
 				op.Done(err)
 				return err
@@ -10510,6 +10779,77 @@ func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
 	return nil
 }
 
+// unlockPersistentBitmaps makes the persistent bitmaps of a qcow2 node writable again.
+// QEMU turns them read-only once the node gets an overlay, which fails a later commit into it.
+func (d *qemu) unlockPersistentBitmaps(monitor *qmp.Monitor, nodeName string) error {
+	bitmaps, err := monitor.BlockNodeDirtyBitmaps(nodeName)
+	if err != nil {
+		return err
+	}
+
+	isPersistent := func(bitmap qmp.BlockDirtyInfo) bool { return bitmap.Persistent }
+	if !slices.ContainsFunc(bitmaps, isPersistent) {
+		return nil
+	}
+
+	_, children, err := monitor.BlockNodeChildren(nodeName)
+	if err != nil {
+		return err
+	}
+
+	// QEMU versions before 10.1 don't report the child nodes needed to reopen the node.
+	if children["file"] == "" {
+		return nil
+	}
+
+	fileDriver, _, err := monitor.BlockNodeChildren(children["file"])
+	if err != nil {
+		return err
+	}
+
+	file, err := monitor.GetBlockNodeFile(nodeName)
+	if err != nil {
+		return err
+	}
+
+	l2CacheSize, err := d.qcow2L2CacheSize(file.VirtualSize, file.ClusterSize, file.ExtendedL2)
+	if err != nil {
+		return err
+	}
+
+	// Options left out are reset, so repeat the ones the node was added with.
+	options := map[string]any{
+		"driver":    "qcow2",
+		"node-name": nodeName,
+		"read-only": false,
+		"discard":   "unmap",
+		"file":      children["file"],
+		"backing":   nil,
+	}
+
+	if children["backing"] != "" {
+		options["backing"] = children["backing"]
+	}
+
+	if children["data-file"] != "" {
+		options["data-file"] = children["data-file"]
+	} else if fileDriver == "host_device" {
+		options["discard-no-unref"] = true
+	}
+
+	if l2CacheSize > 0 {
+		options["l2-cache-size"] = l2CacheSize
+	}
+
+	// Reopening the node read-write resets the state of its bitmaps.
+	err = monitor.BlockDevReopen([]map[string]any{options})
+	if err != nil {
+		return fmt.Errorf("Failed reopening %q: %w", nodeName, err)
+	}
+
+	return nil
+}
+
 // mergeEphemeralSnapshot merges an ephemeral snapshot back into its base disk and removes it.
 // On merge failure the overlay is kept attached as it still holds the guest's writes.
 func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) error {
@@ -10517,6 +10857,16 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) 
 	err := d.resumeGuest(monitor)
 	if err != nil {
 		d.logger.Warn("Failed resuming instance", logger.Ctx{"err": err})
+	}
+
+	// Let the merge write to a base holding persistent bitmaps.
+	_, children, err := monitor.BlockNodeChildren(overlayNode)
+	if err == nil && children["backing"] != "" {
+		err = d.unlockPersistentBitmaps(monitor, children["backing"])
+	}
+
+	if err != nil {
+		d.logger.Warn("Failed making persistent bitmaps writable", logger.Ctx{"overlay": overlayNode, "err": err})
 	}
 
 	// Merge the snapshot back into the source disk so we don't lose writes,
@@ -10545,6 +10895,159 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) 
 	}
 
 	return nil
+}
+
+// diskOverlaysLockName returns the name of the lock held while disks sit behind temporary overlays.
+func (d *qemu) diskOverlaysLockName() string {
+	return fmt.Sprintf("instance_disk_overlays_%s", project.Instance(d.Project().Name, d.Name()))
+}
+
+// diskOverlaysWait waits for the temporary disk overlays of an ongoing snapshot to be merged back.
+func (d *qemu) diskOverlaysWait() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	unlock, err := locking.Lock(ctx, d.diskOverlaysLockName())
+	if err != nil {
+		d.logger.Error("Timed out waiting for temporary disk overlays to be merged")
+		return
+	}
+
+	unlock()
+}
+
+// RedirectDiskWrites puts a temporary overlay on top of the given disks in a single transaction,
+// so their volumes all stop changing at the same point in time without pausing the guest.
+// The returned function merges the guest's writes back into the disks.
+// ErrNotImplemented is returned when one of the disks can't be handled that way.
+func (d *qemu) RedirectDiskWrites(devNames []string) (func(), error) {
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return nil, err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Keep the instance from stopping or migrating until the overlays are merged back.
+	unlock, err := locking.Lock(context.TODO(), d.diskOverlaysLockName())
+	if err != nil {
+		return nil, err
+	}
+
+	reverter.Add(func() { unlock() })
+
+	// Live migration uses the same overlays.
+	qemuLiveMigrationsMu.Lock()
+	_, migrating := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
+	qemuLiveMigrationsMu.Unlock()
+
+	if migrating {
+		return nil, instance.ErrNotImplemented
+	}
+
+	nodes, err := monitor.QueryNamedBlockNodes()
+	if err != nil {
+		return nil, err
+	}
+
+	diskNames := make([]string, 0, len(devNames))
+	diskSizes := make([]int64, 0, len(devNames))
+
+	for _, devName := range devNames {
+		diskName := d.blockNodeName(linux.PathNameEncode(devName))
+
+		// Disks without a block node (filesystem shares) can't get an overlay.
+		blockDevs := filterAndSortQcow2Blockdevs(nodes, diskName)
+		if len(blockDevs) == 0 {
+			return nil, instance.ErrNotImplemented
+		}
+
+		// The overlay is already in use (NBD export or failed merge).
+		if slices.Contains(nodes, ephemeralSnapshotName(diskName)) {
+			return nil, instance.ErrNotImplemented
+		}
+
+		blockDevName := blockDevs[len(blockDevs)-1]
+
+		// QEMU turns persistent bitmaps read-only when their disk gets an overlay, making the
+		// later merge fail.
+		bitmaps, err := monitor.BlockNodeDirtyBitmaps(blockDevName)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, bitmap := range bitmaps {
+			if bitmap.Persistent {
+				return nil, instance.ErrNotImplemented
+			}
+		}
+
+		diskSize, err := monitor.BlockNodeSize(blockDevName)
+		if err != nil {
+			return nil, err
+		}
+
+		diskNames = append(diskNames, diskName)
+		diskSizes = append(diskSizes, diskSize)
+	}
+
+	// Keep QEMU around if the guest shuts down so the overlays can be merged back.
+	err = monitor.SetAction(map[string]string{"shutdown": "pause"})
+	if err != nil {
+		return nil, err
+	}
+
+	restoreAction := func() {
+		err := monitor.SetAction(map[string]string{"shutdown": "poweroff"})
+		if err != nil {
+			d.logger.Warn("Failed restoring the shutdown action", logger.Ctx{"err": err})
+		}
+	}
+
+	reverter.Add(restoreAction)
+
+	snapshotDir, err := d.ephemeralSnapshotDir()
+	if err != nil {
+		return nil, err
+	}
+
+	overlays := make([]string, 0, len(diskNames))
+	actions := make([]qmp.TransactionAction, 0, len(diskNames))
+
+	for i, diskName := range diskNames {
+		overlayNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSizes[i], false, snapshotDir)
+		if err != nil {
+			return nil, err
+		}
+
+		reverter.Add(removeOverlay)
+
+		overlays = append(overlays, overlayNode)
+		actions = append(actions, qmp.TransactionAction{
+			Type: "blockdev-snapshot",
+			Data: map[string]any{"node": baseNode, "overlay": overlayNode},
+		})
+	}
+
+	err = monitor.RunTransaction(actions)
+	if err != nil {
+		return nil, fmt.Errorf("Failed redirecting disk writes: %w", err)
+	}
+
+	merge := func() {
+		// Failures are logged by the merge, the overlay then stays as it holds the guest's writes.
+		for _, overlayNode := range overlays {
+			_ = d.mergeEphemeralSnapshot(monitor, overlayNode)
+		}
+
+		restoreAction()
+		unlock()
+	}
+
+	reverter.Success()
+
+	return merge, nil
 }
 
 // removeEphemeralOverlay tears down a copy-before-write overlay, cancelling its backup job first.
@@ -10580,6 +11083,12 @@ func (d *qemu) createEphemeralSnapshot(diskName string, diskSize int64, snapshot
 	if err != nil {
 		removeOverlay()
 		return nil, fmt.Errorf("Failed taking temporary migration storage snapshot: %w", err)
+	}
+
+	// Keep the persistent bitmaps usable, they get migrated with the state.
+	err = d.unlockPersistentBitmaps(monitor, blockDevName)
+	if err != nil {
+		d.logger.Warn("Failed making persistent bitmaps writable", logger.Ctx{"disk": diskName, "err": err})
 	}
 
 	cleanup := func() {
@@ -11269,8 +11778,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	}
 
 	// With the guest paused, flush any pending config volume writes (TPM state, UEFI
-	// variables) so they reach the shared volume before the target writes to it during
-	// the switchover.
+	// variables) so they reach the shared volume before the target takes it over.
 	if sameSharedStorage {
 		err = linux.SyncFS(d.Path())
 		if err != nil {
@@ -11564,13 +12072,17 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	var stateConn io.ReadWriteCloser
 	var stateConnExtra []io.ReadWriteCloser
 	if args.Live && useStateConn {
-		stateConn, err = args.StateConn(connectionsCtx)
+		// Negotiation can take a while on a busy server, so the state connections get their own timeout.
+		stateCtx, stateCancel := context.WithTimeout(context.Background(), time.Second*10)
+		defer stateCancel()
+
+		stateConn, err = args.StateConn(stateCtx)
 		if err != nil {
 			return err
 		}
 
 		if channels > 0 {
-			stateConnExtra, err = args.StateConnExtra(connectionsCtx, int(channels))
+			stateConnExtra, err = args.StateConnExtra(stateCtx, int(channels))
 			if err != nil {
 				return err
 			}
@@ -11928,6 +12440,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				}
 
 				d.migrationRootDisk = !sameSharedStorage
+				d.migrationSharedConfig = sameSharedStorage
 				d.migrationClusterMove = args.ClusterMoveSourceName != ""
 			}
 
@@ -14492,6 +15005,12 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 	snapChildDevName := blockDevs[snapshotIndex+1]
 	snapDevName := blockDevs[snapshotIndex]
 
+	// Let the commit write to a base holding persistent bitmaps.
+	err = d.unlockPersistentBitmaps(monitor, snapDevName)
+	if err != nil {
+		return err
+	}
+
 	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName)
 	if err != nil {
 		return err
@@ -15333,6 +15852,11 @@ func (d *qemu) selinuxLabelFiles(contextIsNew bool) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// Skip the instance directory if still in use by a migration source which already labeled it.
+	if d.migrationSharedConfig {
+		return nil
 	}
 
 	// Skip the instance directory if not first start and level is explicitly set.

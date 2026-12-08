@@ -466,6 +466,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -2085,10 +2086,10 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	ctx["target"] = args.target
 
 	// const char *filesystemtype
-	if siov.req.data.args[1] != 0 {
+	if siov.req.data.args[2] != 0 {
 		_, err := C.pread(C.int(siov.memFd), unsafe.Pointer(&mntFs[0]), C.size_t(unix.PathMax), C.off_t(siov.req.data.args[2]))
 		if err != nil {
-			ctx["err"] = fmt.Sprintf("Failed to read fstype for of mount syscall: %s", err)
+			ctx["err"] = fmt.Sprintf("Failed to read fstype of mount syscall: %s", err)
 			ctx["syscall_continue"] = "true"
 			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
 			return 0
@@ -2189,10 +2190,10 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 		ctx["fuse_source"] = fuseSource
 		ctx["fuse_target"] = args.target
 		ctx["fuse_opts"] = fuseOpts
-		_, _, err = subprocess.RunCommandSplit(
+
+		// mount.fuse belongs to the instance, don't collect its output.
+		cmd := exec.CommandContext(
 			context.TODO(),
-			nil,
-			[]*os.File{pidFd},
 			localUtil.GetExecPath(),
 			"forksyscall",
 			"mount",
@@ -2207,6 +2208,10 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			args.target,
 			fuseOpts,
 		)
+
+		cmd.ExtraFiles = []*os.File{pidFd}
+
+		err = cmd.Run()
 	} else {
 		_, _, err = subprocess.RunCommandSplit(
 			context.TODO(),

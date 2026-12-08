@@ -53,6 +53,7 @@ import (
 var apiInternal = []APIEndpoint{
 	internalACMEChallengeCmd,
 	internalBGPStateCmd,
+	internalDebugLocksCmd,
 	internalDebugPprofCmd,
 	internalClusterAcceptCmd,
 	internalClusterAssignCmd,
@@ -562,7 +563,7 @@ func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Respons
 			return response.BadRequest(fmt.Errorf("Invalid device/size tuple: %s", dev))
 		}
 
-		size, err := strconv.ParseInt(fields[1], 16, 64)
+		size, err := strconv.ParseInt(fields[1], 10, 64)
 		if err != nil {
 			return response.BadRequest(err)
 		}
@@ -997,6 +998,21 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 
 	if backupConf.Container == nil {
 		return errors.New("No instance config in backup config")
+	}
+
+	// Drop the host interface names, those belong to the instance the backup was made from.
+	dropHostNames := func(config map[string]string) {
+		for key := range config {
+			if strings.HasPrefix(key, internalInstance.ConfigVolatilePrefix) && strings.HasSuffix(key, ".host_name") {
+				delete(config, key)
+			}
+		}
+	}
+
+	dropHostNames(backupConf.Container.Config)
+
+	for _, snap := range backupConf.Snapshots {
+		dropHostNames(snap.Config)
 	}
 
 	// Drop the volatile keys that restricted projects don't allow, the server regenerates them.

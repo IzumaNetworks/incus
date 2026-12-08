@@ -3413,7 +3413,34 @@ func (b *backend) GetInstanceUsage(inst instance.Instance) (*VolumeUsage, error)
 		}
 	}
 
+	// Report the actual size of block volumes.
+	if contentType == drivers.ContentTypeBlock {
+		dbVol, err := VolumeDBGet(b, inst.Project().Name, inst.Name(), volType)
+		if err != nil {
+			return nil, err
+		}
+
+		val.Total, err = b.volumeDiskSize(b.GetVolume(volType, contentType, volStorageName, dbVol.Config), val.Total)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &val, nil
+}
+
+// volumeDiskSize returns the actual size of a block volume, or the fallback if the driver can't tell.
+func (b *backend) volumeDiskSize(vol drivers.Volume, fallback int64) (int64, error) {
+	size, err := b.driver.GetVolumeDiskSize(vol)
+	if err != nil {
+		if errors.Is(err, drivers.ErrNotSupported) {
+			return fallback, nil
+		}
+
+		return -1, err
+	}
+
+	return size, nil
 }
 
 // SetInstanceQuota sets the quota on the instance's root volume.
@@ -3475,6 +3502,16 @@ func (b *backend) SetInstanceQuota(inst instance.Instance, size string, vmStateS
 
 // MountInstance mounts the instance's root volume.
 func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
+	return b.mountInstance(inst, false, op)
+}
+
+// MountInstanceReadOnly is the same as MountInstance but mounts a not yet mounted filesystem read-only.
+// This is only effective on remote storage drivers using block volumes.
+func (b *backend) MountInstanceReadOnly(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
+	return b.mountInstance(inst, true, op)
+}
+
+func (b *backend) mountInstance(inst instance.Instance, readOnly bool, op *operations.Operation) (*MountInfo, error) {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
 	l.Debug("MountInstance started")
 	defer l.Debug("MountInstance finished")
@@ -3516,6 +3553,8 @@ func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation
 		contentType := InstanceContentType(inst)
 		vol = b.GetVolume(volType, contentType, volStorageName, nil)
 	}
+
+	vol.SetMountReadOnly(readOnly)
 
 	err = b.driver.MountVolume(vol, op)
 	if err != nil {
@@ -3883,6 +3922,38 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 		freeze = false
 	}
 
+	// QEMU can also redirect the writes of a running VM to temporary overlays for the duration of the snapshot.
+	// This avoids the pause and gets all disks snapshotted at the same point in time.
+	if batch == nil && src.Type() == instancetype.VM && src.IsRunning() && !src.IsFrozen() && !inst.IsStateful() {
+		rootDiskName, _, err := internalInstance.GetRootDiskDevice(src.ExpandedDevices().CloneNative())
+		if err != nil {
+			return err
+		}
+
+		devNames := []string{rootDiskName}
+		_ = src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+			devNames = append(devNames, dev.Name)
+			return nil
+		})
+
+		// A qcow2 disk can't get its new overlay while behind a temporary one.
+		qcow2Disks, _, err := b.qcow2SnapshotDisks(src, srcDBVol)
+		if err == nil && qcow2Disks == 0 && (freeze || len(devNames) > 1) {
+			mergeWrites, err := src.RedirectDiskWrites(devNames)
+			if err == nil {
+				// Runs before the reverter so the disks are whole again before any snapshot is removed.
+				defer mergeWrites()
+
+				// Attempt to sync the config filesystem.
+				_ = linux.SyncFS(src.RootfsPath())
+
+				freeze = false
+			} else if !errors.Is(err, instance.ErrNotImplemented) {
+				l.Warn("Failed redirecting disk writes, pausing the instance instead", logger.Ctx{"err": err})
+			}
+		}
+	}
+
 	if freeze {
 		// Freeze the processes.
 		err = src.Freeze()
@@ -4005,13 +4076,29 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 // qcow2SnapshotBatchable returns whether the root and dependent disks of a VM are all qcow2 so they can be
 // snapshotted in a single batch.
 func (b *backend) qcow2SnapshotBatchable(inst instance.Instance, rootVol *db.StorageVolume) bool {
-	if inst.Type() != instancetype.VM || rootVol.Config["block.type"] != drivers.BlockVolumeTypeQcow2 {
+	if inst.Type() != instancetype.VM {
 		return false
+	}
+
+	qcow2Disks, otherDisks, err := b.qcow2SnapshotDisks(inst, rootVol)
+
+	return err == nil && qcow2Disks > 0 && otherDisks == 0
+}
+
+// qcow2SnapshotDisks returns how many of the root and dependent disks of an instance are qcow2 and how many aren't.
+func (b *backend) qcow2SnapshotDisks(inst instance.Instance, rootVol *db.StorageVolume) (int, int, error) {
+	qcow2Disks := 0
+	otherDisks := 0
+
+	if rootVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
+		qcow2Disks++
+	} else {
+		otherDisks++
 	}
 
 	storageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
 	if err != nil {
-		return false
+		return 0, 0, err
 	}
 
 	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
@@ -4026,14 +4113,19 @@ func (b *backend) qcow2SnapshotBatchable(inst instance.Instance, rootVol *db.Sto
 			return err
 		}
 
-		if vol.ContentType != db.StoragePoolVolumeContentTypeNameBlock || vol.Config["block.type"] != drivers.BlockVolumeTypeQcow2 {
-			return errors.New("Not a qcow2 volume")
+		if vol.ContentType == db.StoragePoolVolumeContentTypeNameBlock && vol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
+			qcow2Disks++
+		} else {
+			otherDisks++
 		}
 
 		return nil
 	})
+	if err != nil {
+		return 0, 0, err
+	}
 
-	return err == nil
+	return qcow2Disks, otherDisks, nil
 }
 
 // RenameInstanceSnapshot renames an instance snapshot.
@@ -4514,6 +4606,12 @@ func (b *backend) RestoreInstanceSnapshot(inst instance.Instance, src instance.I
 	}
 
 	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		// Leave volumes attached after the snapshot alone, their snapshot only holds the data at attach time.
+		srcDev := src.ExpandedDevices()[dev.Name]
+		if util.IsFalseOrEmpty(srcDev["dependent"]) || srcDev["pool"] != dev.Config["pool"] || srcDev["source"] != dev.Config["source"] {
+			return nil
+		}
+
 		// Load the pool for the disk.
 		diskPool, err := LoadByName(b.state, dev.Config["pool"])
 		if err != nil {
@@ -6944,6 +7042,7 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 			devices []string
 		}
 
+		inUse := false
 		instDevices := []instDevice{}
 		err = VolumeUsedByInstanceDevices(b.state, b.name, projectName, &curVol.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
 			if dbInst.Type != instancetype.VM {
@@ -6975,6 +7074,15 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				if err != nil {
 					return err
 				}
+
+				instState, _, err := c.GetInstanceState(entry.args.Name)
+				if err != nil {
+					return err
+				}
+
+				if instState.StatusCode != api.Stopped {
+					inUse = true
+				}
 			} else {
 				// Update the local instance.
 				inst, err := instance.LoadByProjectAndName(b.state, entry.args.Project, entry.args.Name)
@@ -6985,6 +7093,8 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				if !inst.IsRunning() {
 					continue
 				}
+
+				inUse = true
 
 				for _, devName := range entry.devices {
 					runConf := deviceConfig.RunConfig{}
@@ -7000,6 +7110,14 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 						return err
 					}
 				}
+			}
+		}
+
+		// A running instance grows the QCOW2 volume itself.
+		if !inUse {
+			err = b.qcow2Resize(nil, b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, newConfig), newSize, op)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -7331,6 +7449,14 @@ func (b *backend) GetCustomVolumeUsage(projectName, volName string) (*VolumeUsag
 
 		if total >= 0 {
 			val.Total = total
+		}
+	}
+
+	// Report the actual size of block volumes.
+	if drivers.IsContentBlock(drivers.ContentType(volume.ContentType)) {
+		val.Total, err = b.volumeDiskSize(b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, volume.Config), val.Total)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -10003,7 +10129,7 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 	}
 
 	// For a running instance, the QMP command is used.
-	if inst.IsRunning() {
+	if inst != nil && inst.IsRunning() {
 		return nil
 	}
 

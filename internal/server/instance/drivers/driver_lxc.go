@@ -277,7 +277,7 @@ func lxcCreate(s *state.State, args db.InstanceArgs, p api.Project, partialDevic
 	}
 
 	// Cleanup the zero values
-	if d.expiryDate.IsZero() {
+	if d.expiryDate.Unix() <= 0 {
 		d.expiryDate = time.Time{}
 	}
 
@@ -493,7 +493,7 @@ func lxcInstantiate(s *state.State, args db.InstanceArgs, expandedDevices device
 	}
 
 	// Cleanup the zero values
-	if d.expiryDate.IsZero() {
+	if d.expiryDate.Unix() <= 0 {
 		d.expiryDate = time.Time{}
 	}
 
@@ -3838,11 +3838,13 @@ func (d *lxc) onStop(args map[string]string) error {
 	// Make sure we can't call go-lxc functions by mistake
 	d.fromHook = true
 
-	// Record power state.
-	err = d.VolatileSet(map[string]string{
-		"volatile.last_state.power": instance.PowerStateStopped,
-		"volatile.last_state.ready": "false",
-	})
+	// Record power state, keeping it on server shutdown so the instance gets started back.
+	volatile := map[string]string{"volatile.last_state.ready": "false"}
+	if d.state.HostShutdownCtx.Err() == nil {
+		volatile["volatile.last_state.power"] = instance.PowerStateStopped
+	}
+
+	err = d.VolatileSet(volatile)
 	if err != nil {
 		// Don't return an error here as we still want to cleanup the instance even if DB not available.
 		d.logger.Error("Failed recording last power state", logger.Ctx{"err": err})
@@ -4696,6 +4698,15 @@ func (d *lxc) cleanup() {
 // and related state) are removed along with the instance.
 // When false, dependencies are preserved (e.g. storage-only moves).
 func (d *lxc) Delete(force bool, cleanupDependencies bool) error {
+	if d.IsSnapshot() {
+		parentName, _, _ := api.GetParentAndSnapshotName(d.name)
+
+		err := d.checkSnapshotChange(parentName)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Setup a new operation.
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionDelete, nil, false, false)
 	if err != nil {
@@ -4898,6 +4909,15 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 
 	if d.IsRunning() {
 		return errors.New("Renaming of running instance not allowed")
+	}
+
+	if d.IsSnapshot() {
+		parentName, _, _ := api.GetParentAndSnapshotName(d.name)
+
+		err := d.checkSnapshotChange(parentName)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Setup a new operation so a rename can't race another operation on the instance.
@@ -10219,6 +10239,11 @@ func (d *lxc) PrepareQcow2Snapshot(diskPath string, devName string) (instance.Qc
 // SwitchQcow2Snapshots puts prepared qcow2 overlays on top of their disks. Not supported by containers.
 func (d *lxc) SwitchQcow2Snapshots(switches []instance.Qcow2SnapshotSwitch) error {
 	return instance.ErrNotImplemented
+}
+
+// RedirectDiskWrites puts temporary overlays on top of disks. Not supported by containers.
+func (d *lxc) RedirectDiskWrites(devNames []string) (func(), error) {
+	return nil, instance.ErrNotImplemented
 }
 
 // ExportQcow2Block exports a qcow2 block device. Not supported by containers.
