@@ -1,8 +1,8 @@
 # k7d VM backend proposal
 
-This proposal adds native k7d as a VM backend in Incus. The first milestone is an Incus-managed Linux VM and a live fork on the same member. Both VMs must appear in `incus list` and have independently writable disks. QEMU continues to serve existing Incus VMs.
+Incus can run Linux VMs with native k7d and live-fork one VM or a prepared group on the same member. Each child appears in `incus list` and has its own writable root disk. QEMU is the default VM backend.
 
-Incus dispatches container instances to LXC and VM instances to QEMU. To support both VM drivers, Incus needs a stored backend selection, driver dispatch on create and load, and per-member capability reporting. The k7d driver can use the daemon's local control socket. Incus owns instance names, projects, access checks, placement, and lifecycle records. The driver maps each instance to its k7d identity and reconciles that mapping after a restart.
+Incus dispatches container instances to LXC and VM instances to the configured VM driver. It stores the VM driver selection and checks each member’s capabilities for placement. The k7d driver uses the daemon’s local control socket. Incus owns instance names, projects, access checks, placement, and lifecycle records. The driver maps each instance to its k7d identity and reconciles that mapping after a restart.
 
 ## Command matrix
 
@@ -17,20 +17,20 @@ Difficulty assumes the backend selection and instance mapping are in place. The 
 | `incus init`, `incus launch --vm` | 1 | Medium | Boot Ubuntu 24.04 LTS (amd64) with its matching kernel and ext4 root disk. Prepare storage, networking, and the guest agent before boot. |
 | `incus start`, `incus stop`, `incus restart`, `incus delete` | 1 | Medium | Keep disks and instance identity across stop/start. Define graceful shutdown and explicit deletion of resources owned by the instance. |
 | `incus exec` | 1 | Medium | Support non-interactive commands through the guest agent. Add interactive terminals and streaming in Phase 2. |
-| `incus fork SOURCE CHILD` (proposed) | 1 | Medium | Invoke the local live fork, register the child, and isolate its network. Roll back partial creation if registration or network setup fails. |
+| `incus fork SOURCE CHILD` | 1 | Medium | Invoke the local live fork, register the child, and isolate its network. Roll back partial creation if registration or network setup fails. |
 | `incus file pull`, `incus file push` | 2 | Medium | The guest agent provides basic file reads and writes. Add streaming and verify permissions and metadata against Incus expectations. |
 | `incus console` | 2 | Medium | Provide interactive serial input and output. Graphical consoles require separate design. |
 | `incus snapshot create`, `incus snapshot restore`, `incus copy` | 2 | Medium–hard | Define named checkpoint retention and deletion. Give ordinary copies their own network identity. |
 | `incus config set`, `incus profile`, `incus config device` | 2 | Medium–hard | Cover boot-time CPU, memory, disks, and NICs. Advertise supported live updates and reject unsupported requests. |
 | `incus rebuild`, `incus publish`, `incus export`, `incus import` | 2 | Hard | Define portable image and backup formats. Verify round trips for disks, guest configuration, and any supported saved runtime state. |
 | `incus move --target MEMBER` for a stopped VM | 2 | Medium | Transfer disk and boot configuration, then recreate the VM on a compatible member. |
-| `incus move --target MEMBER` for a running VM | 3 | Hard | Requires cross-host transfer of CPU, memory, and device state, coordinated disk synchronization, and a network handoff. |
-| `incus cluster evacuate` and member recovery | 3 | Hard | Define storage availability, placement, and failure handling. Live evacuation depends on cross-host live migration. |
-| Whole-cluster live fork (proposed) | 3 | Hard | Fork a group of VMs at one checkpoint, register all children, and attach them to one isolated network. For sources spread across members, coordinated state capture requires additional design. |
+| `incus move --target MEMBER` for a running VM | 3 | Hard | k7d refuses a running move. Stop the VM before transferring it to a compatible member. |
+| `incus cluster evacuate` and member recovery | 3 | Hard | Default evacuation stops the VM locally. Explicit cold migration transfers its disk and restarts the VM. Live evacuation requires transferable runtime state. Member-local storage stays on its owner after a member outage. |
+| `incus fork-group prepare`, `fork`, `delete` | 3 | Hard | Prepare co-located VMs, fork them at one checkpoint onto an isolated network, and delete the child group independently. Incus rejects a group with sources on different members. |
 
 ## Phase 1 · Single-member VM lifecycle
 
-Use Ubuntu 24.04 LTS (amd64) for the first guest. The upstream builder prepares an ext4 root disk from Canonical’s Ubuntu cloud root filesystem, extracts the matching kernel, and installs the k7 guest agent. The proposed Incus launch accepts an image fingerprint or an optional alias. A fork takes the running source VM and a child name. It reuses the source VM’s booted state and requires no image selection. [k7d Ubuntu image builder](https://github.com/Katakate/k7d/blob/d85d3ede0dbd3873c668ab84f90828ab91443e6b/guest/ubuntu/build-node-image.sh) · [Incus image identifiers](https://linuxcontainers.org/incus/docs/main/image-handling/)
+Use Ubuntu 24.04 LTS (amd64) for the first guest. The upstream builder prepares an ext4 root disk from Canonical’s Ubuntu cloud root filesystem, extracts the matching kernel, and installs the k7 guest agent. Incus accepts an image fingerprint or alias. A fork takes the running source VM and a child name. It reuses the source VM’s booted state and requires no image selection. [k7d Ubuntu image builder](https://github.com/Katakate/k7d/blob/d85d3ede0dbd3873c668ab84f90828ab91443e6b/guest/ubuntu/build-node-image.sh) · [Incus image identifiers](https://linuxcontainers.org/incus/docs/main/image-handling/)
 
 Use native k7d over its local socket. Start with an explicit backend choice and an isolated network. Keep the fork same-member. Verify that source and child both appear in Incus, retain independent disk writes, support basic guest execution, and release their resources on deletion. Repeat the check with an Incus daemon restart and a failed child registration.
 
@@ -46,13 +46,53 @@ Acceptance runs nested on the physical host cypressLinux, which keeps its own In
 | --- | --- |
 | cypressLinux (host Incus) | VMs `k7d-lab-a` and `k7d-lab-b` with nested KVM, each with a reflink XFS data disk, on the NAT bridge `k7dlab0` (10.77.70.0/24) |
 | `k7d-lab-a` (10.77.70.149), `k7d-lab-b` (10.77.70.154) | `k7d.service` and the branch build of Incus (`incus-k7d.service`), clustered as two members with their own `dir` pool `lab` |
-| k7d guests | Ubuntu 24.04 VMs (`vm.driver=k7d`) on per-VM private bridges, 10.200.0.2/24 |
+| k7d guests | Ubuntu 24.04 VMs (`vm.driver=k7d`). Standalone VMs use 10.200.0.2/24 on private bridges. Each fork group uses its own shared bridge with addresses starting at 10.200.0.2/24. |
 
 Phase 1 cases run against `k7d-lab-a`. Phase 2 storage cases run against `k7d-lab-a`, and cluster cases span both members. `scripts/k7d-lab` holds the provisioning, image builder and acceptance suites, driven by `make -C scripts/k7d-lab`.
 
 ## Phase 3 · Coordinated and cross-host operations
 
-First verify a same-host group fork of a prepared three-node Kubernetes cluster. Check all child nodes through the Kubernetes API, verify a child-only write, and confirm that deleting the child group leaves the source intact. Investigate cross-host live migration and evacuation separately. Native k7d currently forks on the source host. Cross-host operation needs a portable checkpoint or a transfer protocol and explicit compatibility checks.
+### Same-member group fork
+
+Preparation starts stopped, persistent, networked k7d VMs in one project on one member. The caller supplies the member order and starts workloads after preparation. Incus uses the same order for child names and guest addresses. The source and child each have one bridge. The child VMs inherit the source's in-guest IPs and identities and receive separate Incus identities and writable root volumes. See the [group workflow](../../../../doc/howto/instances_k7d.md#fork-a-group-of-vms).
+
+The implementation accepts 1–253 members and requires an operational guest agent on each. It rejects an effective CPU time allowance. The native tree allows twice the source VM count and twice their total configured RAM, a 32 GiB checkpoint disk budget and one level of children. Incus protects the source and live child against eviction. A second live child group needs capacity beyond that budget. Delete the first child before creating another. See the [tree budget](../../../../internal/server/instance/drivers/k7d/tree.go) and [group operations](../../../../internal/server/instance/drivers/driver_k7d_group.go).
+
+The live acceptance suite prepares three Ubuntu 24.04 VMs with the full K3s `v1.32.5+k3s1` air-gap image, two vCPUs and 2 GiB of RAM per VM. It starts the server on 10.200.0.2 and the workers on .3 and .4. Both APIs report three Ready nodes with advancing leases after the fork. Each cluster returns its own value for the same ConfigMap. Separate guest writes, TCP listeners on identical addresses and source checks after child deletion verify disk and network isolation. The [Kubernetes cases](../../../../scripts/k7d-lab/acceptance-phase3-kubernetes.py) run with `make -C scripts/k7d-lab test-acceptance-phase3-kubernetes`.
+
+| Group operation | Live acceptance |
+| --- | --- |
+| Prepare, fork and delete through Incus | `phase3-topology` verifies membership, addresses and cleanup. `phase3-checkpoint` checks a common cut under a coordinated workload. `phase3-preflight` checks rejection before allocation. |
+| Reconcile failure or restart with k7d still running | `phase3-partial`, `phase3-restart`, `phase3-delete-retry` and `phase3-race` exercise partial creation, a daemon restart, interrupted deletion and competing requests. |
+| Query each API, write independently and delete the child | `phase3-kube-ready`, `phase3-isolation` and `phase3-source-survives` verify six node leases, separate data and continued source service. |
+
+The [group operation cases](../../../../scripts/k7d-lab/acceptance-phase3-group.py) run with `make -C scripts/k7d-lab test-acceptance-phase3-group`. Completed groups stay reachable across an Incus daemon restart while k7d keeps their live state. A restart of the native daemon or the host falls outside this recovery guarantee.
+
+### Running and stopped moves
+
+The two nested members report the same AMD Ryzen 9 9955HX CPU features, KVM API and Linux kernel. Each owns a separate XFS-backed `dir` pool. With native k7d `d85d3ede`, `incus move VM --target MEMBER` refuses a running k7d VM because the driver lacks saved runtime state. The source keeps its boot ID, a marker in `/run`, its disk contents and its UUID. After a stopped move and start, the destination has one instance, one volume and one native VM. It retains the UUID and disk data and gets a new boot ID.
+
+### Planned evacuation
+
+With a running k7d VM on B and a compatible destination A, `incus cluster evacuate B --action=live-migrate --force` fails its runtime-state transfer. The VM remains running on B with its original boot ID, RAM marker and disk data. If A is already evacuated, the same command reports that it cannot find a cluster member for the VM. B remains the sole owner.
+
+Default evacuation stops the k7d VM on B and keeps its disk there. `incus cluster evacuate B --action=migrate --force` transfers the disk to A and starts the VM. The instance keeps its UUID and disk marker, and a fresh boot clears its RAM marker.
+
+### Member loss and recovery
+
+Member A holds the database leader and voter roles. Member B is a standby. When B's inner Incus daemon stops responding, A stays available and reports B offline. B's native daemon continues running the VM, and only B has its writable disk. When B rejoins, the guest retains its boot ID, RAM marker and disk data.
+
+This test suspends the Incus daemon process. It leaves the host, k7d and its disk operational. The healing path in `cmd/incusd/api_cluster_evacuation.go` skips member-local pools. If the member and its only disk are unavailable, recovery needs the source member, a storage replica or a backup. Loss of the sole database voter has different quorum implications from loss of the standby.
+
+### Cross-member protocol requirements
+
+The native snapshot format records vCPU registers, CPU features, interrupt-controller state and the KVM clock. The native tree commands suspend and reopen checkpoints in a daemon-local directory. A cross-member move needs a transferable checkpoint and a destination that verifies the CPU features, KVM capabilities and device formats. The transfer must synchronize writable disks with the final RAM and device state and resolve the destination's disk and network bindings.
+
+A migration needs one owner throughout cutover. Before commit, cancellation must release the destination reservation and let the source continue. After commit, retry must recover the destination and fence the source from writing to its disks or serving its network identity. The receiver needs a durable acknowledgement that identifies the checkpoint and its owner.
+
+A prepare request for two VMs split between members A and B fails before capture. Each VM keeps its UUID and volume on its original member, and neither native daemon creates a tree. Each native group has one local bridge and one checkpoint tree. A distributed fork needs a capture barrier across members and a policy for packets in flight, such as draining or capturing them. Every member must acknowledge the same cut before Incus exposes a child group. A failed capture must resume all sources and remove the partial children. Children on different members also need an isolated network spanning those members.
+
+The [cross-host acceptance cases](../../../../scripts/k7d-lab/acceptance-phase3-cross-host.py) exercise these paths with disposable instances. Run them with `make -C scripts/k7d-lab test-acceptance-phase3-cross-host`.
 
 ## Driver seam
 
@@ -145,7 +185,7 @@ Incoming transfers are retry-safe. `CreateInstanceFromBackup` and `CreateInstanc
 
 ### Saved runtime state
 
-k7d doesn't save or restore runtime state. `CheckCapability(stateful-state)` refuses it, so incusd refuses stateful snapshots (`incus snapshot create --stateful`), stateful stops and starts, and live moves of a running k7d VM before it creates an operation. A copy or move of a running k7d VM to another member is refused the same way, because the CLI requests live transfer for running instances: stop the VM first. Snapshot restore of a stateful snapshot and live migration receive are refused in the driver as well.
+The Incus k7d driver supports local coordinated fork but lacks a portable runtime-state transfer. Its stateful capability check refuses stateful snapshots (`incus snapshot create --stateful`), stateful stops and starts, and live moves of a running k7d VM before it creates an operation. The CLI requests a live transfer for a running instance. Stop a k7d VM before copying or moving it to another member. Snapshot restore of a stateful snapshot and live migration receive are refused in the driver as well.
 
 ### Cluster placement
 
@@ -171,13 +211,16 @@ A profile change is checked against every instance using the profile before it i
 | `incus init`, `incus launch --vm` | 1 | `instance.Create` → driver create, `Start` | `instancesPost` (`instances_post.go:937`) → `instanceCreateFromImage` (`instance.go:137`) | `create.go`, `launch.go` |
 | `incus start`, `stop`, `restart`, `delete` | 1 | `Start`, `Stop`, `Shutdown`, `Restart`, `Delete` | `instanceStatePut`, `instanceDelete` (`instance_delete.go:46`) | `action.go`, `delete.go` |
 | `incus exec` | 1 | `Exec` | `instanceExecPost` (`instance_exec.go:553`) | `exec.go` |
-| `incus fork SOURCE CHILD` | 1 | optional fork interface | new endpoint and API extension | new command |
+| `incus fork SOURCE CHILD` | 1 | `Fork` | `POST /1.0/instances/{name}/fork` (`instance_fork` extension) | `fork.go` |
 | `incus file pull`, `push` | 2 | `FileSFTPConn`, `FileSFTP` | `instanceFileHandler` (`instance_file.go:31`), `instanceSFTPHandler` (`instance_sftp.go:40`) | `file.go` |
 | `incus console` | 2 | `Console` | `instanceConsolePost` (`instance_console.go:452`) | `console.go` |
 | `incus snapshot create`, `restore`, `incus copy` | 2 | `Snapshot`, `Restore`, `Snapshots`, driver create from copy | `instanceSnapshotsPost` (`instance_snapshot.go:236`), `snapshotPut` (`:461`), `instancesPost` → `instanceCreateAsCopy` (`instance.go:327`) | `snapshot.go`, `copy.go` |
 | `incus config set`, `profile`, `config device` | 2 | `Update`, `ReloadDevice`, `instance.ValidDevices` | `instancePut` (`instance_put.go:63`), `instancePatch` (`instance_patch.go:59`), profile handlers | `config.go`, `profile.go` |
 | `incus rebuild`, `publish`, `export`, `import` | 2 | `Rebuild`, `Export`, `Backups`, `UpdateBackupFile` | `instanceRebuildPost` (`instance_rebuild.go:60`), `imagesPost` (`images.go:1105`), `instanceBackupsPost` (`instance_backup.go:211`), `instanceBackupExportGet` (`:646`), `createFromBackup` (`instances_post.go:644`) | `rebuild.go`, `publish.go`, `export.go`, `import.go` |
 | `incus move --target` (stopped) | 2 | `CanMigrate`, `MigrateSend`, `MigrateReceive` | `instancePost` → `migrateInstance` (`instance_post.go:542`) | `move.go` |
+| `incus fork-group` (prepare, fork, delete) | 3 | `K7dGroupOperation` | `POST /1.0/instance-groups` (`cmd/incusd/instance_group.go`) | `fork_group.go` |
+| `incus move --target` (running) | 3 | `CheckCapability`, `MigrateSend`, `MigrateReceive` | `instancePost` (`cmd/incusd/instance_post.go`) | `move.go` |
+| `incus cluster evacuate`, `restore` | 3 | `CanMigrate`, `MigrateSend`, `MigrateReceive` | `clusterNodeStatePost`, `evacuateClusterMember`, `restoreClusterMember` | `cluster.go` |
 
 The Go client methods sit in `client/incus_instances.go` (`CreateInstance`, `UpdateInstanceState`, `ExecInstance`, `GetInstanceConsoleLog`). API extensions append to `APIExtensions` in `internal/version/api.go:23`.
 

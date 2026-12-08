@@ -2,6 +2,20 @@
 
 All notable changes to this fork are recorded here, following [Keep a Changelog](https://keepachangelog.com).
 
+## [brookite] - 2026-12-07
+
+### Added
+
+- Add `incus fork-group prepare|fork|delete`, the `instance_group_fork` API extension and the Go client method `ApplyInstanceGroup`.
+- Fork a group of k7d VMs on one Incus member at a common checkpoint. Each child has its own Incus identity and writable volume. The children share an isolated native network.
+- Journal group ownership so Incus can recover interrupted preparation, registration or deletion. Group operations check source permissions and project limits across the requested members.
+- Add lab targets that exercise three-node Kubernetes forks and qualify cross-member moves, evacuation and member rejoin.
+
+### Fixed
+
+- Flush k7d guests through the agent exec protocol and wait for guest readiness during group preparation.
+- Use the native network index for group NIC identities and keep k7d NICs out of managed-bridge DHCP records.
+
 ## [astana] - 2026-12-07
 
 ### Added

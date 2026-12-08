@@ -67,6 +67,7 @@ var api10 = []APIEndpoint{
 	instancesCmd,
 	instanceRebuildCmd,
 	instanceForkCmd,
+	instanceGroupsCmd,
 	instanceSFTPCmd,
 	instanceSnapshotCmd,
 	instanceSnapshotsCmd,

@@ -373,6 +373,10 @@ func (d *k7d) statusCode() api.StatusCode {
 		return api.Stopped
 	}
 
+	if d.localConfig[k7dGroupTree] != "" && d.localConfig[k7dGroupNode] != "" {
+		return d.groupStatus()
+	}
+
 	vmID, err := d.vmID()
 	if err != nil {
 		d.logger.Warn("Failed getting k7d VM status", logger.Ctx{"err": err})
@@ -538,6 +542,10 @@ func (d *k7d) hasNIC() bool {
 
 // Start starts the instance.
 func (d *k7d) Start(stateful bool) error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	if stateful {
 		return errK7dUnsupported("Stateful start")
 	}
@@ -556,13 +564,13 @@ func (d *k7d) Start(stateful bool) error {
 		return fmt.Errorf("Failed to create instance start operation: %w", err)
 	}
 
-	err = d.start(op)
+	err = d.start(op, nil)
 	op.Done(err)
 
 	return err
 }
 
-func (d *k7d) start(op *operationlock.InstanceOperation) error {
+func (d *k7d) start(op *operationlock.InstanceOperation, groupNetwork *k7dctl.NetConfig) error {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -642,7 +650,12 @@ func (d *k7d) start(op *operationlock.InstanceOperation) error {
 	if d.hasNIC() {
 		index := uint32(0)
 		config.Network = &k7dctl.NetConfig{ClusterID: d.clusterID(sandboxID), VMIndex: &index}
-		config.Cmdline += " k7d.ip=10.200.0.2/24,10.200.0.1," + k7dGuestNIC
+		if groupNetwork != nil {
+			config.Network = groupNetwork
+			index = *groupNetwork.VMIndex
+		}
+
+		config.Cmdline += fmt.Sprintf(" k7d.ip=10.200.0.%d/24,10.200.0.1,%s", index+2, k7dGuestNIC)
 	}
 
 	vm, err := d.client().CreateVM(config)
@@ -723,6 +736,10 @@ func (d *k7d) saveConsoleLog(vmID string) {
 
 // Stop stops the instance: k7d shuts the VM down and forgets it.
 func (d *k7d) Stop(stateful bool) error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	if stateful {
 		return errK7dUnsupported("Stateful stop")
 	}
@@ -791,6 +808,10 @@ func (d *k7d) stop(op *operationlock.InstanceOperation) error {
 // Shutdown flushes the guest's file systems through the agent, then stops the VM.
 // k7d has no guest power-off signal.
 func (d *k7d) Shutdown(timeout time.Duration) error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	statusCode := d.statusCode()
 	if !d.isRunningStatusCode(statusCode) {
 		return ErrInstanceIsStopped
@@ -823,6 +844,10 @@ func (d *k7d) Restart(timeout time.Duration) error {
 
 // Freeze pauses the VM's vCPUs.
 func (d *k7d) Freeze() error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	if !d.IsRunning() {
 		return errors.New("The instance isn't running")
 	}
@@ -844,6 +869,10 @@ func (d *k7d) Freeze() error {
 
 // Unfreeze resumes the VM's vCPUs.
 func (d *k7d) Unfreeze() error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	if !d.IsFrozen() {
 		return errors.New("The instance isn't paused")
 	}
@@ -908,6 +937,8 @@ func (d *k7d) CGroup() (*cgroup.CGroup, error) {
 // CheckCapability reports what k7d lacks: a VGA console, guest memory dumps and saved runtime state.
 func (d *k7d) CheckCapability(name string) error {
 	switch name {
+	case instance.CapabilityManagedBridgeDHCP:
+		return errK7dUnsupported("A DHCP reservation on an Incus-managed bridge")
 	case instance.CapabilityConsoleVGA:
 		return errK7dUnsupported("A VGA console")
 	case instance.CapabilityMemoryDump:
@@ -968,6 +999,13 @@ func (d *k7d) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfi
 	newDevice := m.Clone()
 	if newDevice["type"] == "nic" && newDevice["hwaddr"] == "" {
 		newDevice["hwaddr"] = k7dGuestMAC
+		if index := d.localConfig[k7dGroupIndex]; index != "" {
+			i, err := strconv.ParseUint(index, 10, 8)
+			if err != nil || i > 252 {
+				return nil, errors.New("Invalid k7d group network index")
+			}
+			newDevice["hwaddr"] = fmt.Sprintf("aa:bb:00:00:00:%02x", i+2)
+		}
 	}
 
 	return newDevice, nil
@@ -1161,6 +1199,10 @@ func (d *k7d) renderState(statusCode api.StatusCode) (*api.InstanceState, error)
 
 // Rename renames the instance. The k7d identity of the instance doesn't change.
 func (d *k7d) Rename(newName string, applyTemplateTrigger bool) error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	oldName := d.Name()
 	ctxMap := logger.Ctx{"newname": newName}
 
@@ -1266,6 +1308,12 @@ func (d *k7d) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	if userRequested {
+		for _, key := range []string{k7dGroupTree, k7dGroupNode, k7dGroupIndex} {
+			if args.Config[key] != d.localConfig[key] {
+				return fmt.Errorf("Instance group configuration %q is managed by the server", key)
+			}
+		}
+
 		err := instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
 		if err != nil {
 			return fmt.Errorf("Invalid config: %w", err)
@@ -1417,6 +1465,10 @@ func (d *k7d) Update(args db.InstanceArgs, userRequested bool) error {
 
 // Delete deletes the instance and the volumes it owns.
 func (d *k7d) Delete(force bool) error {
+	if d.localConfig[k7dGroupTree] != "" {
+		return errors.New("Manage this prepared VM through its instance group")
+	}
+
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionDelete, nil, false, false)
 	if err != nil {
 		return fmt.Errorf("Failed to create instance delete operation: %w", err)

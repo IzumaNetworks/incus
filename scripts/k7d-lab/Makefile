@@ -55,12 +55,17 @@ build:  ## Compile incusd, incus and the touched packages in the build guest
 ##@ Test
 
 .PHONY: test
-test: test-unit test-acceptance test-acceptance-phase2 test-acceptance-phase2-storage test-acceptance-cluster  ## Run unit tests, then the phase 1, phase 2 and cluster acceptance suites in A
+test: test-unit  ## Run unit tests and the Phase 1, 2 and 3 acceptance suites in the lab
+	@$(MAKE) test-acceptance
+	@$(MAKE) test-acceptance-phase2
+	@$(MAKE) test-acceptance-phase2-storage
+	@$(MAKE) test-acceptance-cluster
+	@$(MAKE) test-acceptance-phase3
 
 .PHONY: test-unit
 test-unit:  ## Run the driver registry, k7d, placement and incoming-volume unit tests in the build guest
 	@cd $(ROOT) && $(GO) test -count=1 ./internal/server/instance/drivers/ ./internal/server/instance/drivers/k7d/ ./internal/instance/ ./internal/server/storage/
-	@cd $(ROOT) && $(GO) test -count=1 -run 'TestInstanceRequiredDriver|TestFilterMembersWithoutDriver' ./cmd/incusd/
+	@cd $(ROOT) && $(GO) test -count=1 -run 'TestInstanceRequiredDriver|TestFilterMembersWithoutDriver|TestValidateInstanceGroupPost' ./cmd/incusd/
 
 .PHONY: test-baseline
 test-baseline:  ## Rerun the QEMU and LXC lifecycle baseline in A (expect 27 PASS)
@@ -81,6 +86,36 @@ test-acceptance-phase2-storage:  ## Run the phase 2 k7d storage suite (snapshots
 .PHONY: test-acceptance-cluster
 test-acceptance-cluster:  ## Run the k7d cluster suite (placement, stopped moves, profile checks) in A; needs make cluster (CASES="case-id ..." to select)
 	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-cluster.sh $(CASES)
+
+.PHONY: register-phase3-tests
+register-phase3-tests:  ## Register each Phase 3 case as a serial Testmaster test
+	@cd $(ROOT) && $(MAKEHELP) register-phase3-tests
+
+.PHONY: test-acceptance-phase3
+test-acceptance-phase3:  ## Run the Phase 3 group, Kubernetes and cross-host suites in sequence
+	@$(MAKE) test-acceptance-phase3-group CASES=
+	@$(MAKE) test-acceptance-phase3-kubernetes CASES= KUBE_PROJECT=
+	@$(MAKE) test-acceptance-phase3-cross-host CASES=
+
+.PHONY: test-acceptance-phase3-group
+test-acceptance-phase3-group:  ## Exercise group fork, isolation and crash recovery in A (CASES selects cases)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase3-group.py $(CASES)
+
+.PHONY: prepare-phase3-kubernetes
+prepare-phase3-kubernetes:  ## Prepare a reusable Kubernetes source cluster in A (KUBE_PROJECT selects the fixture)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase3-kubernetes.py --project $(or $(KUBE_PROJECT),k7d-acc-kube-phase3) prepare
+
+.PHONY: test-acceptance-phase3-kubernetes
+test-acceptance-phase3-kubernetes:  ## Fork Kubernetes, verify isolation and delete the child (KUBE_PROJECT reuses a prepared fixture)
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase3-kubernetes.py $(if $(KUBE_PROJECT),--project $(KUBE_PROJECT)) run $(CASES)
+
+.PHONY: clean-phase3-kubernetes
+clean-phase3-kubernetes:  ## Remove the named Kubernetes fixture and its owned resources from A
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase3-kubernetes.py --project $(or $(KUBE_PROJECT),k7d-acc-kube-phase3) cleanup
+
+.PHONY: test-acceptance-phase3-cross-host
+test-acceptance-phase3-cross-host:  ## Exercise running move, evacuation, member recovery and distributed-group refusal on A and B
+	@cd $(ROOT) && $(MAKEHELP) lab-script acceptance-phase3-cross-host.py $(CASES)
 
 ##@ Quality
 
@@ -110,6 +145,10 @@ install-production: install-dev  ## Same as install-dev: the lab has one install
 .PHONY: fixtures
 fixtures:  ## Build and import the k7d test images in A if missing (ubuntu-24.04-k7d, ubuntu-24.04-k7d-s); needs install-dev
 	@cd $(ROOT) && $(MAKEHELP) fixtures
+
+.PHONY: cluster-test-access
+cluster-test-access:  ## Set up authenticated SSH from lab member A to B for cross-host tests
+	@cd $(ROOT) && $(MAKEHELP) cluster-test-access
 
 .PHONY: cluster
 cluster:  ## Form the inner Incus cluster: A bootstraps, B joins (wipes B's Incus state); both must run the branch build

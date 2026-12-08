@@ -1223,6 +1223,11 @@ var InstanceConfigKeysVM = map[string]func(value string) error{
 	//  type: bool
 	//  shortdesc: Whether the k7d VM's vCPUs are paused
 	"volatile.k7d.paused": validate.Optional(validate.IsBool),
+
+	// The native checkpoint tree, node and member index identify one boot of a prepared group.
+	"volatile.k7d.tree":  validate.IsAny,
+	"volatile.k7d.node":  validate.IsAny,
+	"volatile.k7d.index": validate.Optional(validate.IsUint32),
 }
 
 // ConfigKeyChecker returns a function that will check whether or not

@@ -39,7 +39,7 @@ import (
 
 // k7dBootKeys are the volatile keys that describe one boot of the VM. They never travel to a
 // restored, copied or imported instance.
-var k7dBootKeys = []string{k7dKeyVMID, k7dKeyPaused, k7dKeyCID}
+var k7dBootKeys = []string{k7dKeyVMID, k7dKeyPaused, k7dKeyCID, k7dGroupTree, k7dGroupNode, k7dGroupIndex}
 
 // k7dImageDriver is the requirements.vm_driver value of an image built for k7d.
 const k7dImageDriver = "k7d"

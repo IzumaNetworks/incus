@@ -245,6 +245,10 @@ func k7dForkHold(ctx context.Context) error {
 // private network, and owns an Incus volume. Cancelling ctx before the child is registered
 // stops the child VM and leaves nothing behind.
 func (d *k7d) Fork(ctx context.Context, childName string, op *operations.Operation) (instance.Instance, error) {
+	if d.localConfig[k7dGroupTree] != "" {
+		return nil, errors.New("Fork a prepared instance with its group")
+	}
+
 	k7dForkLock.Lock()
 	defer k7dForkLock.Unlock()
 

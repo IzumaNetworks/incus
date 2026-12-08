@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -143,27 +144,31 @@ func (d *k7d) agentSync(timeout time.Duration) error {
 		return err
 	}
 
-	agent, err := incus.ConnectIncusHTTP(nil, client)
-	if err != nil {
-		return err
-	}
-
-	defer agent.Disconnect()
-
-	req := api.InstanceExecPost{Command: []string{"sync"}, WaitForWS: false, Interactive: false}
-	op, err := agent.ExecInstance("", req, nil)
-	if err != nil {
-		return err
-	}
-
 	if timeout <= 0 || timeout > time.Minute {
 		timeout = time.Minute
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	client.Timeout = timeout
+	agent, err := incus.ConnectIncusHTTPWithContext(ctx, nil, client)
+	if err != nil {
+		return err
+	}
+	defer agent.Disconnect()
 
-	return op.WaitContext(ctx)
+	args := incus.InstanceExecArgs{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
+	op, err := agent.ExecInstance("", api.InstanceExecPost{Command: []string{"sync"}, WaitForWS: true}, &args)
+	if err != nil {
+		return err
+	}
+	if err = op.WaitContext(ctx); err != nil {
+		return err
+	}
+	code, ok := op.Get().Metadata["return"].(float64)
+	if !ok || code != 0 {
+		return fmt.Errorf("Guest sync failed (exit status %v)", op.Get().Metadata["return"])
+	}
+	return nil
 }
 
 // agentGetState returns the instance state the guest agent reports.
