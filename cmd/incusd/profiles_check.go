@@ -48,7 +48,7 @@ func internalProfileCheck(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	err = checkProfileUpdateInstances(s, insts, projects, req.Profile, req.Put)
+	err = checkProfileUpdateInstances(s, insts, projects, req.Project, req.Profile, req.Put)
 	if err != nil {
 		return response.BadRequest(err)
 	}

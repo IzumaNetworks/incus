@@ -2324,7 +2324,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 	// running guest relies on the current content and the source may still hold its own
 	// mount of a shared config volume.
 	if d.migrationReceiveStateful == nil {
-		err = d.generateConfigShare()
+		err = d.generateConfigShare("")
 		if err != nil {
 			return err
 		}
@@ -4799,7 +4799,7 @@ func (d *qemu) spiceConfig(fdFiles *[]*os.File) ([]cfg.Section, error) {
 // a 9P share. Due to the unknown size of templates inside the images this directory is created
 // inside the VM's config volume so that it can be restricted by quota.
 // Requires the instance be mounted before calling this function.
-func (d *qemu) generateConfigShare() error {
+func (d *qemu) generateConfigShare(embeddedAgent string) error {
 	configDrivePath := filepath.Join(d.Path(), "config")
 
 	// Create config drive dir if doesn't exist, if it does exist, leave it around so we don't regenerate all
@@ -4817,8 +4817,12 @@ func (d *qemu) generateConfigShare() error {
 	// Windows doesn't handle shares.
 	if guestOS != osinfo.Windows {
 		// Add the VM agent loader.
-		agentSrcPath, _ := exec.LookPath("incus-agent")
-		if util.PathExists(os.Getenv("INCUS_AGENT_PATH")) {
+		agentSrcPath := embeddedAgent
+		if agentSrcPath == "" {
+			agentSrcPath, _ = exec.LookPath("incus-agent")
+		}
+
+		if embeddedAgent == "" && util.PathExists(os.Getenv("INCUS_AGENT_PATH")) {
 			// Install incus-agent script (loads from agent share).
 			agentFile, err := incusAgentLoader.ReadFile("agent-loader/incus-agent-" + string(guestOS))
 			if err != nil {

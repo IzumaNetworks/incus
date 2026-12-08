@@ -92,7 +92,7 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 	}
 
 	// Let drivers that accept only some configurations refuse the change before it is saved.
-	err = checkProfileUpdateInstances(s, insts, projects, profileName, req)
+	err = checkProfileUpdateInstances(s, insts, projects, p.Name, profileName, req)
 	if err != nil {
 		return err
 	}
@@ -218,7 +218,7 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 
 // checkProfileUpdateInstances asks each local instance using the profile whose driver implements
 // instance.UpdateChecker whether it accepts the profile's new configuration.
-func checkProfileUpdateInstances(s *state.State, insts map[int]db.InstanceArgs, projects map[string]*api.Project, profileName string, req api.ProfilePut) error {
+func checkProfileUpdateInstances(s *state.State, insts map[int]db.InstanceArgs, projects map[string]*api.Project, profileProject string, profileName string, req api.ProfilePut) error {
 	for _, args := range insts {
 		if args.Node != "" && args.Node != s.ServerName {
 			continue
@@ -236,7 +236,7 @@ func checkProfileUpdateInstances(s *state.State, insts map[int]db.InstanceArgs, 
 
 		profiles := make([]api.Profile, 0, len(args.Profiles))
 		for _, profile := range args.Profiles {
-			if profile.Name == profileName {
+			if profile.Name == profileName && profile.Project == profileProject {
 				profile.Config = req.Config
 				profile.Devices = req.Devices
 			}

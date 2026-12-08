@@ -605,7 +605,13 @@ func (d *k7d) start(op *operationlock.InstanceOperation, groupNetwork *k7dctl.Ne
 
 	// Build the agent configuration and its read-only disk.
 	q := d.qemuView()
-	err = q.generateConfigShare()
+	// The k7d config disk carries the agent binary because the guest has no 9p agent share.
+	embeddedAgent := ""
+	if dir := os.Getenv("INCUS_AGENT_PATH"); dir != "" {
+		embeddedAgent = filepath.Join(dir, "incus-agent.linux."+d.architectureName)
+	}
+
+	err = q.generateConfigShare(embeddedAgent)
 	if err != nil {
 		return fmt.Errorf("Failed generating agent configuration: %w", err)
 	}
@@ -777,12 +783,12 @@ func (d *k7d) stop(op *operationlock.InstanceOperation) error {
 		}
 	}
 
-	err := d.VolatileSet(map[string]string{
-		k7dKeyVMID:                  "",
-		k7dKeyPaused:                "",
-		"volatile.last_state.power": instance.PowerStateStopped,
-		"volatile.last_state.ready": "false",
-	})
+	volatile := map[string]string{k7dKeyVMID: "", k7dKeyPaused: "", "volatile.last_state.ready": "false"}
+	if d.state.HostShutdownCtx.Err() == nil {
+		volatile["volatile.last_state.power"] = instance.PowerStateStopped
+	}
+
+	err := d.VolatileSet(volatile)
 	if err != nil {
 		d.logger.Error("Failed recording last power state", logger.Ctx{"err": err})
 	}
