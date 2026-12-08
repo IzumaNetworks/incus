@@ -251,6 +251,60 @@ func (m *Monitor) MachineDefinition() (string, error) {
 	return strings.TrimSuffix(resp.Return, "-machine"), nil
 }
 
+// GetSCSIIDs returns the SCSI id of each disk and CD-ROM on the given SCSI bus, keyed by device ID.
+func (m *Monitor) GetSCSIIDs(bus string) (map[string]int, error) {
+	type qomRequest struct {
+		Path     string `json:"path"`
+		Property string `json:"property,omitempty"`
+	}
+
+	var list struct {
+		Return []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"return"`
+	}
+
+	err := m.Run("qom-list", qomRequest{Path: "/machine/peripheral"}, &list)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := map[string]int{}
+	for _, dev := range list.Return {
+		if dev.Type != "child<scsi-hd>" && dev.Type != "child<scsi-cd>" {
+			continue
+		}
+
+		// USB disks are SCSI devices too, on a bus of their own.
+		var parent struct {
+			Return string `json:"return"`
+		}
+
+		err = m.Run("qom-get", qomRequest{Path: "/machine/peripheral/" + dev.Name, Property: "parent_bus"}, &parent)
+		if err != nil {
+			return nil, err
+		}
+
+		if !strings.HasSuffix(parent.Return, "/"+bus) {
+			continue
+		}
+
+		var resp struct {
+			Return int `json:"return"`
+		}
+
+		err = m.Run("qom-get", qomRequest{Path: "/machine/peripheral/" + dev.Name, Property: "scsi-id"}, &resp)
+		if err != nil {
+			return nil, err
+		}
+
+		ids[dev.Name] = resp.Return
+	}
+
+	return ids, nil
+}
+
 // MemoryConfiguration returns the current QEMU machine memory configuration (current, max, slots).
 func (m *Monitor) MemoryConfiguration() (int64, int64, int64, error) {
 	// Prepare the request.
@@ -1380,6 +1434,31 @@ func (m *Monitor) QueryNamedBlockNodes() ([]string, error) {
 	return result, nil
 }
 
+// InsertedBlockNodes returns the top block node of each block device that has a medium inserted.
+func (m *Monitor) InsertedBlockNodes() ([]string, error) {
+	var resp struct {
+		Return []struct {
+			Inserted *struct {
+				NodeName string `json:"node-name"`
+			} `json:"inserted"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-block", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	result := []string{}
+	for _, r := range resp.Return {
+		if r.Inserted != nil && r.Inserted.NodeName != "" {
+			result = append(result, r.Inserted.NodeName)
+		}
+	}
+
+	return result, nil
+}
+
 // ChangeBackingFile changes backing file name for node.
 func (m *Monitor) ChangeBackingFile(deviceNodeName string, imageNodeName string, backingFilename string) error {
 	var args struct {
@@ -1540,6 +1619,41 @@ func (m *Monitor) BlockNodeDirtyBitmaps(nodeName string) ([]BlockDirtyInfo, erro
 	}
 
 	return nil, fmt.Errorf("Block node %q not found", nodeName)
+}
+
+// BlockNodeChildren returns the driver of the given block node and its child node names by role.
+// QEMU versions before 10.1 don't report the children.
+func (m *Monitor) BlockNodeChildren(nodeName string) (string, map[string]string, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Driver   string `json:"drv"`
+			Children []struct {
+				NodeName string `json:"node-name"`
+				Child    string `json:"child"`
+			} `json:"children"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+
+	for _, node := range resp.Return {
+		if node.NodeName != nodeName {
+			continue
+		}
+
+		children := make(map[string]string, len(node.Children))
+		for _, child := range node.Children {
+			children[child.Child] = child.NodeName
+		}
+
+		return node.Driver, children, nil
+	}
+
+	return "", nil, fmt.Errorf("Block node %q not found", nodeName)
 }
 
 // BlockNodeProtocol represents the protocol node holding the data of a block node.

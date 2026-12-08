@@ -147,6 +147,9 @@ type Daemon struct {
 	shutdownCancel context.CancelFunc // Cancels the shutdownCtx to indicate shutdown starting.
 	shutdownDoneCh chan error         // Receives the result of the d.Stop() function and tells the daemon to end.
 
+	hostShutdownCtx    context.Context    // Cancelled when the instances are being stopped along with the server.
+	hostShutdownCancel context.CancelFunc // Cancels the hostShutdownCtx.
+
 	shutdownForceCtx    context.Context    // Cancelled when the shutdown should stop waiting on operations and instances.
 	shutdownForceCancel context.CancelFunc // Cancels the shutdownForceCtx to force the shutdown.
 
@@ -208,6 +211,7 @@ func newDaemon(config *DaemonConfig, osInfo *sys.OS) *Daemon {
 	devIncusEvents := events.NewDevIncusServer(daemon.Debug, daemon.Verbose)
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	shutdownForceCtx, shutdownForceCancel := context.WithCancel(context.Background())
+	hostShutdownCtx, hostShutdownCancel := context.WithCancel(context.Background())
 
 	d := &Daemon{
 		clientCerts:    &certificate.Cache{},
@@ -222,6 +226,9 @@ func newDaemon(config *DaemonConfig, osInfo *sys.OS) *Daemon {
 		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
 		shutdownDoneCh: make(chan error),
+
+		hostShutdownCtx:    hostShutdownCtx,
+		hostShutdownCancel: hostShutdownCancel,
 
 		shutdownForceCtx:    shutdownForceCtx,
 		shutdownForceCancel: shutdownForceCancel,
@@ -620,6 +627,20 @@ func (d *Daemon) getTrustedCertificates() (map[certificate.Type]map[string]x509.
 // Returns whether trusted or not, the username (or certificate fingerprint) of the trusted client, and the type of
 // client that has been authenticated (cluster, unix, or tls).
 func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, string, string, map[string]any, error) {
+	// Reuse the result when the request was already authenticated.
+	protocol, okProtocol := r.Context().Value(request.CtxProtocol).(string)
+	username, okUsername := r.Context().Value(request.CtxUsername).(string)
+	if okProtocol && okUsername {
+		var claims map[string]any
+
+		val, ok := r.Context().Value(request.CtxClaims).(map[string]any)
+		if ok {
+			claims = val
+		}
+
+		return true, username, protocol, claims, nil
+	}
+
 	trustedCerts, err := d.getTrustedCertificates()
 	if err != nil {
 		return false, "", "", nil, err
@@ -789,6 +810,7 @@ func (d *Daemon) State() *state.State {
 		Events:                 d.events,
 		Firewall:               d.firewall,
 		GlobalConfig:           globalConfig,
+		HostShutdownCtx:        d.hostShutdownCtx,
 		InstanceTypes:          instanceTypes,
 		InstanceDrivers:        instanceDriverStatuses,
 		LocalConfig:            localConfig,
@@ -887,7 +909,7 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 				}
 
 				// Allow select endpoints (unstable API but CLI supported).
-				if slices.Contains([]string{"debug/pprof/{name...}", "recover/import", "recover/validate", "server-certificate", "sql"}, c.Path) {
+				if slices.Contains([]string{"debug/locks", "debug/pprof/{name...}", "recover/import", "recover/validate", "server-certificate", "sql"}, c.Path) {
 					return true
 				}
 
@@ -1712,18 +1734,12 @@ func (d *Daemon) init() error {
 	// Setup tertiary listeners that may use managed network addresses and must be started after networks.
 	metricsAddress := d.localConfig.MetricsAddress()
 	if metricsAddress != "" {
-		err = d.endpoints.UpMetrics(metricsAddress)
-		if err != nil {
-			return err
-		}
+		d.endpoints.UpMetrics(metricsAddress)
 	}
 
 	storageBucketsAddress := d.localConfig.StorageBucketsAddress()
 	if storageBucketsAddress != "" {
-		err = d.endpoints.UpStorageBuckets(storageBucketsAddress)
-		if err != nil {
-			return err
-		}
+		d.endpoints.UpStorageBuckets(storageBucketsAddress)
 	}
 
 	// Load instance placement scriptlet.
@@ -1973,6 +1989,11 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 
 	s := d.State()
 
+	// Have the instances keep their power state so they get started back.
+	if sig == unix.SIGPWR {
+		d.hostShutdownCancel()
+	}
+
 	evacuated := false
 	if sig == unix.SIGPWR && d.serverClustered && s.GlobalConfig.ShutdownAction() == "evacuate" && !s.DB.Cluster.LocalNodeIsEvacuated() {
 		// Handle early evacuation before proceeding with shutdown.
@@ -2050,6 +2071,9 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 		logger.Info("Stopping daemon storage volumes")
 		done := make(chan struct{})
 		go func() {
+			// Don't leave diskless resources behind.
+			storageDrivers.LinstorFlushDetaches()
+
 			err := daemonStorageVolumesUnmount(s)
 			if err != nil {
 				logger.Error("Failed to unmount image and backup volumes", logger.Ctx{"err": err})

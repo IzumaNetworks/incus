@@ -741,8 +741,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	// Apply the config overrides.
 	maps.Copy(targetInstInfo.Config, req.Config)
 
-	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
+	// If "security.secureboot" is overridden with a new value, force an NVRAM reset (VMs only).
+	secureBoot, ok := req.Config["security.secureboot"]
+	if ok && inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(secureBoot) {
 		targetInstInfo.Config["volatile.apply_nvram"] = "true"
 	}
 
@@ -918,6 +919,16 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		defer target.Disconnect()
 
+		// Keep the snapshots from changing while the instance gets copied.
+		// A copy to another member goes through a migration which holds its own lock.
+		var moveOp *operationlock.InstanceOperation
+		if sameMember {
+			moveOp, err = operationlock.Create(inst.Project().Name, inst.Name(), op, operationlock.ActionMigrate, false, false)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Create the target instance.
 		destOp, err := target.CreateInstance(api.InstancesPost{
 			Name:        targetInstName,
@@ -931,17 +942,22 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			},
 		})
 		if err != nil {
+			moveOp.Done(nil)
+
 			return fmt.Errorf("Failed requesting instance create on destination: %w", err)
 		}
 
 		// Setup a progress handler.
 		_, err = destOp.AddHandler(progressHandler)
 		if err != nil {
+			moveOp.Done(nil)
+
 			return err
 		}
 
 		// Wait for the migration to complete.
 		err = destOp.Wait()
+		moveOp.Done(nil)
 		if err != nil {
 			return fmt.Errorf("Instance move to destination failed: %w", err)
 		}

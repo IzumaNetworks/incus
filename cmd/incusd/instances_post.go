@@ -692,8 +692,9 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		return response.SmartError(err)
 	}
 
-	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if source.Type() == instancetype.VM && util.IsTrueOrEmpty(source.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
+	// If "security.secureboot" is overridden with a new value, force an NVRAM reset (VMs only).
+	secureBoot, ok := req.Config["security.secureboot"]
+	if ok && source.Type() == instancetype.VM && util.IsTrueOrEmpty(source.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(secureBoot) {
 		req.Config["volatile.apply_nvram"] = "true"
 	}
 
@@ -1929,6 +1930,39 @@ func instanceFindStoragePool(ctx context.Context, s *state.State, projectName st
 }
 
 func clusterCopyContainerInternal(ctx context.Context, s *state.State, r *http.Request, source instance.Instance, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
+	// Default to the architecture and root disk of the source, as a local copy does.
+	if req.Architecture == "" {
+		architecture, err := osarch.ArchitectureName(source.Architecture())
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		req.Architecture = architecture
+	}
+
+	poolName, _, reqRootName, reqRootDevice, resp := instanceFindStoragePool(ctx, s, projectName, req)
+	if resp != nil {
+		return resp
+	}
+
+	if poolName == "" {
+		rootName, rootDevice, err := internalInstance.GetRootDiskDevice(source.ExpandedDevices().CloneNative())
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		if reqRootName != "" {
+			// Keep the requested root disk, only take the pool from the source.
+			reqRootDevice["pool"] = rootDevice["pool"]
+		} else {
+			if req.Devices == nil {
+				req.Devices = map[string]map[string]string{}
+			}
+
+			req.Devices[rootName] = rootDevice
+		}
+	}
+
 	// Locate the source of the container
 	var nodeAddress string
 	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {

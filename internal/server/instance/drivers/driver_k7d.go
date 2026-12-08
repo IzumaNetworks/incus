@@ -1644,3 +1644,7 @@ func (d *k7d) ResetNVRAM() error                { return errK7dUnsupported("UEFI
 func (d *k7d) QemuArchConfig() (string, string, error) {
 	return "", "", errK7dUnsupported("QEMU machine configuration")
 }
+
+func (d *k7d) RedirectDiskWrites(devNames []string) (func(), error) {
+	return nil, instance.ErrNotImplemented
+}

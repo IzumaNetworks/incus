@@ -370,7 +370,7 @@ func isVolatileConfigRestricted(project api.Project, instanceType instancetype.T
 
 // isSafeVolatileKey returns whether a volatile.* key may be set in restricted projects.
 func isSafeVolatileKey(key string) bool {
-	if slices.Contains([]string{"volatile.apply_template", "volatile.base_image", "volatile.last_state.power"}, key) {
+	if slices.Contains([]string{"volatile.apply_template", "volatile.base_image", "volatile.last_state.power", "volatile.vm.rtc_adjustment", "volatile.vm.rtc_offset"}, key) {
 		return true
 	}
 
@@ -2286,6 +2286,11 @@ func projectHasRestriction(project *api.Project, restrictionKey string, blockVal
 
 // CheckClusterTargetRestriction check if user is allowed to use cluster member targeting.
 func CheckClusterTargetRestriction(authorizer auth.Authorizer, r *http.Request, project *api.Project, targetFlag string) error {
+	// Internal callers have no request and aren't subject to the restriction.
+	if r == nil {
+		return nil
+	}
+
 	if projectHasRestriction(project, "restricted.cluster.target", "block") && targetFlag != "" {
 		// Allow server administrators to move instances around even when restricted (node evacuation, ...)
 		err := authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanOverrideClusterTargetRestriction)
