@@ -84,16 +84,17 @@ Set CPU, memory and root disk size the same way as for any VM, in the instance c
 
 `vm.driver` can't be changed after the instance is created, can't be set in a profile and can't be set on a container.
 
-Everyday commands work as for any VM: `incus list`, `incus info`, `incus exec`, `incus file`, `incus pause`, `incus resume`, `incus stop`, `incus start`, `incus restart`, `incus rename` and `incus delete`.
+For a VM outside a prepared group, everyday commands work as for any VM: `incus list`, `incus info`, `incus exec`, `incus file`, `incus pause`, `incus resume`, `incus stop`, `incus start`, `incus restart`, `incus rename` and `incus delete`.
 
 ## Networking
 
-Each k7d VM has one NIC, `eth0`, on its own private k7d bridge.
-The guest gets the address `10.200.0.2/24` with MAC address `aa:bb:00:00:00:02`, and reaches its gateway at `10.200.0.1`.
-Each VM's bridge is isolated, so every VM, fork and copy uses the same addresses without conflict.
+A standalone networked k7d VM has one NIC, `eth0`, on its own private bridge.
+The guest gets `10.200.0.2/24` with MAC address `aa:bb:00:00:00:02` and reaches its gateway at `10.200.0.1`.
+A single-VM fork or copy can reuse those addresses on its private bridge.
+VMs in a prepared group share a bridge and have distinct addresses in the same subnet.
 
 A NIC device in the instance or a profile attaches that NIC.
-k7d joins it to the private bridge whatever Incus network the device names.
+k7d attaches the NIC to the standalone or group bridge regardless of the Incus network named on the device.
 To launch a VM without a NIC, mask the profile's NIC with a `none` device.
 
 ## Use the console and run commands
@@ -128,9 +129,45 @@ The child keeps running when you stop or delete the source.
 Fork returns in under a second.
 QEMU VMs refuse `incus fork`.
 
+## Fork a group of VMs
+
+Use a group fork to copy cooperating VMs at the same point in time. Create the source VMs in one project on one k7d-capable member. Each VM must be persistent and stopped, with a NIC and a working guest agent. Set the desired vCPU count with `limits.cpu` and leave `limits.cpu.allowance` unset on the VMs and their profiles.
+
+For example, the following commands use project `lab` on member `member1`. The project must have access to the image and a profile with a root disk and NIC. On a cluster, every group command requires the member name in `--target`. On a standalone server, omit `--target`.
+
+```sh
+for vm in server worker1 worker2; do
+    incus init ubuntu-24.04-k7d "$vm" --vm --project lab --target member1 \
+        -c vm.driver=k7d -c limits.cpu=2 -c limits.memory=2GiB -d root,size=20GiB
+done
+incus fork-group prepare source server worker1 worker2 --project lab --target member1
+```
+
+Preparation boots the VMs and assigns their addresses in argument order. Here `server`, `worker1` and `worker2` receive `10.200.0.2`, `10.200.0.3` and `10.200.0.4`. Start the workload after preparation succeeds. For a three-node K3s cluster, the tested Ubuntu 24.04 image contains K3s `v1.32.5+k3s1`, its matching air-gap images and the guest agents. Configure the server on the first VM and join the other two as workers. Check that all three Kubernetes nodes are Ready and renewing their leases.
+
+Fork the running group. Supply a child VM name for each source in the original order.
+
+```sh
+incus fork-group fork source copy copy-server copy-worker1 copy-worker2 --project lab --target member1
+incus list --project lab
+incus exec server --project lab -- k3s kubectl get nodes
+incus exec copy-server --project lab -- k3s kubectl get nodes
+```
+
+Each child has its own Incus name, UUID and writable root volume. The guests retain the node names, IP addresses, credentials and in-memory state from the checkpoint. The child network isolates those duplicate identities from the source network. Running `kubectl` inside each server VM selects its own API even though both servers use the same guest IP.
+
+Reserve project capacity for every child VM. A prepared source can have one live child group at a time. Delete that child before forking the source again. Use group commands to manage the VM lifecycle while the group exists. You can still list each VM, inspect it and run commands by its Incus name.
+
+```sh
+incus fork-group delete copy --project lab --target member1
+incus fork-group delete source --project lab --target member1
+```
+
+The first command removes all child VMs, their root volumes and their shared network. The source workload keeps running. Use the second command only when you want to dissolve the source group. Incus flushes the source file systems, stops the source VMs and keeps their instances and disks.
+
 ## Snapshots, copies and images
 
-These commands work on k7d VMs:
+These commands apply to standalone k7d VMs:
 
 - `incus snapshot create`, `incus snapshot restore`, `incus snapshot rename` and `incus snapshot delete`.
   A restore keeps the instance's identity.
@@ -151,7 +188,9 @@ Stop the VM, move it to another member and start it there:
     incus start v1
 
 The VM keeps its identity, `vm.driver`, boot files and data.
-The members can use separate local storage pools.
+The members can use separate local storage pools. A running move or live evacuation of a k7d VM requires runtime-state transfer and fails. Default evacuation stops the VM on its original member. To move an ordinary running VM during a planned evacuation, `incus cluster evacuate MEMBER --action=migrate` uses a cold transfer and boots the VM on a compatible member. Its disk data and UUID survive. Processes start with a fresh boot.
+
+If a member and its local storage become unavailable, another member needs an accessible storage replica or backup to recover the data. A member daemon outage has a different outcome when k7d and its storage keep running. The VM can continue on its owning member while Incus reconnects.
 
 Each cluster member reports the drivers it runs.
 Incus places a k7d VM only on a member that runs k7d, on create, copy, untargeted move and evacuation.
@@ -176,7 +215,7 @@ k7d VMs differ from QEMU VMs in these ways:
   A second NIC, extra disks, a NIC MAC address and other device types such as TPM or GPU are refused.
   A profile that also carries container-only devices still works for k7d VMs.
 - The VGA console (`incus console --type=vga`) and memory dumps are refused.
-- k7d saves no runtime state.
+- The Incus k7d driver cannot export or import saved runtime state.
   Incus refuses stateful snapshots, stateful stops and live moves of a running k7d VM.
   Stop the VM to copy or move it to another member.
 - The k7d service account gets read access to each k7d instance's storage volume, and write access to its directory, through POSIX ACLs.
@@ -193,6 +232,7 @@ k7d VMs differ from QEMU VMs in these ways:
 - **A fork is interrupted**: Incus records each fork in progress.
   When Incus restarts, and before the next fork, it stops an orphaned child VM and removes a partly created child instance.
   Run `incus fork` again.
+- **Incus restarts during a group operation.** When k7d keeps running, Incus can reach the VMs of a completed group after `incusd` restarts. Incus reconciles interrupted operations at startup and before another group operation. Check the source VMs, then retry an interrupted fork. An interrupted child deletion continues cleanup. This recovery depends on the live state in the same k7d daemon.
 - **An import or move is interrupted**: the source instance stays complete and in charge.
   Run the same `incus import` or `incus move` again.
   The retry removes the partial volume the interrupted attempt left on the target and completes.
