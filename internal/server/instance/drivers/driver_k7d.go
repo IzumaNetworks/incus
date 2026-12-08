@@ -483,6 +483,13 @@ func (d *k7d) grantDaemonAccess(volPath string, rootDisk string) error {
 		return nil
 	}
 
+	// The pool keeps its VM directory private. The broker needs search access to
+	// reach its own volumes without listing the other instances.
+	_, err = runSetfacl("-m", fmt.Sprintf("u:%d:--x", uid), filepath.Dir(volPath))
+	if err != nil {
+		return err
+	}
+
 	_, err = runSetfacl("-m", fmt.Sprintf("u:%d:rwx", uid), volPath)
 	if err != nil {
 		return err

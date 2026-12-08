@@ -5,6 +5,7 @@ bin_dir=${1:?Supply the directory containing incusd and incus}
 zabbly_version=${2:?Supply the exact incus-base package version}
 output=${3:?Supply the output .deb path}
 revision=$(git rev-parse --short=12 HEAD)
+commit_time=$(git show -s --format=%ct HEAD)
 arch=$(dpkg --print-architecture)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -15,7 +16,7 @@ for exe in incus incusd; do
 done
 cat > "$stage/DEBIAN/control" <<EOF
 Package: incus-k7d
-Version: ${zabbly_version}+k7d.${revision}
+Version: ${zabbly_version}+k7d.${commit_time}.${revision}
 Architecture: $arch
 Depends: incus (= $zabbly_version), incus-client (= $zabbly_version), acl
 Maintainer: Izuma Networks <support@izumanetworks.com>
