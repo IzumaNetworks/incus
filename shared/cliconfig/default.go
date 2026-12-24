@@ -1,12 +1,12 @@
 package cliconfig
 
 import (
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // LocalRemote is the default local remote (over the unix socket).
 var LocalRemote = Remote{
-	Addr:     "unix://",
+	Addrs:    []string{"unix://"},
 	Static:   true,
 	Public:   false,
 	Protocol: "incus",
@@ -14,7 +14,7 @@ var LocalRemote = Remote{
 
 // ImagesRemote is the community image server (over simplestreams).
 var ImagesRemote = Remote{
-	Addr:     "https://images.linuxcontainers.org",
+	Addrs:    []string{"https://images.linuxcontainers.org"},
 	Public:   true,
 	Protocol: "simplestreams",
 }
@@ -40,6 +40,12 @@ type DefaultSettings struct {
 
 	// Alternative SPICE command (SOCKET will be replaced by the socket path).
 	ConsoleSpiceCommand string `yaml:"console_spice_command"`
+
+	// NoColor disables colors in the client.
+	NoColor bool `yaml:"no_color"`
+
+	// WebuiPath is the path to the Incus UI files.
+	WebuiPath string `yaml:"webui_path"`
 }
 
 // DefaultConfig returns the default configuration.

@@ -7,14 +7,16 @@ import (
 	"sync"
 	"time"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/endpoints"
-	"github.com/lxc/incus/v6/internal/server/events"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	cowsqldb "github.com/cowsql/go-cowsql/cluster/db"
+
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/events"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 // eventHubMinHosts is the minimum number of members that must have the event-hub role to trigger switching into
@@ -149,7 +151,7 @@ func EventListenerWait(ctx context.Context, address string) error {
 
 	if listenersUnavailable[address] {
 		listenersLock.Unlock()
-		return errors.New("Server isn't ready yet")
+		return errors.New("Target cluster member is unavailable")
 	}
 
 	listenAddresses := []string{address}
@@ -195,13 +197,18 @@ func EventListenerWait(ctx context.Context, address string) error {
 // hubAddresses returns the addresses of members with event-hub role, and the event mode of the server.
 // The event mode will only be hub-server or hub-client if at least eventHubMinHosts have an event-hub role.
 // Otherwise the mode will be full-mesh.
-func hubAddresses(localAddress string, members map[int64]APIHeartbeatMember) ([]string, EventMode) {
+func hubAddresses(localAddress string, members map[int64]cowsqldb.HeartbeatMember) ([]string, EventMode) {
 	var hubAddresses []string
 	var localHasHubRole bool
 
 	// Do a first pass of members to count the members with event-hub role, and whether we are a hub server.
 	for _, member := range members {
-		if RoleInSlice(db.ClusterRoleEventHub, member.Roles) {
+		roles := make([]db.ClusterRole, 0, len(member.Roles))
+		for _, r := range member.Roles {
+			roles = append(roles, db.ClusterRole(r))
+		}
+
+		if RoleInSlice(db.ClusterRoleEventHub, roles) {
 			hubAddresses = append(hubAddresses, member.Address)
 
 			if member.Address == localAddress {
@@ -223,7 +230,7 @@ func hubAddresses(localAddress string, members map[int64]APIHeartbeatMember) ([]
 }
 
 // EventsUpdateListeners refreshes the cluster event listener connections.
-func EventsUpdateListeners(endpoints *endpoints.Endpoints, cluster *db.Cluster, serverCert func() *localtls.CertInfo, hbMembers map[int64]APIHeartbeatMember, inject events.InjectFunc) {
+func EventsUpdateListeners(s *state.State, hbMembers map[int64]cowsqldb.HeartbeatMember, inject events.InjectFunc) {
 	listenersUpdateLock.Lock()
 	defer listenersUpdateLock.Unlock()
 
@@ -233,7 +240,7 @@ func EventsUpdateListeners(endpoints *endpoints.Endpoints, cluster *db.Cluster, 
 		var members []db.NodeInfo
 		var offlineThreshold time.Duration
 
-		err = cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			members, err = tx.GetNodes(ctx)
 			if err != nil {
 				return err
@@ -251,9 +258,9 @@ func EventsUpdateListeners(endpoints *endpoints.Endpoints, cluster *db.Cluster, 
 			return
 		}
 
-		hbMembers = make(map[int64]APIHeartbeatMember, len(members))
+		hbMembers = make(map[int64]cowsqldb.HeartbeatMember, len(members))
 		for _, member := range members {
-			hbMembers[member.ID] = APIHeartbeatMember{
+			hbMembers[member.ID] = cowsqldb.HeartbeatMember{
 				ID:            member.ID,
 				Name:          member.Name,
 				Address:       member.Address,
@@ -264,18 +271,38 @@ func EventsUpdateListeners(endpoints *endpoints.Endpoints, cluster *db.Cluster, 
 		}
 	}
 
-	localAddress := endpoints.NetworkAddress()
+	localAddress := s.Endpoints.NetworkAddress()
 	hubAddresses, localEventMode := hubAddresses(localAddress, hbMembers)
 
 	keepListeners := make(map[string]struct{})
 	wg := sync.WaitGroup{}
 	for _, hbMember := range hbMembers {
-		// Don't bother trying to connect to ourselves or offline members.
-		if hbMember.Address == localAddress || !hbMember.Online {
+		// Don't bother trying to connect to ourselves.
+		if hbMember.Name == s.ServerName {
 			continue
 		}
 
-		if localEventMode != EventModeFullMesh && !RoleInSlice(db.ClusterRoleEventHub, hbMember.Roles) {
+		// Don't bother trying to connect to offline members, but mark them as unavailable so that
+		// anything waiting on an event connection to them fails fast rather than timing out.
+		if !hbMember.Online {
+			listenersLock.Lock()
+			listenersUnavailable[hbMember.Address] = true
+			listenersLock.Unlock()
+			continue
+		}
+
+		roles := make([]db.ClusterRole, 0, len(hbMember.Roles))
+		for _, r := range hbMember.Roles {
+			roles = append(roles, db.ClusterRole(r))
+		}
+
+		if localEventMode != EventModeFullMesh && !RoleInSlice(db.ClusterRoleEventHub, roles) {
+			// No direct connection is made to this member in event-hub mode, so clear any
+			// stale unavailable flag left over from an offline period.
+			listenersLock.Lock()
+			delete(listenersUnavailable, hbMember.Address)
+			listenersLock.Unlock()
+
 			continue // Skip non-event-hub members if we are operating in event-hub mode.
 		}
 
@@ -308,18 +335,18 @@ func EventsUpdateListeners(endpoints *endpoints.Endpoints, cluster *db.Cluster, 
 
 		// Connect to remote concurrently and add to active listeners if successful.
 		wg.Add(1)
-		go func(m APIHeartbeatMember) {
+		go func(m cowsqldb.HeartbeatMember) {
 			defer wg.Done()
 			l := logger.AddContext(logger.Ctx{"local": localAddress, "remote": m.Address})
 
-			if !HasConnectivity(endpoints.NetworkCert(), serverCert(), m.Address, true) {
+			if !HasConnectivity(s.Endpoints.NetworkCert(), s.ServerCert(), m.Address, true) {
 				listenersLock.Lock()
 				listenersUnavailable[m.Address] = true
 				listenersLock.Unlock()
 				return
 			}
 
-			listener, err := eventsConnect(m.Address, endpoints.NetworkCert(), serverCert())
+			listener, err := eventsConnect(m.Address, s.Endpoints.NetworkCert(), s.ServerCert())
 			if err != nil {
 				l.Warn("Failed adding member event listener client", logger.Ctx{"err": err})
 				return

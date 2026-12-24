@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // ClusterGroupToAPI is a convenience to convert a ClusterGroup db struct into
@@ -119,4 +119,31 @@ JOIN nodes ON nodes.id = nodes_cluster_groups.node_id
 WHERE nodes.name = ?`
 
 	return query.SelectStrings(ctx, c.tx, q, nodeName)
+}
+
+// GetClusterGroupMemberInstances retrieves instances hosted on this member that are part of the specified cluster group.
+func (c *ClusterTx) GetClusterGroupMemberInstances(ctx context.Context, clusterGroup *cluster.ClusterGroup, clusterGroupMember string) ([]cluster.Instance, error) {
+	filteredInstances := []cluster.Instance{}
+
+	instances, err := cluster.GetInstances(ctx, c.Tx(), cluster.InstanceFilter{Node: &clusterGroupMember})
+	if err != nil {
+		return nil, err
+	}
+
+	for _, instance := range instances {
+		config, err := cluster.GetInstanceConfig(ctx, c.Tx(), instance.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		// Check if the instance is assigned to the specified cluster group.
+		group := config["volatile.cluster.group"]
+		if group != clusterGroup.Name {
+			continue
+		}
+
+		filteredInstances = append(filteredInstances, instance)
+	}
+
+	return filteredInstances, nil
 }

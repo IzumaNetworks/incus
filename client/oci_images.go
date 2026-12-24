@@ -1,8 +1,8 @@
 package incus
 
 import (
-	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,23 +16,30 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
+	"github.com/klauspost/pgzip"
+
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type ociInfo struct {
 	Alias        string
+	Source       string
 	Name         string    `json:"Name"`
 	Digest       string    `json:"Digest"`
 	Created      time.Time `json:"Created"`
 	Architecture string    `json:"Architecture"`
+	Layers       []string  `json:"Layers"`
 	LayersData   []struct {
 		Size int64 `json:"Size"`
 	} `json:"LayersData"`
+	Labels map[string]string `json:"Labels"`
 }
 
 // Get the proxy host value.
@@ -86,6 +93,11 @@ func (r *ProtocolOCI) GetImage(fingerprint string) (*api.Image, string, error) {
 			return nil, "", errors.New("OCI container handling requires \"skopeo\" be present on the system")
 		}
 
+		err, ok := r.errors[fingerprint]
+		if ok {
+			return nil, "", err
+		}
+
 		return nil, "", errors.New("Image not found")
 	}
 
@@ -107,6 +119,14 @@ func (r *ProtocolOCI) GetImage(fingerprint string) (*api.Image, string, error) {
 		Type:         string(api.InstanceTypeContainer),
 		CreatedAt:    info.Created,
 		UploadedAt:   info.Created,
+	}
+
+	// Expose the standard OCI image labels as "oci.*" properties.
+	for k, v := range info.Labels {
+		name, ok := strings.CutPrefix(k, "org.opencontainers.image.")
+		if ok {
+			img.Properties["oci."+name] = v
+		}
 	}
 
 	var size int64
@@ -131,6 +151,11 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 			return nil, errors.New("OCI container handling requires \"skopeo\" be present on the system")
 		}
 
+		err, ok := r.errors[fingerprint]
+		if ok {
+			return nil, err
+		}
+
 		return nil, errors.New("Image not found")
 	}
 
@@ -149,7 +174,7 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 		return nil, err
 	}
 
-	defer func() { _ = os.RemoveAll(ociPath) }()
+	defer logger.WarnOnError(func() error { return os.RemoveAll(ociPath) }, "Failed to remove temporary directory")
 
 	err = os.Mkdir(filepath.Join(ociPath, "oci"), 0o700)
 	if err != nil {
@@ -169,9 +194,10 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 	imageTag := "latest"
 
 	stdout, err := r.runSkopeo(
-		"copy", info.Alias,
+		"copy", info.Source,
 		"--remove-signatures",
-		fmt.Sprintf("oci:%s:%s", filepath.Join(ociPath, "oci"), imageTag))
+		fmt.Sprintf("oci:%s:%s", filepath.Join(ociPath, "oci"), imageTag),
+	)
 	if err != nil {
 		logger.Debug("Error copying remote image to local", logger.Ctx{"image": info.Alias, "stdout": stdout, "stderr": err})
 		return nil, err
@@ -182,7 +208,7 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 		req.ProgressHandler(ioprogress.ProgressData{Text: "Unpacking the OCI image"})
 	}
 
-	err = unpackOCIImage(filepath.Join(ociPath, "oci"), imageTag, filepath.Join(ociPath, "image"))
+	err = r.unpackOCIImage(filepath.Join(ociPath, "oci"), imageTag, filepath.Join(ociPath, "image"), req.MaxUnpackedSize)
 	if err != nil {
 		logger.Debug("Error unpacking OCI image", logger.Ctx{"image": filepath.Join(ociPath, "oci"), "err": err})
 		return nil, err
@@ -220,8 +246,8 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 
 	// Push the metadata tarball.
 	pipeRead, pipeWrite = io.Pipe()
-	defer pipeRead.Close()
-	defer pipeWrite.Close()
+	defer logger.WarnOnError(pipeRead.Close, "Failed to close pipe reader")
+	defer logger.WarnOnError(pipeWrite.Close, "Failed to close pipe writer")
 
 	if req.ProgressHandler != nil {
 		pipeRead = &ioprogress.ProgressReader{
@@ -234,7 +260,12 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 		}
 	}
 
-	compressWrite := gzip.NewWriter(pipeWrite)
+	compressWrite := pgzip.NewWriter(pipeWrite)
+	err = compressWrite.SetConcurrency(1<<20, archive.CompressionThreads())
+	if err != nil {
+		return nil, err
+	}
+
 	metadataProcess := subprocess.NewProcessWithFds("tar", []string{"-cf", "-", "-C", filepath.Join(ociPath, "image"), "config.json", "metadata.yaml"}, nil, compressWrite, os.Stderr)
 	err = metadataProcess.Start(ctx)
 	if err != nil {
@@ -243,11 +274,11 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 
 	go func() {
 		_, _ = metadataProcess.Wait(ctx)
-		compressWrite.Close()
-		pipeWrite.Close()
+		_ = compressWrite.Close()
+		_ = pipeWrite.Close()
 	}()
 
-	size, err := io.Copy(req.MetaFile, pipeRead)
+	size, err := util.SafeCopy(req.MetaFile, pipeRead)
 	if err != nil {
 		return nil, err
 	}
@@ -256,8 +287,8 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 
 	// Push the rootfs tarball.
 	pipeRead, pipeWrite = io.Pipe()
-	defer pipeRead.Close()
-	defer pipeWrite.Close()
+	defer logger.WarnOnError(pipeRead.Close, "Failed to close pipe reader")
+	defer logger.WarnOnError(pipeWrite.Close, "Failed to close pipe writer")
 
 	if req.ProgressHandler != nil {
 		pipeRead = &ioprogress.ProgressReader{
@@ -270,7 +301,12 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 		}
 	}
 
-	compressWrite = gzip.NewWriter(pipeWrite)
+	compressWrite = pgzip.NewWriter(pipeWrite)
+	err = compressWrite.SetConcurrency(1<<20, archive.CompressionThreads())
+	if err != nil {
+		return nil, err
+	}
+
 	rootfsProcess := subprocess.NewProcessWithFds("tar", []string{"-cf", "-", "-C", filepath.Join(ociPath, "image", "rootfs"), "."}, nil, compressWrite, nil)
 	err = rootfsProcess.Start(ctx)
 	if err != nil {
@@ -279,11 +315,11 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 
 	go func() {
 		_, _ = rootfsProcess.Wait(ctx)
-		compressWrite.Close()
-		pipeWrite.Close()
+		_ = compressWrite.Close()
+		_ = pipeWrite.Close()
 	}()
 
-	size, err = io.Copy(req.RootfsFile, pipeRead)
+	size, err = util.SafeCopy(req.RootfsFile, pipeRead)
 	if err != nil {
 		return nil, err
 	}
@@ -341,10 +377,12 @@ func (r *ProtocolOCI) runSkopeo(action string, image string, args ...string) (st
 
 	// Handle authentication.
 	if uri.User != nil {
+		// Use the decoded username and password rather than the URL-escaped form.
+		password, _ := uri.User.Password()
 		creds, err := json.Marshal(map[string]any{
 			"auths": map[string]any{
 				uri.Scheme + "://" + uri.Host: map[string]string{
-					"auth": base64.StdEncoding.EncodeToString([]byte(uri.User.String())),
+					"auth": base64.StdEncoding.EncodeToString([]byte(uri.User.Username() + ":" + password)),
 				},
 			},
 		})
@@ -357,7 +395,7 @@ func (r *ProtocolOCI) runSkopeo(action string, image string, args ...string) (st
 			return "", err
 		}
 
-		defer authFile.Close()
+		defer logger.WarnOnError(authFile.Close, "Failed to close auth file")
 		defer os.Remove(authFile.Name())
 
 		err = authFile.Chmod(0o600)
@@ -385,7 +423,8 @@ func (r *ProtocolOCI) runSkopeo(action string, image string, args ...string) (st
 		env,
 		nil,
 		"skopeo",
-		args...)
+		args...,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -403,9 +442,11 @@ func (r *ProtocolOCI) GetImageAlias(name string) (*api.ImageAliasesEntry, string
 	}
 
 	// Get the image information from skopeo.
-	stdout, err := r.runSkopeo("inspect", name)
+	stdout, err := r.runSkopeo("inspect", name, "--no-tags")
 	if err != nil {
 		logger.Debug("Error getting image alias", logger.Ctx{"name": name, "stdout": stdout, "stderr": err})
+		r.errors[name] = err
+
 		return nil, "", err
 	}
 
@@ -413,19 +454,35 @@ func (r *ProtocolOCI) GetImageAlias(name string) (*api.ImageAliasesEntry, string
 	var info ociInfo
 	err = json.Unmarshal([]byte(stdout), &info)
 	if err != nil {
+		r.errors[name] = err
+
 		return nil, "", err
 	}
 
+	// Pin the copy to the manifest that was inspected.
+	if info.Digest == "" {
+		err = errors.New("OCI image has no manifest digest")
+		r.errors[name] = err
+
+		return nil, "", err
+	}
+
+	imageWithoutTag, _, _ := strings.Cut(imageWithoutHash, ":")
 	info.Alias = name
-	info.Digest = strings.Replace(info.Digest, "sha256:", "", 1)
+	info.Source = fmt.Sprintf("%s@%s", imageWithoutTag, info.Digest)
+	info.Digest = r.computeFingerprint(info.Digest, info.Layers)
 
 	archID, err := osarch.ArchitectureID(info.Architecture)
 	if err != nil {
+		r.errors[name] = err
+
 		return nil, "", err
 	}
 
 	archName, err := osarch.ArchitectureName(archID)
 	if err != nil {
+		r.errors[name] = err
+
 		return nil, "", err
 	}
 
@@ -477,4 +534,16 @@ func (r *ProtocolOCI) GetImageAliasArchitectures(imageType string, name string) 
 // ExportImage exports (copies) an image to a remote server.
 func (r *ProtocolOCI) ExportImage(_ string, _ api.ImageExportPost) (Operation, error) {
 	return nil, errors.New("Exporting images is not supported with OCI registry")
+}
+
+// computeFingerprint hashes the manifest digest and the layers, the latter differ per architecture.
+func (r *ProtocolOCI) computeFingerprint(digest string, layers []string) string {
+	h := sha256.New()
+	h.Write([]byte(digest))
+
+	for _, layer := range layers {
+		h.Write([]byte(layer))
+	}
+
+	return fmt.Sprintf("%x", h.Sum(nil))
 }

@@ -13,28 +13,26 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gorilla/mux"
-
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/filter"
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	projecthelpers "github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/filter"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	projecthelpers "github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var projectsCmd = APIEndpoint{
@@ -80,7 +78,7 @@ var projectAccessCmd = APIEndpoint{
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -105,13 +103,17 @@ var projectAccessCmd = APIEndpoint{
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/projects/default",
-//                "/1.0/projects/foo"
-//              ]
+//            example:
+//              - /1.0/projects/default
+//              - /1.0/projects/foo
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -129,7 +131,7 @@ var projectAccessCmd = APIEndpoint{
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -154,8 +156,14 @@ var projectAccessCmd = APIEndpoint{
 //            description: List of projects
 //            items:
 //              $ref: "#/definitions/Project"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -331,12 +339,16 @@ func projectUsedBy(ctx context.Context, tx *db.ClusterTx, project *cluster.Proje
 //	    schema:
 //	      $ref: "#/definitions/ProjectsPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func projectsPost(d *Daemon, r *http.Request) response.Response {
@@ -379,6 +391,14 @@ func projectsPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	// Check that OVN is available if the project features its own networks.
+	if util.IsTrue(project.Config["features.networks"]) {
+		err = projectCheckOVNAvailable(s)
+		if err != nil {
+			return response.BadRequest(err)
+		}
+	}
+
 	var id int64
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		id, err = cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Description: project.Description, Name: project.Name})
@@ -416,6 +436,8 @@ func projectsPost(d *Daemon, r *http.Request) response.Response {
 		logger.Error("Failed to add project to authorizer", logger.Ctx{"name": project.Name, "error": err})
 	}
 
+	projectUpdateShares(r.Context(), s, project.Name, nil, project.Config)
+
 	requestor := request.CreateRequestor(r)
 	lc := lifecycle.ProjectCreated.Event(project.Name, requestor, nil)
 	s.Events.SendLifecycle(project.Name, lc)
@@ -448,6 +470,12 @@ func projectCreateDefaultProfile(ctx context.Context, tx *db.ClusterTx, project 
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Project
@@ -469,14 +497,20 @@ func projectCreateDefaultProfile(ctx context.Context, tx *db.ClusterTx, project 
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Project"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func projectGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -521,6 +555,11 @@ func projectGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: project
 //	    description: Project configuration
@@ -534,6 +573,10 @@ func projectGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -541,7 +584,7 @@ func projectGet(d *Daemon, r *http.Request) response.Response {
 func projectPut(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -589,10 +632,15 @@ func projectPut(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
+	err = projectChange(r.Context(), s, project, req)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	requestor := request.CreateRequestor(r)
 	s.Events.SendLifecycle(project.Name, lifecycle.ProjectUpdated.Event(project.Name, requestor, nil))
 
-	return projectChange(r.Context(), s, project, req)
+	return response.EmptySyncResponse
 }
 
 // swagger:operation PATCH /1.0/projects/{name} projects project_patch
@@ -607,6 +655,11 @@ func projectPut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: project
 //	    description: Project configuration
@@ -620,6 +673,10 @@ func projectPut(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -627,7 +684,7 @@ func projectPut(d *Daemon, r *http.Request) response.Response {
 func projectPatch(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -700,19 +757,24 @@ func projectPatch(d *Daemon, r *http.Request) response.Response {
 		for k, v := range project.Config {
 			_, ok := config[k]
 			if !ok {
-				config[k] = v
+				req.Config[k] = v
 			}
 		}
+	}
+
+	err = projectChange(r.Context(), s, project, req)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	requestor := request.CreateRequestor(r)
 	s.Events.SendLifecycle(project.Name, lifecycle.ProjectUpdated.Event(project.Name, requestor, nil))
 
-	return projectChange(r.Context(), s, project, req)
+	return response.EmptySyncResponse
 }
 
 // Common logic between PUT and PATCH.
-func projectChange(ctx context.Context, s *state.State, project *api.Project, req api.ProjectPut) response.Response {
+func projectChange(ctx context.Context, s *state.State, project *api.Project, req api.ProjectPut) error {
 	// Make a list of config keys that have changed.
 	configChanged := []string{}
 	for key := range project.Config {
@@ -740,7 +802,7 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 	// Quick checks.
 	if len(featuresChanged) > 0 {
 		if project.Name == api.ProjectDefaultName {
-			return response.BadRequest(errors.New("You can't change the features of the default project"))
+			return api.StatusErrorf(http.StatusBadRequest, "You can't change the features of the default project")
 		}
 
 		// Consider the project empty if it is only used by the default profile.
@@ -752,13 +814,13 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 				// If feature is currently enabled, and it is being changed in the request, it
 				// must be being disabled. So prevent it on non-empty projects.
 				if util.IsTrue(project.Config[featureChanged]) {
-					return response.BadRequest(fmt.Errorf("Project feature %q cannot be disabled on non-empty projects", featureChanged))
+					return api.StatusErrorf(http.StatusBadRequest, "Project feature %q cannot be disabled on non-empty projects", featureChanged)
 				}
 
 				// If feature is currently disabled, and it is being changed in the request, it
 				// must be being enabled. So check if feature can be enabled on non-empty projects.
 				if util.IsFalse(project.Config[featureChanged]) && !cluster.ProjectFeatures[featureChanged].CanEnableNonEmpty {
-					return response.BadRequest(fmt.Errorf("Project feature %q cannot be enabled on non-empty projects", featureChanged))
+					return api.StatusErrorf(http.StatusBadRequest, "Project feature %q cannot be enabled on non-empty projects", featureChanged)
 				}
 			}
 		}
@@ -767,12 +829,53 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 	// Validate the configuration.
 	err := projectValidateConfig(s, req.Config)
 	if err != nil {
-		return response.BadRequest(err)
+		return api.StatusErrorf(http.StatusBadRequest, "%v", err)
+	}
+
+	// Check that OVN is available when enabling project-specific networks.
+	if slices.Contains(featuresChanged, "features.networks") && util.IsTrue(req.Config["features.networks"]) {
+		err = projectCheckOVNAvailable(s)
+		if err != nil {
+			return api.StatusErrorf(http.StatusBadRequest, "%v", err)
+		}
 	}
 
 	// Update the database entry.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		err := projecthelpers.AllowProjectUpdate(tx, project.Name, req.Config, configChanged)
+		// Prevent networks shared from the default project from conflicting with the project's own networks.
+		if util.IsTrue(req.Config["restricted"]) && util.IsTrue(req.Config["features.networks"]) && req.Config["restricted.networks.access"] != "" {
+			networks, err := tx.GetNetworks(ctx, project.Name)
+			if err != nil {
+				return err
+			}
+
+			allowedNetworks := util.SplitNTrimSpace(req.Config["restricted.networks.access"], ",", -1, false)
+			for _, networkName := range networks {
+				if slices.Contains(allowedNetworks, networkName) {
+					return api.StatusErrorf(http.StatusBadRequest, "Network %q in restricted.networks.access conflicts with an existing project network", networkName)
+				}
+			}
+		}
+
+		// Keep the shared parents of the project's OVN networks available.
+		projectNetworks, err := tx.GetCreatedNetworksByProject(ctx, project.Name)
+		if err != nil {
+			return err
+		}
+
+		newProject := api.Project{Name: project.Name, ProjectPut: req}
+		for _, network := range projectNetworks {
+			parent := network.Config["parent"]
+			if network.Type != "ovn" || parent == "" || !projecthelpers.NetworkSharedFromDefault(project, parent) {
+				continue
+			}
+
+			if !projecthelpers.NetworkSharedFromDefault(&newProject, parent) {
+				return api.StatusErrorf(http.StatusBadRequest, "Network %q uses %q as parent, which would no longer be shared with the project", network.Name, parent)
+			}
+		}
+
+		err = projecthelpers.AllowProjectUpdate(tx, project.Name, req.Config, configChanged)
 		if err != nil {
 			return err
 		}
@@ -807,10 +910,15 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 		return nil
 	})
 	if err != nil {
-		return response.SmartError(err)
+		return err
 	}
 
-	return response.EmptySyncResponse
+	// Update the authorizer's network share entries.
+	if slices.Contains(configChanged, "restricted") || slices.Contains(configChanged, "features.networks") || slices.Contains(configChanged, "restricted.networks.access") {
+		projectUpdateShares(ctx, s, project.Name, project.Config, req.Config)
+	}
+
+	return nil
 }
 
 // swagger:operation POST /1.0/projects/{name} projects project_post
@@ -825,6 +933,11 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: project
 //	    description: Project rename request
@@ -838,12 +951,16 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func projectPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -864,6 +981,7 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 	// Perform the rename.
 	run := func(op *operations.Operation) error {
 		var id int64
+		var projectConfig map[string]string
 		err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			project, err := cluster.GetProject(ctx, tx.Tx(), req.Name)
 			if err != nil && !response.IsNotFoundError(err) {
@@ -876,6 +994,10 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 
 			project, err = cluster.GetProject(ctx, tx.Tx(), name)
 			if err != nil {
+				if api.StatusErrorCheck(err) {
+					return err
+				}
+
 				return fmt.Errorf("Failed loading project %q: %w", name, err)
 			}
 
@@ -891,6 +1013,11 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 			id, err = cluster.GetProjectID(ctx, tx.Tx(), name)
 			if err != nil {
 				return fmt.Errorf("Failed getting project ID for project %q: %w", name, err)
+			}
+
+			projectConfig, err = cluster.GetProjectConfig(ctx, tx.Tx(), int(id))
+			if err != nil {
+				return fmt.Errorf("Failed getting project config for project %q: %w", name, err)
 			}
 
 			err = validate.IsAPIName(name, false)
@@ -912,6 +1039,16 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 		err = s.Authorizer.RenameProject(s.ShutdownCtx, id, name, req.Name)
 		if err != nil {
 			logger.Error("Failed to rename project in authorizer", logger.Ctx{"name": name, "new_name": req.Name, "err": err})
+		}
+
+		// Move the network share entries over to the new project name.
+		projectUpdateShares(s.ShutdownCtx, s, name, projectConfig, nil)
+		projectUpdateShares(s.ShutdownCtx, s, req.Name, nil, projectConfig)
+
+		// Restricted certificates are cached by project name.
+		err = certificateCacheProjectRemoved(s.ShutdownCtx, s, name)
+		if err != nil {
+			return err
 		}
 
 		requestor := request.CreateRequestor(r)
@@ -938,6 +1075,11 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: force
 //	    description: Delete project and related artifacts
@@ -949,12 +1091,16 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func projectDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -972,7 +1118,11 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		project, err := cluster.GetProject(ctx, tx.Tx(), name)
 		if err != nil {
-			return fmt.Errorf("Fetch project %q: %w", name, err)
+			if api.StatusErrorCheck(err) {
+				return err
+			}
+
+			return fmt.Errorf("Failed loading project %q: %w", name, err)
 		}
 
 		if !force {
@@ -1032,7 +1182,8 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 			}
 
 			if elements[2] == "storage-pools" {
-				if elements[4] == "buckets" {
+				switch elements[4] {
+				case "buckets":
 					if entries["storage-buckets"] == nil {
 						entries["storage-buckets"] = []string{}
 					}
@@ -1044,7 +1195,7 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 					}
 
 					entries["storage-buckets"] = append(entries["storage-buckets"], entry)
-				} else if elements[4] == "volumes" {
+				case "volumes":
 					if entries["storage-volumes"] == nil {
 						entries["storage-volumes"] = []string{}
 					}
@@ -1173,6 +1324,40 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 			count--
 		}
 
+		// Clear network ACL rules so they no longer reference network peers.
+		for _, networkACLName := range entries["network-acls"] {
+			networkACL, _, err := target.GetNetworkACL(networkACLName)
+			if err != nil {
+				return response.InternalError(err)
+			}
+
+			if len(networkACL.Ingress) == 0 && len(networkACL.Egress) == 0 {
+				continue
+			}
+
+			networkACL.Ingress = nil
+			networkACL.Egress = nil
+			err = target.UpdateNetworkACL(networkACLName, networkACL.Writable(), "")
+			if err != nil {
+				return response.InternalError(err)
+			}
+		}
+
+		// Delete network peers.
+		for _, networkName := range entries["networks"] {
+			peerNames, err := target.GetNetworkPeerNames(networkName)
+			if err != nil {
+				return response.InternalError(err)
+			}
+
+			for _, peerName := range peerNames {
+				err := target.DeleteNetworkPeer(networkName, peerName)
+				if err != nil {
+					return response.InternalError(err)
+				}
+			}
+		}
+
 		// Delete networks.
 		for _, networkName := range entries["networks"] {
 			err := target.DeleteNetwork(networkName)
@@ -1221,7 +1406,7 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 		for _, volume := range entries["storage-volumes"] {
 			fields := strings.Split(volume, "/")
 			if len(fields) == 3 {
-				target.UseTarget(fields[2])
+				target = target.UseTarget(fields[2])
 			}
 
 			err := target.DeleteStoragePoolVolume(fields[0], "custom", fields[1])
@@ -1237,7 +1422,7 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 		for _, volume := range entries["storage-buckets"] {
 			fields := strings.Split(volume, "/")
 			if len(fields) == 3 {
-				target.UseTarget(fields[2])
+				target = target.UseTarget(fields[2])
 			}
 
 			err := target.DeleteStoragePoolBucket(fields[0], fields[1])
@@ -1267,6 +1452,14 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 		logger.Error("Failed to remove project from authorizer", logger.Ctx{"name": name, "err": err})
 	}
 
+	projectUpdateShares(r.Context(), s, name, projectConfig, nil)
+
+	// Restricted certificates are cached by project name.
+	err = certificateCacheProjectRemoved(r.Context(), s, name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	requestor := request.CreateRequestor(r)
 	s.Events.SendLifecycle(name, lifecycle.ProjectDeleted.Event(name, requestor, nil))
 
@@ -1282,6 +1475,12 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Project state
@@ -1303,20 +1502,26 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/ProjectState"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func projectStateGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
 	// Setup the state struct.
-	state := api.ProjectState{}
+	projectState := api.ProjectState{}
 
 	// Get current limits and usage.
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -1325,7 +1530,7 @@ func projectStateGet(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		state.Resources = result
+		projectState.Resources = result
 
 		return nil
 	})
@@ -1333,7 +1538,7 @@ func projectStateGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	return response.SyncResponse(true, &state)
+	return response.SyncResponse(true, &projectState)
 }
 
 // Check if a project is empty.
@@ -1362,6 +1567,81 @@ func isEitherAllowOrBlock(value string) error {
 
 func isEitherAllowOrBlockOrManaged(value string) error {
 	return validate.Optional(validate.IsOneOf("block", "allow", "managed"))(value)
+}
+
+// projectCheckOVNAvailable checks that OVN is usable as it's required for projects with their own networks.
+func projectCheckOVNAvailable(s *state.State) error {
+	ovnnb, _, err := s.OVN()
+	if err != nil || ovnnb == nil {
+		return errors.New(`OVN is required for projects with "features.networks" enabled`)
+	}
+
+	return nil
+}
+
+// projectSharedNetworks returns the default project networks shared into a project with the given config.
+func projectSharedNetworks(ctx context.Context, s *state.State, projectName string, config map[string]string) ([]string, error) {
+	// Quick check to avoid a database query.
+	if util.IsFalseOrEmpty(config["restricted"]) || util.IsFalseOrEmpty(config["features.networks"]) || config["restricted.networks.access"] == "" {
+		return nil, nil
+	}
+
+	p := api.Project{Name: projectName, ProjectPut: api.ProjectPut{Config: config}}
+
+	var sharedNetworks []string
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		networks, err := tx.GetNetworks(ctx, api.ProjectDefaultName)
+		if err != nil {
+			return err
+		}
+
+		for _, networkName := range networks {
+			if projecthelpers.NetworkSharedFromDefault(&p, networkName) {
+				sharedNetworks = append(sharedNetworks, networkName)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return sharedNetworks, nil
+}
+
+// projectUpdateShares updates the authorizer's share entries when a project's shared networks change.
+func projectUpdateShares(ctx context.Context, s *state.State, projectName string, oldConfig map[string]string, newConfig map[string]string) {
+	oldShared, err := projectSharedNetworks(ctx, s, projectName, oldConfig)
+	if err != nil {
+		logger.Error("Failed loading old shared networks for project", logger.Ctx{"project": projectName, "error": err})
+		return
+	}
+
+	newShared, err := projectSharedNetworks(ctx, s, projectName, newConfig)
+	if err != nil {
+		logger.Error("Failed loading new shared networks for project", logger.Ctx{"project": projectName, "error": err})
+		return
+	}
+
+	for _, networkName := range newShared {
+		if !slices.Contains(oldShared, networkName) {
+			err = s.Authorizer.AddNetworkShare(ctx, projectName, networkName)
+			if err != nil {
+				logger.Error("Failed to add network share to authorizer", logger.Ctx{"network": networkName, "project": projectName, "error": err})
+			}
+		}
+	}
+
+	for _, networkName := range oldShared {
+		if !slices.Contains(newShared, networkName) {
+			err = s.Authorizer.DeleteNetworkShare(ctx, projectName, networkName)
+			if err != nil {
+				logger.Error("Failed to remove network share from authorizer", logger.Ctx{"network": networkName, "project": projectName, "error": err})
+			}
+		}
+	}
 }
 
 func projectValidateConfig(s *state.State, config map[string]string) error {
@@ -1394,7 +1674,7 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		"features.images": validate.Optional(validate.IsBool),
 
 		// gendoc:generate(entity=project, group=features, key=features.storage.volumes)
-		//
+		// When disabled, the project shares the storage volumes of the `default` project.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -1403,7 +1683,7 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		"features.storage.volumes": validate.Optional(validate.IsBool),
 
 		// gendoc:generate(entity=project, group=features, key=features.storage.buckets)
-		//
+		// When disabled, the project shares the buckets of the `default` project.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -1412,7 +1692,7 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		"features.storage.buckets": validate.Optional(validate.IsBool),
 
 		// gendoc:generate(entity=project, group=features, key=features.networks)
-		//
+		// This feature requires the server to be configured for OVN.
 		// ---
 		//  type: bool
 		//  defaultdesc: `false`
@@ -1521,6 +1801,16 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		//  shortdesc: Maximum number of networks that the project can have
 		"limits.networks": validate.Optional(validate.IsUint32),
 
+		// gendoc:generate(entity=project, group=specific, key=network.hwaddr_pattern)
+		// Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+		// Every `x` in the template will be replaced by a random character in `0`–`f`.
+		// Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
+		// ---
+		// type: string
+		// scope: global
+		// shortdesc: MAC address template
+		"network.hwaddr_pattern": validate.Optional(validate.IsMACPattern),
+
 		// gendoc:generate(entity=project, group=restricted, key=restricted)
 		// This option must be enabled to allow the `restricted.*` keys to take effect.
 		// To temporarily remove the restrictions, you can disable this option instead of clearing the related keys.
@@ -1538,8 +1828,17 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		//  shortdesc: Whether to prevent creating instance or volume backups
 		"restricted.backups": isEitherAllowOrBlock,
 
+		// gendoc:generate(entity=project, group=restricted, key=restricted.backups.servers)
+		// Specify a comma-delimited list of servers (`host` or `host:port`, as they appear in the URL) from which backups can be imported.
+		// If this option is not set, a restricted project can't import backups from a URL.
+		// ---
+		//  type: string
+		//  shortdesc: Servers that backups can be imported from
+		"restricted.backups.servers": validate.Optional(validate.IsListOf(validate.IsAny)),
+
 		// gendoc:generate(entity=project, group=restricted, key=restricted.cluster.groups)
 		// If specified, this option prevents targeting cluster groups other than the provided ones.
+		// When a single group is listed, instances created without a target are placed in that group.
 		// ---
 		//  type: string
 		//  shortdesc: Cluster groups that can be targeted
@@ -1619,7 +1918,7 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		// Possible values are `unprivileged`, `isolated`, and `allow`.
 		//
 		// - When set to `unprivileged`, this option prevents setting {config:option}`instance-security:security.privileged` to `true`.
-		// - When set to `isolated`, this option prevents setting {config:option}`instance-security:security.privileged` and {config:option}`instance-security:security.idmap.isolated` to `true`.
+		// - When set to `isolated`, this option prevents setting {config:option}`instance-security:security.privileged` to `true` and {config:option}`instance-security:security.idmap.isolated` to `false`.
 		// - When set to `allow`, there is no restriction.
 		// ---
 		//  type: string
@@ -1635,6 +1934,15 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		//  defaultdesc: `block`
 		//  shortdesc: Whether to prevent using low-level VM options
 		"restricted.virtual-machines.lowlevel": isEitherAllowOrBlock,
+
+		// gendoc:generate(entity=project, group=restricted, key=restricted.virtual-machines.nesting)
+		// Possible values are `allow` or `block`.
+		// When set to `block`, {config:option}`instance-security:security.nesting` must be set to `false` on all virtual machines, turning off nested virtualization.
+		// ---
+		//  type: string
+		//  defaultdesc: `allow`
+		//  shortdesc: Whether to prevent using nested virtualization
+		"restricted.virtual-machines.nesting": isEitherAllowOrBlock,
 
 		// gendoc:generate(entity=project, group=restricted, key=restricted.devices.unix-char)
 		// Possible values are `allow` or `block`.
@@ -1706,6 +2014,8 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		// - When set to `block`, this option prevents using all network devices.
 		// - When set to `managed`, this option allows using network devices only if `network=` is set.
 		// - When set to `allow`, there is no restriction on which network devices can be used.
+		//
+		// Unless set to `allow`, the `host_name` option of network devices can't be set.
 		// ---
 		//  type: string
 		//  defaultdesc: `managed`
@@ -1747,9 +2057,22 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		//  shortdesc: Which host GID ranges are allowed in `raw.idmap`
 		"restricted.idmap.gid": validate.Optional(validate.IsListOf(validate.IsUint32Range)),
 
+		// gendoc:generate(entity=project, group=restricted, key=restricted.images.servers)
+		// Specify a comma-delimited list of image servers domains that are allowed for use in this project.
+		// If this option is not set, all image servers are accessible.
+		// ---
+		//  type: string
+		//  shortdesc: Which image servers (HTTP host) are allowed for us in this project
+		"restricted.images.servers": validate.Optional(validate.IsListOf(validate.IsAny)),
+
 		// gendoc:generate(entity=project, group=restricted, key=restricted.networks.access)
 		// Specify a comma-delimited list of network names that are allowed for use in this project.
 		// If this option is not set, all networks are accessible.
+		//
+		// In restricted projects with {config:option}`project-features:features.networks` enabled,
+		// the listed networks from the default project are shared into the project and their names
+		// can't be used for the project's own networks. A shared OVN network can be the `parent` of
+		// the project's own OVN networks.
 		//
 		// Note that this setting depends on the {config:option}`project-restricted:restricted.devices.nic` setting.
 		// ---
@@ -1774,6 +2097,7 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		// gendoc:generate(entity=project, group=restricted, key=restricted.networks.subnets)
 		// Specify a comma-delimited list of network subnets from the uplink networks that are allocated for use in this project.
 		// Use the form `<uplink>:<subnet>`.
+		// Host-side routes on bridged NICs must fall within the subnets listed for their network.
 		// ---
 		//  type: string
 		//  defaultdesc: `block`
@@ -1797,6 +2121,14 @@ func projectValidateConfig(s *state.State, config map[string]string) error {
 		//  defaultdesc: `block`
 		//  shortdesc: Whether to prevent creating instance or volume snapshots
 		"restricted.snapshots": isEitherAllowOrBlock,
+
+		// gendoc:generate(entity=project, group=restricted, key=restricted.storage-pools.access)
+		// Specify a comma-delimited list of storage pool names that are allowed for use in this project.
+		// If this option is not set, all storage pools are accessible.
+		// ---
+		//  type: string
+		//  shortdesc: Which storage pool names are allowed for use in this project
+		"restricted.storage-pools.access": validate.Optional(validate.IsListOf(validate.IsAny)),
 	}
 
 	// Add the storage pool keys.
@@ -1955,6 +2287,12 @@ func projectValidateRestrictedSubnets(s *state.State, value string) error {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Project name
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Access
@@ -1980,12 +2318,16 @@ func projectValidateRestrictedSubnets(s *state.State, value string) error {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func projectAccess(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}

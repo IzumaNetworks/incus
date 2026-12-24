@@ -6,16 +6,16 @@ import (
 	"io"
 	"maps"
 	"os"
-	"sort"
-	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/termios"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 type cmdNetworkForward struct {
@@ -23,48 +23,47 @@ type cmdNetworkForward struct {
 	flagTarget string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForward) Command() *cobra.Command {
+func (c *cmdNetworkForward) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("forward")
+	cmd.Use = cli.U("forward")
 	cmd.Short = i18n.G("Manage network forwards")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Manage network forwards"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Manage network forwards"))
 
 	// List.
-	networkForwardListCmd := cmdNetworkForwardList{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardListCmd.Command())
+	networkForwardListCmd := cmdNetworkForwardList{global: c.global, networkForward: c, lister: &listable[api.NetworkForward]{global: c.global}}
+	cmd.AddCommand(networkForwardListCmd.command())
 
 	// Show.
 	networkForwardShowCmd := cmdNetworkForwardShow{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardShowCmd.Command())
+	cmd.AddCommand(networkForwardShowCmd.command())
 
 	// Create.
 	networkForwardCreateCmd := cmdNetworkForwardCreate{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardCreateCmd.Command())
+	cmd.AddCommand(networkForwardCreateCmd.command())
 
 	// Get.
 	networkForwardGetCmd := cmdNetworkForwardGet{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardGetCmd.Command())
+	cmd.AddCommand(networkForwardGetCmd.command())
 
 	// Set.
 	networkForwardSetCmd := cmdNetworkForwardSet{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardSetCmd.Command())
+	cmd.AddCommand(networkForwardSetCmd.command())
 
 	// Unset.
 	networkForwardUnsetCmd := cmdNetworkForwardUnset{global: c.global, networkForward: c, networkForwardSet: &networkForwardSetCmd}
-	cmd.AddCommand(networkForwardUnsetCmd.Command())
+	cmd.AddCommand(networkForwardUnsetCmd.command())
 
 	// Edit.
 	networkForwardEditCmd := cmdNetworkForwardEdit{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardEditCmd.Command())
+	cmd.AddCommand(networkForwardEditCmd.command())
 
 	// Delete.
 	networkForwardDeleteCmd := cmdNetworkForwardDelete{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardDeleteCmd.Command())
+	cmd.AddCommand(networkForwardDeleteCmd.command())
 
 	// Port.
 	networkForwardPortCmd := cmdNetworkForwardPort{global: c.global, networkForward: c}
-	cmd.AddCommand(networkForwardPortCmd.Command())
+	cmd.AddCommand(networkForwardPortCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -76,51 +75,27 @@ func (c *cmdNetworkForward) Command() *cobra.Command {
 type cmdNetworkForwardList struct {
 	global         *cmdGlobal
 	networkForward *cmdNetworkForward
-
-	flagFormat  string
-	flagColumns string
+	lister         *listable[api.NetworkForward]
 }
 
-type networkForwardColumn struct {
-	Name string
-	Data func(api.NetworkForward) string
-}
+var cmdNetworkForwardListUsage = u.Usage{u.Network.Remote()}
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardList) Command() *cobra.Command {
+func (c *cmdNetworkForwardList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]<network>"))
+	cmd.Use = cli.U("list", cmdNetworkForwardListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List available network forwards")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List available network forwards
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List available network forwards"))
 
-Default column layout: ldDp
+	c.lister.init(cmd, "ldDp", map[rune]listColumn[api.NetworkForward]{
+		'l': {i18n.G("LISTEN ADDRESS"), i18n.G("Listen address"), c.listenAddressColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+		'D': {i18n.G("DEFAULT TARGET ADDRESS"), i18n.G("Default target address"), c.defaultTargetAddressColumnData},
+		'p': {i18n.G("PORTS"), i18n.G("Ports"), c.portsColumnData},
+		'L': {i18n.G("LOCATION"), i18n.G("Location (cluster member)"), c.locationColumnData},
+	}, locationToggle)
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-l - Listen Address
-d - Description
-D - Default Target Address
-p - Port
-L - Location of the network zone (e.g. its cluster member)`))
-
-	cmd.RunE = c.Run
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultNetworkForwardColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -131,41 +106,6 @@ L - Location of the network zone (e.g. its cluster member)`))
 	}
 
 	return cmd
-}
-
-const defaultNetworkForwardColumns = "ldDp"
-
-func (c *cmdNetworkForwardList) parseColumns(clustered bool) ([]networkForwardColumn, error) {
-	columnsShorthandMap := map[rune]networkForwardColumn{
-		'l': {i18n.G("LISTEN ADDRESS"), c.listenAddressColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-		'D': {i18n.G("DEFAULT TARGET ADDRESS"), c.defaultTargetAddressColumnData},
-		'p': {i18n.G("PORTS"), c.portsColumnData},
-		'L': {i18n.G("LOCATION"), c.locationColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []networkForwardColumn{}
-	if c.flagColumns == defaultNetworkForwardColumns && clustered {
-		columnList = append(columnList, "L")
-	}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdNetworkForwardList) listenAddressColumnData(forward api.NetworkForward) string {
@@ -188,60 +128,26 @@ func (c *cmdNetworkForwardList) locationColumnData(forward api.NetworkForward) s
 	return forward.Location
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	remote := ""
-	if len(args) > 0 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdNetworkForwardList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	forwards, err := resource.server.GetNetworkForwards(resource.name)
+	err = c.lister.toggle(locationToggle, d.IsClustered())
 	if err != nil {
 		return err
 	}
 
-	// Parse column flags.
-	columns, err := c.parseColumns(resource.server.IsClustered())
+	forwards, err := d.GetNetworkForwards(networkName)
 	if err != nil {
 		return err
 	}
 
-	data := make([][]string, 0, len(forwards))
-	for _, forward := range forwards {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(forward))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, forwards)
+	return c.lister.run(forwards)
 }
 
 // Show.
@@ -250,15 +156,16 @@ type cmdNetworkForwardShow struct {
 	networkForward *cmdNetworkForward
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardShow) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<network> <listen_address>"))
-	cmd.Short = i18n.G("Show network forward configurations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Show network forward configurations"))
-	cmd.RunE = c.Run
+var cmdNetworkForwardShowUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
 
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+func (c *cmdNetworkForwardShow) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("show", cmdNetworkForwardShowUsage...)
+	cmd.Short = i18n.G("Show network forward configurations")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Show network forward configurations"))
+	cmd.RunE = c.run
+
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -275,44 +182,28 @@ func (c *cmdNetworkForwardShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
 	// Show the network forward config.
-	forward, _, err := client.GetNetworkForward(resource.name, args[1])
+	forward, _, err := d.GetNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&forward)
+	data, err := yaml.Dump(&forward, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -330,60 +221,51 @@ type cmdNetworkForwardCreate struct {
 	flagDescription string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardCreate) Command() *cobra.Command {
+var cmdNetworkForwardCreateUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.KV.List(0)}
+
+func (c *cmdNetworkForwardCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<network> <listen_address> [key=value...]"))
+	cmd.Use = cli.U("create", cmdNetworkForwardCreateUsage...)
 	cmd.Aliases = []string{"add"}
 	cmd.Short = i18n.G("Create new network forwards")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Create new network forwards"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Create new network forwards"))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus network forward create n1 127.0.0.1
 
 incus network forward create n1 127.0.0.1 < config.yaml
     Create a new network forward for network n1 from config.yaml`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Network forward description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Network forward description"))
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardCreate) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	keys, err := kvToMap(parsed[2])
+	if err != nil {
+		return err
 	}
 
 	// If stdin isn't a terminal, read yaml from it.
 	var forwardPut api.NetworkForwardPut
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
 
-		err = yaml.UnmarshalStrict(contents, &forwardPut)
-		if err != nil {
+		err = loader.Load(&forwardPut)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
@@ -392,19 +274,11 @@ func (c *cmdNetworkForwardCreate) Run(cmd *cobra.Command, args []string) error {
 		forwardPut.Config = map[string]string{}
 	}
 
-	// Get config filters from arguments.
-	for i := 2; i < len(args); i++ {
-		entry := strings.SplitN(args[i], "=", 2)
-		if len(entry) < 2 {
-			return fmt.Errorf(i18n.G("Bad key/value pair: %s"), args[i])
-		}
-
-		forwardPut.Config[entry[0]] = entry[1]
-	}
+	maps.Copy(forwardPut.Config, keys)
 
 	// Create the network forward.
 	forward := api.NetworkForwardsPost{
-		ListenAddress:     args[1],
+		ListenAddress:     listenAddress,
 		NetworkForwardPut: forwardPut,
 	}
 
@@ -414,14 +288,12 @@ func (c *cmdNetworkForwardCreate) Run(cmd *cobra.Command, args []string) error {
 
 	forward.Normalise()
 
-	client := resource.server
-
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
-	err = client.CreateNetworkForward(resource.name, forward)
+	err = d.CreateNetworkForward(networkName, forward)
 	if err != nil {
 		return err
 	}
@@ -441,15 +313,16 @@ type cmdNetworkForwardGet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardGet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("get", i18n.G("[<remote>:]<network> <listen_address> <key>"))
-	cmd.Short = i18n.G("Get values for network forward configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Get values for network forward configuration keys"))
+var cmdNetworkForwardGetUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Key}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Get the key as a network forward property"))
-	cmd.RunE = c.Run
+func (c *cmdNetworkForwardGet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("get", cmdNetworkForwardGetUsage...)
+	cmd.Short = i18n.G("Get values for network forward configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Get values for network forward configuration keys"))
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Get the key as a network forward property"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -470,48 +343,34 @@ func (c *cmdNetworkForwardGet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardGet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardGet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardGetUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	client := resource.server
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	key := parsed[2].String
 
 	// Get the current config.
-	forward, _, err := client.GetNetworkForward(resource.name, args[1])
+	forward, _, err := d.GetNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
 	if c.flagIsProperty {
 		w := forward.Writable()
-		res, err := getFieldByJSONTag(&w, args[2])
+		res, err := getFieldByJSONTag(&w, key)
 		if err != nil {
-			return fmt.Errorf(i18n.G("The property %q does not exist on the network forward %q: %v"), args[1], resource.name, err)
+			return fmt.Errorf(i18n.G("The property %q does not exist on the network forward %q: %v"), key, listenAddress, err)
 		}
 
 		fmt.Printf("%v\n", res)
 	} else {
 		for k, v := range forward.Config {
-			if k == args[2] {
+			if k == key {
 				fmt.Printf("%s\n", v)
 			}
 		}
@@ -528,20 +387,17 @@ type cmdNetworkForwardSet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardSet) Command() *cobra.Command {
+var cmdNetworkForwardSetUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.LegacyKV.List(1)}
+
+func (c *cmdNetworkForwardSet) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("set", i18n.G("[<remote>:]<network> <listen_address> <key>=<value>..."))
+	cmd.Use = cli.U("set", cmdNetworkForwardSetUsage...)
 	cmd.Short = i18n.G("Set network forward keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Set network forward keys
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Set network forward keys"))
+	cmd.RunE = c.run
 
-For backward compatibility, a single configuration key may still be set with:
-    incus network set [<remote>:]<network> <listen_address> <key> <value>`))
-	cmd.RunE = c.Run
-
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Set the key as a network forward property"))
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Set the key as a network forward property"))
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -558,51 +414,29 @@ For backward compatibility, a single configuration key may still be set with:
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardSet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+// set runs the post-parsing command logic.
+func (c *cmdNetworkForwardSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	keys, err := kvToMap(parsed[2])
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
-
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
 	// Get the current config.
-	forward, etag, err := client.GetNetworkForward(resource.name, args[1])
+	forward, etag, err := d.GetNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
 	if forward.Config == nil {
 		forward.Config = map[string]string{}
-	}
-
-	// Set the keys.
-	keys, err := getConfig(args[2:]...)
-	if err != nil {
-		return err
 	}
 
 	writable := forward.Writable()
@@ -626,7 +460,16 @@ func (c *cmdNetworkForwardSet) Run(cmd *cobra.Command, args []string) error {
 
 	writable.Normalise()
 
-	return client.UpdateNetworkForward(resource.name, forward.ListenAddress, writable, etag)
+	return d.UpdateNetworkForward(networkName, forward.ListenAddress, writable, etag)
+}
+
+func (c *cmdNetworkForwardSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardSetUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
 }
 
 // Unset.
@@ -638,15 +481,16 @@ type cmdNetworkForwardUnset struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardUnset) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("unset", i18n.G("[<remote>:]<network> <listen_address> <key>"))
-	cmd.Short = i18n.G("Unset network forward configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Unset network forward keys"))
-	cmd.RunE = c.Run
+var cmdNetworkForwardUnsetUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Key.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Unset the key as a network forward property"))
+func (c *cmdNetworkForwardUnset) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("unset", cmdNetworkForwardUnsetUsage...)
+	cmd.Short = i18n.G("Unset network forward configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Unset network forward keys"))
+	cmd.RunE = c.run
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Unset the keys as network forward properties"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -667,18 +511,14 @@ func (c *cmdNetworkForwardUnset) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardUnset) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
+func (c *cmdNetworkForwardUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardUnsetUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
 	c.networkForwardSet.flagIsProperty = c.flagIsProperty
-
-	args = append(args, "")
-	return c.networkForwardSet.Run(cmd, args)
+	return unsetKey(c.networkForwardSet, cmd, parsed)
 }
 
 // Edit.
@@ -687,15 +527,16 @@ type cmdNetworkForwardEdit struct {
 	networkForward *cmdNetworkForward
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardEdit) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<network> <listen_address>"))
-	cmd.Short = i18n.G("Edit network forward configurations as YAML")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Edit network forward configurations as YAML"))
-	cmd.RunE = c.Run
+var cmdNetworkForwardEditUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
 
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+func (c *cmdNetworkForwardEdit) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("edit", cmdNetworkForwardEditUsage...)
+	cmd.Short = i18n.G("Edit network forward configurations as YAML")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Edit network forward configurations as YAML"))
+	cmd.RunE = c.run
+
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -732,43 +573,28 @@ func (c *cmdNetworkForwardEdit) helpTemplate() string {
 ###   target_port: 80,81,8080-8090
 ### location: server01
 ###
-### Note that the listen_address and location cannot be changed.`)
+### Note that the listen_address and location cannot be changed.`,
+	)
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardEdit) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
 	// If stdin isn't a terminal, read text from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
@@ -776,29 +602,29 @@ func (c *cmdNetworkForwardEdit) Run(cmd *cobra.Command, args []string) error {
 		// Allow output of `incus network forward show` command to be passed in here, but only take the
 		// contents of the NetworkForwardPut fields when updating. The other fields are silently discarded.
 		newData := api.NetworkForward{}
-		err = yaml.UnmarshalStrict(contents, &newData)
-		if err != nil {
+		err = loader.Load(&newData)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
 		newData.Normalise()
 
-		return client.UpdateNetworkForward(resource.name, args[1], newData.NetworkForwardPut, "")
+		return d.UpdateNetworkForward(networkName, listenAddress, newData.NetworkForwardPut, "")
 	}
 
 	// Get the current config.
-	forward, etag, err := client.GetNetworkForward(resource.name, args[1])
+	forward, etag, err := d.GetNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&forward)
+	data, err := yaml.Dump(&forward, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	// Spawn the editor.
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
@@ -806,10 +632,10 @@ func (c *cmdNetworkForwardEdit) Run(cmd *cobra.Command, args []string) error {
 	for {
 		// Parse the text received from the editor.
 		newData := api.NetworkForward{} // We show the full info, but only send the writable fields.
-		err = yaml.UnmarshalStrict(content, &newData)
+		err = yaml.Load(content, &newData, yaml.WithKnownFields())
 		if err == nil {
 			newData.Normalise()
-			err = client.UpdateNetworkForward(resource.name, args[1], newData.Writable(), etag)
+			err = d.UpdateNetworkForward(networkName, listenAddress, newData.Writable(), etag)
 		}
 
 		// Respawn the editor.
@@ -822,7 +648,7 @@ func (c *cmdNetworkForwardEdit) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -842,16 +668,17 @@ type cmdNetworkForwardDelete struct {
 	networkForward *cmdNetworkForward
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardDelete) Command() *cobra.Command {
+var cmdNetworkForwardDeleteUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
+
+func (c *cmdNetworkForwardDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<network> <listen_address>"))
+	cmd.Use = cli.U("delete", cmdNetworkForwardDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete network forwards")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Delete network forwards"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Delete network forwards"))
+	cmd.RunE = c.run
 
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -868,45 +695,29 @@ func (c *cmdNetworkForwardDelete) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkForwardDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
 	// Delete the network forward.
-	err = client.DeleteNetworkForward(resource.name, args[1])
+	err = d.DeleteNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Network forward %s deleted")+"\n", args[1])
+		fmt.Printf(i18n.G("Network forward %s deleted")+"\n", listenAddress)
 	}
 
 	return nil
@@ -920,33 +731,33 @@ type cmdNetworkForwardPort struct {
 	flagDescription string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardPort) Command() *cobra.Command {
+func (c *cmdNetworkForwardPort) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("port")
+	cmd.Use = cli.U("port")
 	cmd.Short = i18n.G("Manage network forward ports")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Manage network forward ports"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Manage network forward ports"))
 
 	// Port Add.
-	cmd.AddCommand(c.CommandAdd())
+	cmd.AddCommand(c.commandAdd())
 
 	// Port Remove.
-	cmd.AddCommand(c.CommandRemove())
+	cmd.AddCommand(c.commandRemove())
 
 	return cmd
 }
 
-// CommandAdd returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardPort) CommandAdd() *cobra.Command {
+var cmdNetworkForwardPortAddUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Protocol, u.ListenPort.List(1, ","), u.Target(u.Address), u.Target(u.Port).List(0, ",")}
+
+func (c *cmdNetworkForwardPort) commandAdd() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("add", i18n.G("[<remote>:]<network> <listen_address> <protocol> <listen_port(s)> <target_address> [<target_port(s)>]"))
+	cmd.Use = cli.U("add", cmdNetworkForwardPortAddUsage...)
 	cmd.Aliases = []string{"create"}
 	cmd.Short = i18n.G("Add ports to a forward")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Add ports to a forward"))
-	cmd.RunE = c.RunAdd
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Add ports to a forward"))
+	cmd.RunE = c.runAdd
 
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Port description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Port description"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -967,72 +778,58 @@ func (c *cmdNetworkForwardPort) CommandAdd() *cobra.Command {
 	return cmd
 }
 
-// RunAdd runs the actual command logic.
-func (c *cmdNetworkForwardPort) RunAdd(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 5, 6)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardPort) runAdd(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardPortAddUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	protocol := parsed[2].String
+	// Only the list’s string representation is used.
+	listenPorts := parsed[3].String
+	targetAddress := parsed[4].String
+	// Only the list’s string representation is used.
+	targetPorts := parsed[5].String
 
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
 	// Get the network forward.
-	forward, etag, err := client.GetNetworkForward(resource.name, args[1])
+	forward, etag, err := d.GetNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	port := api.NetworkForwardPort{
-		Protocol:      args[2],
-		ListenPort:    args[3],
-		TargetAddress: args[4],
+	forward.Ports = append(forward.Ports, api.NetworkForwardPort{
+		Protocol:      protocol,
+		ListenPort:    listenPorts,
+		TargetAddress: targetAddress,
+		TargetPort:    targetPorts,
 		Description:   c.flagDescription,
-	}
-
-	if len(args) > 5 {
-		port.TargetPort = args[5]
-	}
-
-	forward.Ports = append(forward.Ports, port)
+	})
 
 	forward.Normalise()
 
-	return client.UpdateNetworkForward(resource.name, forward.ListenAddress, forward.Writable(), etag)
+	return d.UpdateNetworkForward(networkName, forward.ListenAddress, forward.Writable(), etag)
 }
 
-// CommandRemove returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkForwardPort) CommandRemove() *cobra.Command {
+var cmdNetworkForwardPortRemoveUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Protocol.Optional(u.ListenPort.List(0, ","))}
+
+func (c *cmdNetworkForwardPort) commandRemove() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("remove", i18n.G("[<remote>:]<network> <listen_address> [<protocol>] [<listen_port(s)>]"))
+	cmd.Use = cli.U("remove", cmdNetworkForwardPortRemoveUsage...)
 	cmd.Aliases = []string{"delete", "rm"}
 	cmd.Short = i18n.G("Remove ports from a forward")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Remove ports from a forward"))
-	cmd.Flags().BoolVar(&c.flagRemoveForce, "force", false, i18n.G("Remove all ports that match"))
-	cmd.RunE = c.RunRemove
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Remove ports from a forward"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagRemoveForce, "force|f", i18n.G("Remove all ports that match"))
+	cmd.RunE = c.runRemove
 
-	cmd.Flags().StringVar(&c.networkForward.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkForward.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1053,96 +850,58 @@ func (c *cmdNetworkForwardPort) CommandRemove() *cobra.Command {
 	return cmd
 }
 
-// RunRemove runs the actual command logic.
-func (c *cmdNetworkForwardPort) RunRemove(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 4)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkForwardPort) runRemove(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkForwardPortRemoveUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	hasProtocol := !parsed[2].Skipped
+	protocol := ""
+	hasListenPorts := false
+	listenPorts := ""
+	if hasProtocol {
+		protocol = parsed[2].List[0].String
+		hasListenPorts = !parsed[2].List[1].Skipped
+		// Only the list’s string representation is used.
+		listenPorts = parsed[2].List[1].String
 	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
 
 	// If a target was specified, create the forward on the given member.
 	if c.networkForward.flagTarget != "" {
-		client = client.UseTarget(c.networkForward.flagTarget)
+		d = d.UseTarget(c.networkForward.flagTarget)
 	}
 
 	// Get the network forward.
-	forward, etag, err := client.GetNetworkForward(resource.name, args[1])
+	forward, etag, err := d.GetNetworkForward(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	// isFilterMatch returns whether the supplied port has matching field values in the filterArgs supplied.
-	// If no filterArgs are supplied, then the rule is considered to have matched.
-	isFilterMatch := func(port *api.NetworkForwardPort, filterArgs []string) bool {
-		switch len(filterArgs) {
-		case 3:
-			if port.ListenPort != filterArgs[2] {
-				return false
-			}
+	removed := false
+	newPorts := make([]api.NetworkForwardPort, 0, len(forward.Ports))
 
-			fallthrough
-		case 2:
-			if port.Protocol != filterArgs[1] {
-				return false
-			}
-		}
-
-		return true // Match found as all struct fields match the supplied filter values.
-	}
-
-	// removeFromRules removes a single port that matches the filterArgs supplied. If multiple ports match then
-	// an error is returned unless c.flagRemoveForce is true, in which case all matching ports are removed.
-	removeFromRules := func(ports []api.NetworkForwardPort, filterArgs []string) ([]api.NetworkForwardPort, error) {
-		removed := false
-		newPorts := make([]api.NetworkForwardPort, 0, len(ports))
-
-		for _, port := range ports {
-			if isFilterMatch(&port, filterArgs) {
-				if removed && !c.flagRemoveForce {
-					return nil, errors.New(i18n.G("Multiple ports match. Use --force to remove them all"))
-				}
-
-				removed = true
-				continue // Don't add removed port to newPorts.
-			}
-
+	for _, port := range forward.Ports {
+		if hasProtocol && port.Protocol != protocol || hasListenPorts && port.ListenPort != listenPorts {
 			newPorts = append(newPorts, port)
-		}
+		} else {
+			if removed && !c.flagRemoveForce {
+				return errors.New(i18n.G("Multiple ports match. Use --force to remove them all"))
+			}
 
-		if !removed {
-			return nil, errors.New(i18n.G("No matching port(s) found"))
+			removed = true
 		}
-
-		return newPorts, nil
 	}
 
-	ports, err := removeFromRules(forward.Ports, args[1:])
-	if err != nil {
-		return err
+	if !removed {
+		return errors.New(i18n.G("No matching port(s) found"))
 	}
 
-	forward.Ports = ports
-
+	forward.Ports = newPorts
 	forward.Normalise()
 
-	return client.UpdateNetworkForward(resource.name, forward.ListenAddress, forward.Writable(), etag)
+	return d.UpdateNetworkForward(networkName, forward.ListenAddress, forward.Writable(), etag)
 }

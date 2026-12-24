@@ -4,20 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var (
@@ -29,7 +29,7 @@ type cmdAgent struct {
 	global *cmdGlobal
 }
 
-func (c *cmdAgent) Command() *cobra.Command {
+func (c *cmdAgent) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "incus-agent [--debug]"
 	cmd.Short = "Incus virtual machine agent"
@@ -40,16 +40,20 @@ func (c *cmdAgent) Command() *cobra.Command {
   It will normally be started through init scripts present or injected
   into the virtual machine.
 `
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
+func (c *cmdAgent) run(cmd *cobra.Command, args []string) error {
+	if c.global.flagService {
+		return runService("Incus-Agent", c)
+	}
+
 	// Setup logger.
 	err := logger.InitLogger("", "", c.global.flagLogVerbose, c.global.flagLogDebug, nil)
 	if err != nil {
-		os.Exit(1)
+		return fmt.Errorf("could not initialize logger: %w", err)
 	}
 
 	logger.Info("Starting")
@@ -75,7 +79,7 @@ func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
 		}
 
 		// Copy the data.
-		_, err = io.Copy(dst, src)
+		_, err = util.SafeCopy(dst, src)
 		if err != nil {
 			return err
 		}
@@ -83,6 +87,12 @@ func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
 		// Close the files.
 		_ = src.Close()
 		err = dst.Close()
+		if err != nil {
+			return err
+		}
+	} else if util.PathExists("/etc/rc.conf.d/hostname") && slices.Contains(files, "/etc/rc.conf.d/hostname") {
+		// Set the hostname.
+		_, err := subprocess.RunCommand("service", "hostname", "restart")
 		if err != nil {
 			return err
 		}
@@ -101,6 +111,17 @@ func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
 			}
 		}
 
+		// Tell the host the templates were applied as we won't get to report a normal start.
+		for range 10 {
+			if util.PathExists(osVioSerialPath) {
+				break
+			}
+
+			time.Sleep(500 * time.Millisecond)
+		}
+
+		_ = c.writeStatus("TEMPLATED")
+
 		logger.Info("Rebooting")
 		_, _ = subprocess.RunCommand("reboot")
 
@@ -113,40 +134,52 @@ func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
 	// Load the kernel driver.
 	err = osLoadModules()
 	if err != nil {
+		logger.Error("Failed to check for agent server compatibility", logger.Ctx{"error": err})
+	}
+
+	canStartServer := err == nil
+
+	d := newDaemon(c.global.flagLogDebug, c.global.flagLogVerbose, c.global.flagSecretsLocation)
+
+	// Load the agent configuration.
+	err = loadAgentConfig(d)
+	if err != nil {
 		return err
 	}
 
 	// Mount shares from host.
-	c.mountHostShares()
-
-	d := newDaemon(c.global.flagLogDebug, c.global.flagLogVerbose)
-
-	// Start the server.
-	err = startHTTPServer(d, c.global.flagLogDebug)
-	if err != nil {
-		return fmt.Errorf("Failed to start HTTP server: %w", err)
+	if d.Features == nil || d.Features["mounts"] {
+		c.mountHostShares()
 	}
 
-	// Check whether we should start the DevIncus server in the early setup. This way, /dev/incus/sock
-	// will be available for any systemd services starting after the agent.
-	if util.PathExists("agent.conf") {
-		f, err := os.Open("agent.conf")
+	if canStartServer {
+		// Start the server.
+		err = startHTTPServer(d, c.global.flagLogDebug)
 		if err != nil {
-			return err
+			return fmt.Errorf("Failed to start HTTP server: %w", err)
 		}
 
-		err = setConnectionInfo(d, f)
-		if err != nil {
-			_ = f.Close()
-			return err
-		}
-
-		_ = f.Close()
-
-		if d.DevIncusEnabled {
-			err = startDevIncusServer(d)
+		// Check whether we should start the DevIncus server in the early setup. This way, /dev/incus/sock
+		// will be available for any systemd services starting after the agent.
+		if util.PathExists("agent.conf") {
+			f, err := os.Open("agent.conf")
 			if err != nil {
 				return err
+			}
+
+			_, err = setConnectionInfo(d, f)
+			if err != nil {
+				_ = f.Close()
+				return err
+			}
+
+			_ = f.Close()
+
+			if d.DevIncusEnabled {
+				err = startDevIncusServer(d)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -174,19 +207,17 @@ func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
 	chSignal := make(chan os.Signal, 1)
 	signal.Notify(chSignal, osShutdownSignal)
 
-	exitStatus := 0
-
 	select {
 	case <-chSignal:
 	case err := <-errChan:
-		fmt.Fprintln(os.Stderr, err)
-		exitStatus = 1
+		cancelStatusNotifier() // Ensure STOPPED status is written to QEMU status ringbuffer.
+		cancelFunc()
+
+		return err
 	}
 
 	cancelStatusNotifier() // Ensure STOPPED status is written to QEMU status ringbuffer.
 	cancelFunc()
-
-	os.Exit(exitStatus)
 
 	return nil
 }
@@ -194,8 +225,24 @@ func (c *cmdAgent) Run(cmd *cobra.Command, args []string) error {
 // startStatusNotifier sends status of agent to vserial ring buffer every 10s or when context is done.
 // Returns a function that can be used to update the running status to STOPPED in the ring buffer.
 func (c *cmdAgent) startStatusNotifier(ctx context.Context, chConnected <-chan struct{}) context.CancelFunc {
+	msgWithState := func(status string) []string {
+		msg := []string{status}
+
+		// If there's no server running, send state data through the ring-buffer.
+		_, ok := servers["http"]
+		if !ok {
+			b, err := json.Marshal(renderState())
+			if err == nil {
+				logger.Error("Including VM state in status message")
+				msg = append(msg, string(b))
+			}
+		}
+
+		return msg
+	}
+
 	// Write initial started status.
-	_ = c.writeStatus("STARTED")
+	_ = c.writeStatus(msgWithState("STARTED")...)
 
 	wg := sync.WaitGroup{}
 	exitCtx, exit := context.WithCancel(ctx) // Allows manual synchronous cancellation via cancel function.
@@ -204,10 +251,7 @@ func (c *cmdAgent) startStatusNotifier(ctx context.Context, chConnected <-chan s
 		wg.Wait() // Wait for the go routine to actually finish.
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done() // Signal to cancel function that we are done.
-
+	wg.Go(func() {
 		ticker := time.NewTicker(time.Duration(time.Second) * 5)
 		defer ticker.Stop()
 
@@ -216,28 +260,28 @@ func (c *cmdAgent) startStatusNotifier(ctx context.Context, chConnected <-chan s
 			case <-chConnected:
 				_ = c.writeStatus("CONNECTED") // Indicate we were able to connect.
 			case <-ticker.C:
-				_ = c.writeStatus("STARTED") // Re-populate status periodically in case the daemon restarts.
+				_ = c.writeStatus(msgWithState("STARTED")...) // Re-populate status periodically in case the daemon restarts.
 			case <-exitCtx.Done():
 				_ = c.writeStatus("STOPPED") // Indicate we are stopping and exit go routine.
 				return
 			}
 		}
-	}()
+	})
 
 	return cancel
 }
 
 // writeStatus writes a status code to the vserial ring buffer used to detect agent status on host.
-func (c *cmdAgent) writeStatus(status string) error {
-	if util.PathExists("/dev/virtio-ports/org.linuxcontainers.incus") {
-		vSerial, err := os.OpenFile("/dev/virtio-ports/org.linuxcontainers.incus", os.O_RDWR, 0o600)
+func (c *cmdAgent) writeStatus(status ...string) error {
+	if util.PathExists(osVioSerialPath) {
+		vSerial, err := os.OpenFile(osVioSerialPath, os.O_RDWR, 0o600)
 		if err != nil {
 			return err
 		}
 
-		defer vSerial.Close()
+		defer logger.WarnOnError(vSerial.Close, "Failed to close vserial device")
 
-		_, err = vSerial.Write(fmt.Appendf(nil, "%s\n", status))
+		_, err = vSerial.Write([]byte(strings.Join(status, "\n") + "\n"))
 		if err != nil {
 			return err
 		}

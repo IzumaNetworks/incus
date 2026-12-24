@@ -8,20 +8,24 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/termios"
-	"github.com/lxc/incus/v6/shared/units"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/termios"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdStorageBucket struct {
@@ -29,56 +33,55 @@ type cmdStorageBucket struct {
 	flagTarget string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucket) Command() *cobra.Command {
+func (c *cmdStorageBucket) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("bucket")
+	cmd.Use = cli.U("bucket")
 	cmd.Short = i18n.G("Manage storage buckets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Manage storage buckets.`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage storage buckets.`))
 
 	// Create.
 	storageBucketCreateCmd := cmdStorageBucketCreate{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketCreateCmd.Command())
+	cmd.AddCommand(storageBucketCreateCmd.command())
 
 	// Delete.
 	storageBucketDeleteCmd := cmdStorageBucketDelete{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketDeleteCmd.Command())
+	cmd.AddCommand(storageBucketDeleteCmd.command())
 
 	// Edit.
 	storageBucketEditCmd := cmdStorageBucketEdit{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketEditCmd.Command())
+	cmd.AddCommand(storageBucketEditCmd.command())
 
 	// Get.
 	storageBucketGetCmd := cmdStorageBucketGet{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketGetCmd.Command())
+	cmd.AddCommand(storageBucketGetCmd.command())
 
 	// List.
-	storageBucketListCmd := cmdStorageBucketList{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketListCmd.Command())
+	storageBucketListCmd := cmdStorageBucketList{global: c.global, storageBucket: c, lister: &listable[api.StorageBucket]{global: c.global}}
+	cmd.AddCommand(storageBucketListCmd.command())
 
 	// Set.
 	storageBucketSetCmd := cmdStorageBucketSet{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketSetCmd.Command())
+	cmd.AddCommand(storageBucketSetCmd.command())
 
 	// Show.
 	storageBucketShowCmd := cmdStorageBucketShow{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketShowCmd.Command())
+	cmd.AddCommand(storageBucketShowCmd.command())
 
 	// Unset.
 	storageBucketUnsetCmd := cmdStorageBucketUnset{global: c.global, storageBucket: c, storageBucketSet: &storageBucketSetCmd}
-	cmd.AddCommand(storageBucketUnsetCmd.Command())
+	cmd.AddCommand(storageBucketUnsetCmd.command())
 
 	// Key.
 	storageBucketKeyCmd := cmdStorageBucketKey{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketKeyCmd.Command())
+	cmd.AddCommand(storageBucketKeyCmd.command())
 
 	// Export.
 	storageBucketExportCmd := cmdStorageBucketExport{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketExportCmd.Command())
+	cmd.AddCommand(storageBucketExportCmd.command())
 
 	// Import.
 	storageBucketImporttCmd := cmdStorageBucketImport{global: c.global, storageBucket: c}
-	cmd.AddCommand(storageBucketImporttCmd.Command())
+	cmd.AddCommand(storageBucketImporttCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -94,61 +97,52 @@ type cmdStorageBucketCreate struct {
 	flagDescription string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketCreate) Command() *cobra.Command {
+var cmdStorageBucketCreateUsage = u.Usage{u.Pool.Remote(), u.NewName(u.Bucket), u.KV.List(0)}
+
+func (c *cmdStorageBucketCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<pool> <bucket> [key=value...]"))
+	cmd.Use = cli.U("create", cmdStorageBucketCreateUsage...)
 	cmd.Aliases = []string{"add"}
 	cmd.Short = i18n.G("Create new custom storage buckets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Create new custom storage buckets`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Create new custom storage buckets`))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus storage bucket create p1 b01
 	Create a new storage bucket named b01 in storage pool p1
 
 incus storage bucket create p1 b01 < config.yaml
 	Create a new storage bucket named b01 in storage pool p1 using the content of config.yaml`))
 
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Bucket description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Bucket description"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketCreate) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	keys, err := kvToMap(parsed[2])
+	if err != nil {
+		return err
 	}
 
 	// If stdin isn't a terminal, read yaml from it.
 	var bucketPut api.StorageBucketPut
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
 
-		err = yaml.UnmarshalStrict(contents, &bucketPut)
-		if err != nil {
+		err = loader.Load(&bucketPut)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
@@ -157,19 +151,11 @@ func (c *cmdStorageBucketCreate) Run(cmd *cobra.Command, args []string) error {
 		bucketPut.Config = map[string]string{}
 	}
 
-	// Get config filters from arguments.
-	for i := 2; i < len(args); i++ {
-		entry := strings.SplitN(args[i], "=", 2)
-		if len(entry) < 2 {
-			return fmt.Errorf(i18n.G("Bad key/value pair: %s"), args[i])
-		}
-
-		bucketPut.Config[entry[0]] = entry[1]
-	}
+	maps.Copy(bucketPut.Config, keys)
 
 	// Create the storage bucket.
 	bucket := api.StorageBucketsPost{
-		Name:             args[1],
+		Name:             bucketName,
 		StorageBucketPut: bucketPut,
 	}
 
@@ -177,20 +163,18 @@ func (c *cmdStorageBucketCreate) Run(cmd *cobra.Command, args []string) error {
 		bucket.Description = c.flagDescription
 	}
 
-	client := resource.server
-
 	// If a target was specified, create the bucket on the given member.
 	if c.storageBucket.flagTarget != "" {
-		client = client.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
-	adminKey, err := client.CreateStoragePoolBucket(resource.name, bucket)
+	adminKey, err := d.CreateStoragePoolBucket(poolName, bucket)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Storage bucket %q created")+"\n", args[1])
+		fmt.Printf(i18n.G("Storage bucket %q created")+"\n", bucketName)
 
 		if adminKey != nil {
 			fmt.Printf(i18n.G("Admin access key: %s")+"\n", adminKey.AccessKey)
@@ -207,59 +191,44 @@ type cmdStorageBucketDelete struct {
 	storageBucket *cmdStorageBucket
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketDelete) Command() *cobra.Command {
+var cmdStorageBucketDeleteUsage = u.Usage{u.Pool.Remote(), u.Bucket}
+
+func (c *cmdStorageBucketDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<pool> <bucket>"))
+	cmd.Use = cli.U("delete", cmdStorageBucketDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete storage buckets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Delete storage buckets`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Delete storage buckets`))
 
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
 
 	// If a target was specified, delete the bucket on the given member.
 	if c.storageBucket.flagTarget != "" {
-		client = client.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
 	// Delete the bucket.
-	err = client.DeleteStoragePoolBucket(resource.name, args[1])
+	err = d.DeleteStoragePoolBucket(poolName, bucketName)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Storage bucket %q deleted")+"\n", args[1])
+		fmt.Printf(i18n.G("Storage bucket %q deleted")+"\n", bucketName)
 	}
 
 	return nil
@@ -271,17 +240,18 @@ type cmdStorageBucketEdit struct {
 	storageBucket *cmdStorageBucket
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketEdit) Command() *cobra.Command {
+var cmdStorageBucketEditUsage = u.Usage{u.Pool.Remote(), u.Bucket}
+
+func (c *cmdStorageBucketEdit) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<pool> <bucket>"))
+	cmd.Use = cli.U("edit", cmdStorageBucketEditUsage...)
 	cmd.Short = i18n.G("Edit storage bucket configurations as YAML")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Edit storage bucket configurations as YAML`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Edit storage bucket configurations as YAML`))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus storage bucket edit [<remote>:]<pool> <bucket> < bucket.yaml
     Update a storage bucket using the content of bucket.yaml.`))
 
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
 
 	return cmd
 }
@@ -296,38 +266,23 @@ func (c *cmdStorageBucketEdit) helpTemplate() string {
 ### name: bucket1
 ### used_by: []
 ### config:
-###   size: "61203283968"`)
+###   size: "61203283968"`,
+	)
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketEdit) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
 
 	// If stdin isn't a terminal, read text from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin)
 		if err != nil {
 			return err
 		}
@@ -336,32 +291,32 @@ func (c *cmdStorageBucketEdit) Run(cmd *cobra.Command, args []string) error {
 		// contents of the StorageBucketPut fields when updating.
 		// The other fields are silently discarded.
 		newdata := api.StorageBucketPut{}
-		err = yaml.Unmarshal(contents, &newdata)
-		if err != nil {
+		err = loader.Load(&newdata)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
-		return client.UpdateStoragePoolBucket(resource.name, args[1], newdata, "")
+		return d.UpdateStoragePoolBucket(poolName, bucketName, newdata, "")
 	}
 
 	// If a target was specified, edit the bucket on the given member.
 	if c.storageBucket.flagTarget != "" {
-		client = client.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
 	// Get the current config.
-	bucket, etag, err := client.GetStoragePoolBucket(resource.name, args[1])
+	bucket, etag, err := d.GetStoragePoolBucket(poolName, bucketName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&bucket)
+	data, err := yaml.Dump(&bucket, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	// Spawn the editor.
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
@@ -369,9 +324,9 @@ func (c *cmdStorageBucketEdit) Run(cmd *cobra.Command, args []string) error {
 	for {
 		// Parse the text received from the editor
 		newdata := api.StorageBucket{}
-		err = yaml.Unmarshal(content, &newdata)
+		err = yaml.Load(content, &newdata)
 		if err == nil {
-			err = client.UpdateStoragePoolBucket(resource.name, args[1], newdata.Writable(), etag)
+			err = d.UpdateStoragePoolBucket(poolName, bucketName, newdata.Writable(), etag)
 		}
 
 		// Respawn the editor
@@ -384,7 +339,7 @@ func (c *cmdStorageBucketEdit) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -406,67 +361,53 @@ type cmdStorageBucketGet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketGet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("get", i18n.G("[<remote>:]<pool> <bucket> <key>"))
-	cmd.Short = i18n.G("Get values for storage bucket configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Get values for storage bucket configuration keys`))
+var cmdStorageBucketGetUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.Key}
 
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Get the key as a storage bucket property"))
-	cmd.RunE = c.Run
+func (c *cmdStorageBucketGet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("get", cmdStorageBucketGetUsage...)
+	cmd.Short = i18n.G("Get values for storage bucket configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Get values for storage bucket configuration keys`))
+
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Get the key as a storage bucket property"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketGet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketGet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketGetUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	key := parsed[2].String
 
 	// If a target was specified, use the bucket on the given member.
 	if c.storageBucket.flagTarget != "" {
-		client = client.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
 	// Get the storage bucket entry.
-	resp, _, err := client.GetStoragePoolBucket(resource.name, args[1])
+	resp, _, err := d.GetStoragePoolBucket(poolName, bucketName)
 	if err != nil {
 		return err
 	}
 
 	if c.flagIsProperty {
 		w := resp.Writable()
-		res, err := getFieldByJSONTag(&w, args[2])
+		res, err := getFieldByJSONTag(&w, key)
 		if err != nil {
-			return fmt.Errorf(i18n.G("The property %q does not exist on the storage bucket %q: %v"), args[2], resource.name, err)
+			return fmt.Errorf(i18n.G("The property %q does not exist on the storage bucket %q: %v"), key, bucketName, err)
 		}
 
 		fmt.Printf("%v\n", res)
 	} else {
-		v, ok := resp.Config[args[2]]
+		v, ok := resp.Config[key]
 		if ok {
 			fmt.Println(v)
 		}
@@ -479,95 +420,31 @@ func (c *cmdStorageBucketGet) Run(cmd *cobra.Command, args []string) error {
 type cmdStorageBucketList struct {
 	global        *cmdGlobal
 	storageBucket *cmdStorageBucket
+	lister        *listable[api.StorageBucket]
 
-	flagFormat      string
 	flagAllProjects bool
-	flagColumns     string
 }
 
-type storageBucketColumn struct {
-	Name string
-	Data func(api.StorageBucket) string
-}
+var cmdStorageBucketListUsage = u.Usage{u.Pool.Remote(), u.Filter.List(0)}
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketList) Command() *cobra.Command {
+func (c *cmdStorageBucketList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]<pool>"))
+	cmd.Use = cli.U("list", cmdStorageBucketListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List storage buckets")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List storage buckets"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllProjects, "all-projects", i18n.G("Display storage pool buckets from all projects"))
 
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List storage buckets
+	c.lister.init(cmd, "nd", map[rune]listColumn[api.StorageBucket]{
+		'e': {i18n.G("PROJECT"), i18n.G("Project"), c.projectColumnData},
+		'n': {i18n.G("NAME"), i18n.G("Name"), c.nameColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+		'L': {i18n.G("LOCATION"), i18n.G("Location (cluster member)"), c.locationColumnData},
+	}, projectToggle, locationToggle)
 
-Default column layout: ndL
-
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which network zone attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  e - Project name
-  n - Name
-  d - Description
-  L - Location of the storage bucket (e.g. its cluster member)`))
-
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("Display storage pool buckets from all projects"))
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultStorageBucketColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
-}
-
-const defaultStorageBucketColumns = "nd" // codespell:ignore nd
-
-func (c *cmdStorageBucketList) parseColumns(clustered bool) ([]storageBucketColumn, error) {
-	columnsShorthandMap := map[rune]storageBucketColumn{
-		'e': {i18n.G("PROJECT"), c.projectColumnData},
-		'n': {i18n.G("NAME"), c.nameColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-		'L': {i18n.G("LOCATION"), c.locationColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []storageBucketColumn{}
-
-	if c.flagColumns == defaultStorageBucketColumns && clustered {
-		columnList = append(columnList, "L")
-	}
-
-	if c.flagColumns == defaultStorageBucketColumns && c.flagAllProjects {
-		columnList = append([]string{"e"}, columnList...)
-	}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdStorageBucketList) nameColumnData(bucket api.StorageBucket) string {
@@ -586,75 +463,44 @@ func (c *cmdStorageBucketList) projectColumnData(bucket api.StorageBucket) strin
 	return bucket.Project
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	filters := prepareStorageBucketFilters(parsed[1].StringList)
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
+	if c.global.flagProject != "" && c.flagAllProjects {
+		return errors.New(i18n.G("Can't specify --project with --all-projects"))
 	}
 
-	client := resource.server
-
-	// Process the filters
-	filters := []string{}
-	if len(args) > 1 {
-		filters = append(filters, args[1:]...)
+	err = c.lister.toggle(projectToggle, c.flagAllProjects)
+	if err != nil {
+		return err
 	}
 
-	filters = prepareStorageBucketFilters(filters)
+	err = c.lister.toggle(locationToggle, d.IsClustered())
+	if err != nil {
+		return err
+	}
 
 	var buckets []api.StorageBucket
 	if c.flagAllProjects {
-		buckets, err = client.GetStoragePoolBucketsWithFilterAllProjects(resource.name, filters)
+		buckets, err = d.GetStoragePoolBucketsWithFilterAllProjects(poolName, filters)
 		if err != nil {
 			return err
 		}
 	} else {
-		buckets, err = client.GetStoragePoolBucketsWithFilter(resource.name, filters)
+		buckets, err = d.GetStoragePoolBucketsWithFilter(poolName, filters)
 		if err != nil {
 			return err
 		}
 	}
 
-	clustered := resource.server.IsClustered()
-
-	// Parse column flags.
-	columns, err := c.parseColumns(clustered)
-	if err != nil {
-		return err
-	}
-
-	data := make([][]string, 0, len(buckets))
-	for _, bucket := range buckets {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(bucket))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, buckets)
+	return c.lister.run(buckets)
 }
 
 // Set.
@@ -666,20 +512,17 @@ type cmdStorageBucketSet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketSet) Command() *cobra.Command {
+var cmdStorageBucketSetUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.LegacyKV.List(1)}
+
+func (c *cmdStorageBucketSet) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("set", i18n.G("[<remote>:]<pool> <bucket> <key>=<value>..."))
+	cmd.Use = cli.U("set", cmdStorageBucketSetUsage...)
 	cmd.Short = i18n.G("Set storage bucket configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Set storage bucket configuration keys
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Set storage bucket configuration keys"))
 
-For backward compatibility, a single configuration key may still be set with:
-    incus storage bucket set [<remote>:]<pool> <bucket> <key> <value>`))
-
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Set the key as a storage bucket property"))
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Set the key as a storage bucket property"))
+	cmd.RunE = c.run
 
 	return cmd
 }
@@ -708,45 +551,23 @@ func prepareStorageBucketFilters(filters []string) []string {
 	return formatedFilters
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketSet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
-	if err != nil {
-		return err
-	}
-
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	client := resource.server
-
-	// Get the values.
-	keys, err := getConfig(args[2:]...)
+// set runs the post-parsing command logic.
+func (c *cmdStorageBucketSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	keys, err := kvToMap(parsed[2])
 	if err != nil {
 		return err
 	}
 
 	// If a target was specified, use the bucket on the given member.
 	if c.storageBucket.flagTarget != "" {
-		client = client.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
 	// Get the storage bucket entry.
-	bucket, etag, err := client.GetStoragePoolBucket(resource.name, args[1])
+	bucket, etag, err := d.GetStoragePoolBucket(poolName, bucketName)
 	if err != nil {
 		return err
 	}
@@ -770,12 +591,21 @@ func (c *cmdStorageBucketSet) Run(cmd *cobra.Command, args []string) error {
 		maps.Copy(writable.Config, keys)
 	}
 
-	err = client.UpdateStoragePoolBucket(resource.name, args[1], writable, etag)
+	err = d.UpdateStoragePoolBucket(poolName, bucketName, writable, etag)
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func (c *cmdStorageBucketSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketSetUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
 }
 
 // Show.
@@ -784,59 +614,45 @@ type cmdStorageBucketShow struct {
 	storageBucket *cmdStorageBucket
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketShow) Command() *cobra.Command {
+var cmdStorageBucketShowUsage = u.Usage{u.Pool.Remote(), u.Bucket}
+
+func (c *cmdStorageBucketShow) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<pool> <bucket>"))
+	cmd.Use = cli.U("show", cmdStorageBucketShowUsage...)
 	cmd.Short = i18n.G("Show storage bucket configurations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Show storage bucket configurations`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Show storage bucket configurations`))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus storage bucket show default data
-    Will show the properties of a bucket called "data" in the "default" pool.`))
+    Will show the properties of a bucket called "data" in the "default" pool.`,
+	))
 
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
 
 	// If a target member was specified, get the bucket with the matching name on that member, if any.
 	if c.storageBucket.flagTarget != "" {
-		client = client.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
-	bucket, _, err := client.GetStoragePoolBucket(resource.name, args[1])
+	bucket, _, err := d.GetStoragePoolBucket(poolName, bucketName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&bucket)
+	data, err := yaml.Dump(&bucket, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -855,32 +671,29 @@ type cmdStorageBucketUnset struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketUnset) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("unset", i18n.G("[<remote>:]<pool> <bucket> <key>"))
-	cmd.Short = i18n.G("Unset storage bucket configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Unset storage bucket configuration keys`))
+var cmdStorageBucketUnsetUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.Key.List(1)}
 
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Unset the key as a storage bucket property"))
-	cmd.RunE = c.Run
+func (c *cmdStorageBucketUnset) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("unset", cmdStorageBucketUnsetUsage...)
+	cmd.Short = i18n.G("Unset storage bucket configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Unset storage bucket configuration keys`))
+
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Unset the keys as storage bucket properties"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketUnset) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
+func (c *cmdStorageBucketUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketUnsetUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
 	c.storageBucketSet.flagIsProperty = c.flagIsProperty
-
-	args = append(args, "")
-	return c.storageBucketSet.Run(cmd, args)
+	return unsetKey(c.storageBucketSet, cmd, parsed)
 }
 
 // Key commands.
@@ -891,32 +704,31 @@ type cmdStorageBucketKey struct {
 	flagTarget string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketKey) Command() *cobra.Command {
+func (c *cmdStorageBucketKey) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("key")
+	cmd.Use = cli.U("key")
 	cmd.Short = i18n.G("Manage storage bucket keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Manage storage bucket keys.`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage storage bucket keys.`))
 
 	// Create.
 	storageBucketKeyCreateCmd := cmdStorageBucketKeyCreate{global: c.global, storageBucketKey: c}
-	cmd.AddCommand(storageBucketKeyCreateCmd.Command())
+	cmd.AddCommand(storageBucketKeyCreateCmd.command())
 
 	// Delete.
 	storageBucketKeyDeleteCmd := cmdStorageBucketKeyDelete{global: c.global, storageBucketKey: c}
-	cmd.AddCommand(storageBucketKeyDeleteCmd.Command())
+	cmd.AddCommand(storageBucketKeyDeleteCmd.command())
 
 	// Edit.
 	storageBucketKeyEditCmd := cmdStorageBucketKeyEdit{global: c.global, storageBucketKey: c}
-	cmd.AddCommand(storageBucketKeyEditCmd.Command())
+	cmd.AddCommand(storageBucketKeyEditCmd.command())
 
 	// List.
-	storageBucketKeyListCmd := cmdStorageBucketKeyList{global: c.global, storageBucketKey: c}
-	cmd.AddCommand(storageBucketKeyListCmd.Command())
+	storageBucketKeyListCmd := cmdStorageBucketKeyList{global: c.global, storageBucketKey: c, lister: &listable[api.StorageBucketKey]{global: c.global}}
+	cmd.AddCommand(storageBucketKeyListCmd.command())
 
 	// Show.
 	storageBucketKeyShowCmd := cmdStorageBucketKeyShow{global: c.global, storageBucketKey: c}
-	cmd.AddCommand(storageBucketKeyShowCmd.Command())
+	cmd.AddCommand(storageBucketKeyShowCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -928,82 +740,28 @@ func (c *cmdStorageBucketKey) Command() *cobra.Command {
 type cmdStorageBucketKeyList struct {
 	global           *cmdGlobal
 	storageBucketKey *cmdStorageBucketKey
-	flagFormat       string
-	flagColumns      string
+	lister           *listable[api.StorageBucketKey]
 }
 
-type storageBucketKeyListColumns struct {
-	Name string
-	Data func(api.StorageBucketKey) string
-}
+var cmdStorageBucketKeyListUsage = u.Usage{u.Pool.Remote(), u.Bucket}
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketKeyList) Command() *cobra.Command {
+func (c *cmdStorageBucketKeyList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]<pool> <bucket>"))
+	cmd.Use = cli.U("list", cmdStorageBucketKeyListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List storage bucket keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List storage bucket keys"))
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucketKey.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List storage bucket keys
+	c.lister.init(cmd, "ndr", map[rune]listColumn[api.StorageBucketKey]{
+		'n': {i18n.G("NAME"), i18n.G("Name"), c.nameColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+		'r': {i18n.G("ROLE"), i18n.G("Role"), c.roleColumnData},
+	})
 
-Default column layout: ndr
-
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which network zone attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  n - Name
-  d - Description
-  r - Role`))
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().StringVar(&c.storageBucketKey.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultStorageBucketKeyColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
-}
-
-const defaultStorageBucketKeyColumns = "ndr"
-
-func (c *cmdStorageBucketKeyList) parseColumns() ([]storageBucketKeyListColumns, error) {
-	columnsShorthandMap := map[rune]storageBucketKeyListColumns{
-		'n': {i18n.G("NAME"), c.nameColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-		'r': {i18n.G("ROLE"), c.roleColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []storageBucketKeyListColumns{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdStorageBucketKeyList) nameColumnData(buckKey api.StorageBucketKey) string {
@@ -1018,66 +776,27 @@ func (c *cmdStorageBucketKeyList) roleColumnData(buckKey api.StorageBucketKey) s
 	return buckKey.Role
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketKeyList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketKeyList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketKeyListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
 
 	// If a target member was specified, get the bucket with the matching name on that member, if any.
 	if c.storageBucketKey.flagTarget != "" {
-		client = client.UseTarget(c.storageBucketKey.flagTarget)
+		d = d.UseTarget(c.storageBucketKey.flagTarget)
 	}
 
-	bucketKeys, err := client.GetStoragePoolBucketKeys(resource.name, args[1])
+	bucketKeys, err := d.GetStoragePoolBucketKeys(poolName, bucketName)
 	if err != nil {
 		return err
 	}
 
-	// Parse column flags.
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
-	}
-
-	data := make([][]string, 0, len(bucketKeys))
-	for _, bucketKey := range bucketKeys {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(bucketKey))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, bucketKeys)
+	return c.lister.run(bucketKeys)
 }
 
 // Create Key.
@@ -1090,81 +809,63 @@ type cmdStorageBucketKeyCreate struct {
 	flagDescription  string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketKeyCreate) Command() *cobra.Command {
+var cmdStorageBucketKeyCreateUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.NewName(u.Key)}
+
+func (c *cmdStorageBucketKeyCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<pool> <bucket> <key>"))
+	cmd.Use = cli.U("create", cmdStorageBucketKeyCreateUsage...)
 	cmd.Aliases = []string{"add"}
 	cmd.Short = i18n.G("Create key for a storage bucket")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Create key for a storage bucket"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Create key for a storage bucket"))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus storage bucket key create p1 b01 k1
 	Create a key called k1 for the bucket b01 in the pool p1.
 
 incus storage bucket key create p1 b01 k1 < config.yaml
 	Create a key called k1 for the bucket b01 in the pool p1 using the content of config.yaml.`))
 
-	cmd.RunE = c.RunAdd
+	cmd.RunE = c.runAdd
 
-	cmd.Flags().StringVar(&c.storageBucketKey.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagRole, "role", "read-only", i18n.G("Role (admin or read-only)")+"``")
-	cmd.Flags().StringVar(&c.flagAccessKey, "access-key", "", i18n.G("Access key (auto-generated if empty)")+"``")
-	cmd.Flags().StringVar(&c.flagSecretKey, "secret-key", "", i18n.G("Secret key (auto-generated if empty)")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Key description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucketKey.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagRole, "role", "read-only", "", i18n.G("Role (admin or read-only)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagAccessKey, "access-key", "", "", i18n.G("Access key (auto-generated if empty)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagSecretKey, "secret-key", "", "", i18n.G("Secret key (auto-generated if empty)"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Key description"))
 
 	return cmd
 }
 
-// RunAdd runs the actual command logic.
-func (c *cmdStorageBucketKeyCreate) RunAdd(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketKeyCreate) runAdd(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketKeyCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	if args[2] == "" {
-		return errors.New(i18n.G("Missing key name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	keyName := parsed[2].String
 
 	// If a target member was specified, get the bucket with the matching name on that member, if any.
 	if c.storageBucketKey.flagTarget != "" {
-		client = client.UseTarget(c.storageBucketKey.flagTarget)
+		d = d.UseTarget(c.storageBucketKey.flagTarget)
 	}
 
 	// If stdin isn't a terminal, read yaml from it.
 	var bucketKeyPut api.StorageBucketKeyPut
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
 
-		err = yaml.UnmarshalStrict(contents, &bucketKeyPut)
-		if err != nil {
+		err = loader.Load(&bucketKeyPut)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
 
 	req := api.StorageBucketKeysPost{
-		Name:                args[2],
+		Name:                keyName,
 		StorageBucketKeyPut: bucketKeyPut,
 	}
 
@@ -1184,7 +885,7 @@ func (c *cmdStorageBucketKeyCreate) RunAdd(cmd *cobra.Command, args []string) er
 		req.Description = c.flagDescription
 	}
 
-	key, err := client.CreateStoragePoolBucketKey(resource.name, args[1], req)
+	key, err := d.CreateStoragePoolBucketKey(poolName, bucketName, req)
 	if err != nil {
 		return err
 	}
@@ -1204,62 +905,44 @@ type cmdStorageBucketKeyDelete struct {
 	storageBucketKey *cmdStorageBucketKey
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketKeyDelete) Command() *cobra.Command {
+var cmdStorageBucketKeyDeleteUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.Key}
+
+func (c *cmdStorageBucketKeyDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<pool> <bucket> <key>"))
+	cmd.Use = cli.U("delete", cmdStorageBucketKeyDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete key from a storage bucket")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Delete key from a storage bucket"))
-	cmd.RunE = c.RunRemove
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Delete key from a storage bucket"))
+	cmd.RunE = c.runRemove
 
-	cmd.Flags().StringVar(&c.storageBucketKey.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucketKey.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	return cmd
 }
 
-// RunRemove runs the actual command logic.
-func (c *cmdStorageBucketKeyDelete) RunRemove(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketKeyDelete) runRemove(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketKeyDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	if args[2] == "" {
-		return errors.New(i18n.G("Missing key name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	keyName := parsed[2].String
 
 	// If a target member was specified, get the bucket with the matching name on that member, if any.
 	if c.storageBucketKey.flagTarget != "" {
-		client = client.UseTarget(c.storageBucketKey.flagTarget)
+		d = d.UseTarget(c.storageBucketKey.flagTarget)
 	}
 
-	err = client.DeleteStoragePoolBucketKey(resource.name, args[1], args[2])
+	err = d.DeleteStoragePoolBucketKey(poolName, bucketName, keyName)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Storage bucket key %q removed")+"\n", args[2])
+		fmt.Printf(i18n.G("Storage bucket key %q removed")+"\n", keyName)
 	}
 
 	return nil
@@ -1271,17 +954,18 @@ type cmdStorageBucketKeyEdit struct {
 	storageBucketKey *cmdStorageBucketKey
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketKeyEdit) Command() *cobra.Command {
+var cmdStorageBucketKeyEditUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.Key}
+
+func (c *cmdStorageBucketKeyEdit) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<pool> <bucket> <key>"))
+	cmd.Use = cli.U("edit", cmdStorageBucketKeyEditUsage...)
 	cmd.Short = i18n.G("Edit storage bucket key as YAML")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Edit storage bucket key as YAML`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Edit storage bucket key as YAML`))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus storage bucket edit [<remote>:]<pool> <bucket> <key> < key.yaml
     Update a storage bucket key using the content of key.yaml.`))
 
-	cmd.Flags().StringVar(&c.storageBucketKey.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucketKey.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
 
 	return cmd
 }
@@ -1296,42 +980,24 @@ func (c *cmdStorageBucketKeyEdit) helpTemplate() string {
 ### name: bucket1
 ### used_by: []
 ### config:
-###   size: "61203283968"`)
+###   size: "61203283968"`,
+	)
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketKeyEdit) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketKeyEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketKeyEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	if args[2] == "" {
-		return errors.New(i18n.G("Missing key name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	keyName := parsed[2].String
 
 	// If stdin isn't a terminal, read text from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin)
 		if err != nil {
 			return err
 		}
@@ -1340,32 +1006,32 @@ func (c *cmdStorageBucketKeyEdit) Run(cmd *cobra.Command, args []string) error {
 		// contents of the StorageBucketPut fields when updating.
 		// The other fields are silently discarded.
 		newdata := api.StorageBucketKeyPut{}
-		err = yaml.Unmarshal(contents, &newdata)
-		if err != nil {
+		err = loader.Load(&newdata)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
-		return client.UpdateStoragePoolBucketKey(resource.name, args[1], args[2], newdata, "")
+		return d.UpdateStoragePoolBucketKey(poolName, bucketName, keyName, newdata, "")
 	}
 
 	// If a target was specified, edit the bucket on the given member.
 	if c.storageBucketKey.flagTarget != "" {
-		client = client.UseTarget(c.storageBucketKey.flagTarget)
+		d = d.UseTarget(c.storageBucketKey.flagTarget)
 	}
 
 	// Get the current config.
-	bucket, etag, err := client.GetStoragePoolBucketKey(resource.name, args[1], args[2])
+	bucket, etag, err := d.GetStoragePoolBucketKey(poolName, bucketName, keyName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&bucket)
+	data, err := yaml.Dump(&bucket, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	// Spawn the editor.
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
@@ -1373,9 +1039,9 @@ func (c *cmdStorageBucketKeyEdit) Run(cmd *cobra.Command, args []string) error {
 	for {
 		// Parse the text received from the editor
 		newdata := api.StorageBucketKey{}
-		err = yaml.Unmarshal(content, &newdata)
+		err = yaml.Load(content, &newdata)
 		if err == nil {
-			err = client.UpdateStoragePoolBucketKey(resource.name, args[1], args[2], newdata.Writable(), etag)
+			err = d.UpdateStoragePoolBucketKey(poolName, bucketName, keyName, newdata.Writable(), etag)
 		}
 
 		// Respawn the editor
@@ -1388,7 +1054,7 @@ func (c *cmdStorageBucketKeyEdit) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -1408,63 +1074,46 @@ type cmdStorageBucketKeyShow struct {
 	storageBucketKey *cmdStorageBucketKey
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdStorageBucketKeyShow) Command() *cobra.Command {
+var cmdStorageBucketKeyShowUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.Key}
+
+func (c *cmdStorageBucketKeyShow) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<pool> <bucket> <key>"))
+	cmd.Use = cli.U("show", cmdStorageBucketKeyShowUsage...)
 	cmd.Short = i18n.G("Show storage bucket key configurations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Show storage bucket key configurations`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Show storage bucket key configurations`))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus storage bucket key show default data foo
-    Will show the properties of a bucket key called "foo" for a bucket called "data" in the "default" pool.`))
+    Will show the properties of a bucket key called "foo" for a bucket called "data" in the "default" pool.`,
+	))
 
-	cmd.Flags().StringVar(&c.storageBucketKey.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucketKey.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketKeyShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketKeyShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketKeyShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	if args[2] == "" {
-		return errors.New(i18n.G("Missing key name"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	keyName := parsed[2].String
 
 	// If a target member was specified, get the bucket with the matching name on that member, if any.
 	if c.storageBucketKey.flagTarget != "" {
-		client = client.UseTarget(c.storageBucketKey.flagTarget)
+		d = d.UseTarget(c.storageBucketKey.flagTarget)
 	}
 
-	bucket, _, err := client.GetStoragePoolBucketKey(resource.name, args[1], args[2])
+	bucket, _, err := d.GetStoragePoolBucketKey(poolName, bucketName, keyName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&bucket)
+	data, err := yaml.Dump(&bucket, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -1479,56 +1128,55 @@ type cmdStorageBucketExport struct {
 	storageBucket *cmdStorageBucket
 
 	flagCompressionAlgorithm string
+	flagForce                bool
 }
 
-// Command generates the command definition.
-func (c *cmdStorageBucketExport) Command() *cobra.Command {
+var cmdStorageBucketExportUsage = u.Usage{u.Pool.Remote(), u.Bucket, u.Target(u.File).Optional()}
+
+func (c *cmdStorageBucketExport) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("export", i18n.G("[<remote>:]<pool> <bucket> [<path>]"))
+	cmd.Use = cli.U("export", cmdStorageBucketExportUsage...)
 	cmd.Short = i18n.G("Export storage bucket")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Export storage buckets as tarball.`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Export storage buckets as tarball.`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus storage bucket export default b1
-    Download a backup tarball of the b1 storage bucket from the default pool.`))
+    Download a backup tarball of the b1 storage bucket from the default pool.`,
+	))
 
-	cmd.Flags().StringVar(&c.flagCompressionAlgorithm, "compression", "", i18n.G("Define a compression algorithm: for backup or none")+"``")
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.flagCompressionAlgorithm, "compression", "", "", i18n.G("Define a compression algorithm: for backup or none"))
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("Force overwriting existing backup file"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketExport) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdStorageBucketExport) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketExportUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	pool := resources[0]
-	if pool.name == "" {
-		return errors.New(i18n.G("Missing pool name"))
-	}
-
-	bucketName := args[1]
-	if bucketName == "" {
-		return errors.New(i18n.G("Missing bucket name"))
-	}
-
-	s := pool.server
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	bucketName := parsed[1].String
+	hasTarget := !parsed[2].Skipped
+	targetName := parsed[2].Get(randName(".incus-", 8, ".backup"))
 
 	// If a target was specified, use the bucket on the given member.
 	if c.storageBucket.flagTarget != "" {
-		s = s.UseTarget(c.storageBucket.flagTarget)
+		d = d.UseTarget(c.storageBucket.flagTarget)
+	}
+
+	if isStdout(targetName) {
+		// If outputting to stdout, quiesce the output.
+		c.global.flagQuiet = true
+	} else if hasTarget && !c.flagForce && util.PathExists(targetName) {
+		// Check if the target path already exists.
+		return fmt.Errorf(i18n.G("Target path %q already exists"), targetName)
 	}
 
 	req := api.StorageBucketBackupsPost{
@@ -1537,73 +1185,84 @@ func (c *cmdStorageBucketExport) Run(cmd *cobra.Command, args []string) error {
 		CompressionAlgorithm: c.flagCompressionAlgorithm,
 	}
 
-	op, err := s.CreateStoragePoolBucketBackup(pool.name, bucketName, req)
-	if err != nil {
-		return fmt.Errorf(i18n.G("Failed to create backup: %v"), err)
-	}
+	var getter func(backupReq *incus.BackupFileRequest) error
 
-	// Watch the background operation
-	progress := cli.ProgressRenderer{
-		Format: i18n.G("Backing up storage bucket: %s"),
-		Quiet:  c.global.flagQuiet,
-	}
-
-	_, err = op.AddHandler(progress.UpdateOp)
-	if err != nil {
-		progress.Done("")
-		return err
-	}
-
-	// Wait until backup is done
-	err = cli.CancelableWait(op, &progress)
-	if err != nil {
-		progress.Done("")
-		return err
-	}
-
-	progress.Done("")
-
-	err = op.Wait()
-	if err != nil {
-		return err
-	}
-
-	// Get name of backup
-	utStr := op.Get().Resources["backups"][0]
-	u, err := url.Parse(utStr)
-	if err != nil {
-		return fmt.Errorf(i18n.G("Invalid URL %q: %w"), utStr, err)
-	}
-
-	backupName, err := url.PathUnescape(path.Base(u.EscapedPath()))
-	if err != nil {
-		return fmt.Errorf(i18n.G("Invalid backup name segment in path %q: %w"), u.EscapedPath(), err)
-	}
-
-	defer func() {
-		// Delete backup after we're done
-		op, err := s.DeleteStoragePoolBucketBackup(pool.name, bucketName, backupName)
-		if err == nil {
-			_ = op.Wait()
+	if d.HasExtension("direct_backup") {
+		getter = func(backupReq *incus.BackupFileRequest) error {
+			return d.CreateStoragePoolBucketBackupStream(poolName, bucketName, req, backupReq)
 		}
-	}()
-
-	var targetName string
-	if len(args) > 2 {
-		targetName = args[2]
 	} else {
-		targetName = "backup.tar.gz"
+		op, err := d.CreateStoragePoolBucketBackup(poolName, bucketName, req)
+		if err != nil {
+			return fmt.Errorf(i18n.G("Failed to create backup: %v"), err)
+		}
+
+		// Watch the background operation.
+		progress := cli.ProgressRenderer{
+			Format: i18n.G("Backing up storage bucket: %s"),
+			Quiet:  c.global.flagQuiet,
+		}
+
+		_, err = op.AddHandler(progress.UpdateOp)
+		if err != nil {
+			progress.Done("")
+			return err
+		}
+
+		// Wait until backup is done.
+		err = cli.CancelableWait(op, &progress)
+		if err != nil {
+			progress.Done("")
+			return err
+		}
+
+		progress.Done("")
+
+		err = op.Wait()
+		if err != nil {
+			return err
+		}
+
+		// Get name of backup.
+		utStr := op.Get().Resources["backups"][0]
+		uri, err := url.Parse(utStr)
+		if err != nil {
+			return fmt.Errorf(i18n.G("Invalid URL %q: %w"), utStr, err)
+		}
+
+		backupName, err := url.PathUnescape(path.Base(uri.EscapedPath()))
+		if err != nil {
+			return fmt.Errorf(i18n.G("Invalid backup name segment in path %q: %w"), uri.EscapedPath(), err)
+		}
+
+		defer func() {
+			// Delete backup after we're done.
+			op, err := d.DeleteStoragePoolBucketBackup(poolName, bucketName, backupName)
+			if err == nil {
+				_ = op.Wait()
+			}
+		}()
+
+		getter = func(backupReq *incus.BackupFileRequest) error {
+			_, err := d.GetStoragePoolBucketBackupFile(poolName, bucketName, backupName, backupReq)
+			return err
+		}
 	}
 
-	target, err := os.Create(targetName)
-	if err != nil {
-		return err
+	var target *os.File
+	if isStdout(targetName) {
+		target = os.Stdout
+	} else {
+		target, err = os.Create(targetName)
+		if err != nil {
+			return err
+		}
+
+		defer logger.WarnOnErrorExcept(target.Close, []error{os.ErrClosed}, "Failed to close target file")
 	}
 
-	defer func() { _ = target.Close() }()
-
-	// Prepare the download request
-	progress = cli.ProgressRenderer{
+	// Prepare the download request.
+	progress := cli.ProgressRenderer{
 		Format: i18n.G("Exporting backup of storage bucket: %s"),
 		Quiet:  c.global.flagForceLocal,
 	}
@@ -1613,12 +1272,35 @@ func (c *cmdStorageBucketExport) Run(cmd *cobra.Command, args []string) error {
 		ProgressHandler: progress.UpdateProgress,
 	}
 
-	// Export tarball
-	_, err = s.GetStoragePoolBucketBackupFile(pool.name, bucketName, backupName, &backupFileRequest)
+	// Export tarball.
+	err = getter(&backupFileRequest)
 	if err != nil {
 		_ = os.Remove(targetName)
 		progress.Done("")
 		return fmt.Errorf(i18n.G("Failed to fetch storage bucket backup: %w"), err)
+	}
+
+	// Detect backup file type and rename file accordingly.
+	if !hasTarget {
+		_, err := target.Seek(0, io.SeekStart)
+		if err != nil {
+			return err
+		}
+
+		_, ext, _, err := archive.DetectCompressionFile(target)
+		if err != nil {
+			return err
+		}
+
+		err = os.Rename(targetName, bucketName+ext)
+		if err != nil {
+			return fmt.Errorf(i18n.G("Failed to rename export file: %w"), err)
+		}
+	}
+
+	err = target.Close()
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed to close export file: %w"), err)
 	}
 
 	progress.Done(i18n.G("Backup exported successfully!"))
@@ -1632,63 +1314,59 @@ type cmdStorageBucketImport struct {
 	storageBucket *cmdStorageBucket
 }
 
-// Command generates the command definition.
-func (c *cmdStorageBucketImport) Command() *cobra.Command {
+var cmdStorageBucketImportUsage = u.Usage{u.Pool.Remote(), u.BackupFile, u.Bucket.Optional()}
+
+func (c *cmdStorageBucketImport) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("import", i18n.G("[<remote>:]<pool> <backup file> [<bucket>]"))
+	cmd.Use = cli.U("import", cmdStorageBucketImportUsage...)
 	cmd.Short = i18n.G("Import storage bucket")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Import backups of storage buckets.`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Import backups of storage buckets.`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus storage bucket import default backup0.tar.gz
-		Create a new storage bucket using backup0.tar.gz as the source.`))
-	cmd.Flags().StringVar(&c.storageBucket.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.RunE = c.Run
+		Create a new storage bucket using backup0.tar.gz as the source.`,
+	))
+	cli.AddStringFlag(cmd.Flags(), &c.storageBucket.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdStorageBucketImport) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 3)
-	if exit {
-		return err
-	}
-
-	// Connect to the daemon.
-	remote, pool, err := conf.ParseRemote(args[0])
+func (c *cmdStorageBucketImport) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageBucketImportUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	backupFile := parsed[1].String
+	bucketName := parsed[2].String
 
 	// Use the provided target.
 	if c.storageBucket.flagTarget != "" {
 		d = d.UseTarget(c.storageBucket.flagTarget)
 	}
 
-	file, err := os.Open(args[1])
-	if err != nil {
-		return err
-	}
+	var file *os.File
+	usePercentage := true
+	if isStdin(backupFile) {
+		file = os.Stdin
+		usePercentage = false
+	} else {
+		file, err = os.Open(backupFile)
+		if err != nil {
+			return err
+		}
 
-	defer func() { _ = file.Close() }()
+		// The HTTP transport closes the request body, so only warn on unexpected errors.
+		defer logger.WarnOnErrorExcept(file.Close, []error{os.ErrClosed}, "Failed to close file")
+	}
 
 	fstat, err := file.Stat()
 	if err != nil {
 		return err
-	}
-
-	bucketName := ""
-	if len(args) >= 3 {
-		bucketName = args[2]
 	}
 
 	progress := cli.ProgressRenderer{
@@ -1701,15 +1379,19 @@ func (c *cmdStorageBucketImport) Run(cmd *cobra.Command, args []string) error {
 			ReadCloser: file,
 			Tracker: &ioprogress.ProgressTracker{
 				Length: fstat.Size(),
-				Handler: func(percent int64, speed int64) {
-					progress.UpdateProgress(ioprogress.ProgressData{Text: fmt.Sprintf("%d%% (%s/s)", percent, units.GetByteSizeString(speed, 2))})
+				Handler: func(v int64, speed int64) {
+					if usePercentage {
+						progress.UpdateProgress(ioprogress.ProgressData{Text: fmt.Sprintf("%d%% (%s/s)", v, units.GetByteSizeString(speed, 2))})
+					} else {
+						progress.UpdateProgress(ioprogress.ProgressData{Text: fmt.Sprintf("%s (%s/s)", units.GetByteSizeString(v, 2), units.GetByteSizeString(speed, 2))})
+					}
 				},
 			},
 		},
 		Name: bucketName,
 	}
 
-	op, err := d.CreateStoragePoolBucketFromBackup(pool, createArgs)
+	op, err := d.CreateStoragePoolBucketFromBackup(poolName, createArgs)
 	if err != nil {
 		return err
 	}

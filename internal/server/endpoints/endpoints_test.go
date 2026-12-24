@@ -15,13 +15,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/server/endpoints"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/shared/api"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/tls/tlstest"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/endpoints"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/api"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/tls/tlstest"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Return a new unstarted Endpoints instance, a Config with stub rest/devIncus
@@ -42,10 +43,10 @@ func newEndpoints(t *testing.T) (*endpoints.Endpoints, *endpoints.Config, func()
 		VsockServer:    newServer(),
 	}
 
-	endpoints := endpoints.Unstarted()
+	eps := endpoints.Unstarted()
 
 	cleanup := func() {
-		assert.NoError(t, endpoints.Down())
+		assert.NoError(t, eps.Down())
 
 		// We need to kick the garbage collector because otherwise FDs
 		// will be left open and confuse the http.GetListeners() code
@@ -57,7 +58,7 @@ func newEndpoints(t *testing.T) (*endpoints.Endpoints, *endpoints.Config, func()
 		}
 	}
 
-	return endpoints, config, cleanup
+	return eps, config, cleanup
 }
 
 // Perform an HTTP GET "/" over the unix socket at the given path.
@@ -93,10 +94,14 @@ func newServer() *http.Server {
 
 // Set the environment-variable for socket-based activation using the given
 // file.
-func setupSocketBasedActivation(endpoints *endpoints.Endpoints, file *os.File) {
+func setupSocketBasedActivation(t *testing.T, eps *endpoints.Endpoints, file *os.File) {
+	// Hand over a copy of the descriptor as the endpoints take ownership of it.
+	fd, err := unix.Dup(int(file.Fd()))
+	require.NoError(t, err)
+
 	_ = os.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
 	_ = os.Setenv("LISTEN_FDS", "1")
-	endpoints.SystemdListenFDsStart(int(file.Fd()))
+	eps.SystemdListenFDsStart(fd)
 }
 
 // Assert that there are no socket-based activation variables in the

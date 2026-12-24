@@ -8,15 +8,18 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/termios"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 // cmdNetworkAddressSet represents the global network address set command.
@@ -24,52 +27,51 @@ type cmdNetworkAddressSet struct {
 	global *cmdGlobal
 }
 
-// Command initializes the base network address set command and its subcommands.
-func (c *cmdNetworkAddressSet) Command() *cobra.Command {
+func (c *cmdNetworkAddressSet) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("address-set")
+	cmd.Use = cli.U("address-set")
 	cmd.Short = i18n.G("Manage network address sets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Manage network address sets"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Manage network address sets"))
 
 	// List
-	networkAddressSetListCmd := cmdNetworkAddressSetList{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetListCmd.Command())
+	networkAddressSetListCmd := cmdNetworkAddressSetList{global: c.global, networkAddressSet: c, lister: &listable[api.NetworkAddressSet]{global: c.global}}
+	cmd.AddCommand(networkAddressSetListCmd.command())
 
 	// Show
 	networkAddressSetShowCmd := cmdNetworkAddressSetShow{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetShowCmd.Command())
+	cmd.AddCommand(networkAddressSetShowCmd.command())
 
 	// Create
 	networkAddressSetCreateCmd := cmdNetworkAddressSetCreate{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetCreateCmd.Command())
+	cmd.AddCommand(networkAddressSetCreateCmd.command())
 
 	// Set
 	networkAddressSetSetCmd := cmdNetworkAddressSetSet{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetSetCmd.Command())
+	cmd.AddCommand(networkAddressSetSetCmd.command())
 
 	// Unset
 	networkAddressSetUnsetCmd := cmdNetworkAddressSetUnset{global: c.global, networkAddressSet: c, networkAddressSetSet: &networkAddressSetSetCmd}
-	cmd.AddCommand(networkAddressSetUnsetCmd.Command())
+	cmd.AddCommand(networkAddressSetUnsetCmd.command())
 
 	// Edit
 	networkAddressSetEditCmd := cmdNetworkAddressSetEdit{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetEditCmd.Command())
+	cmd.AddCommand(networkAddressSetEditCmd.command())
 
 	// Rename
 	networkAddressSetRenameCmd := cmdNetworkAddressSetRename{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetRenameCmd.Command())
+	cmd.AddCommand(networkAddressSetRenameCmd.command())
 
 	// Delete
 	networkAddressSetDeleteCmd := cmdNetworkAddressSetDelete{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetDeleteCmd.Command())
+	cmd.AddCommand(networkAddressSetDeleteCmd.command())
 
 	// Add
 	networkAddressSetAddCmd := cmdNetworkAddressSetAdd{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetAddCmd.Command())
+	cmd.AddCommand(networkAddressSetAddCmd.command())
 
 	// Remove
 	networkAddressSetRemoveCmd := cmdNetworkAddressSetRemove{global: c.global, networkAddressSet: c}
-	cmd.AddCommand(networkAddressSetRemoveCmd.Command())
+	cmd.AddCommand(networkAddressSetRemoveCmd.command())
 
 	// Workaround for subcommand usage errors
 	cmd.Args = cobra.NoArgs
@@ -81,22 +83,30 @@ func (c *cmdNetworkAddressSet) Command() *cobra.Command {
 type cmdNetworkAddressSetList struct {
 	global            *cmdGlobal
 	networkAddressSet *cmdNetworkAddressSet
+	lister            *listable[api.NetworkAddressSet]
 
-	flagFormat      string
 	flagAllProjects bool
 }
 
-// Command initializes the list subcommand.
-func (c *cmdNetworkAddressSetList) Command() *cobra.Command {
+var cmdNetworkAddressSetListUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdNetworkAddressSetList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]"))
+	cmd.Use = cli.U("list", cmdNetworkAddressSetListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List available network address sets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("List available network address sets"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List available network address sets"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllProjects, "all-projects", i18n.G("List address sets across all projects"))
 
-	cmd.RunE = c.Run
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G("Format (csv|json|table|yaml|compact|markdown)")+"``")
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("List address sets across all projects"))
+	c.lister.init(cmd, "ndau", map[rune]listColumn[api.NetworkAddressSet]{
+		'n': {i18n.G("NAME"), i18n.G("Name"), func(v api.NetworkAddressSet) string { return v.Name }},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), func(v api.NetworkAddressSet) string { return v.Description }},
+		'a': {i18n.G("ADDRESSES"), i18n.G("Addresses"), func(v api.NetworkAddressSet) string { return strings.Join(v.Addresses, "\n") }},
+		'u': {i18n.G("USED BY"), i18n.G("Number of references"), func(v api.NetworkAddressSet) string { return strconv.Itoa(len(v.UsedBy)) }},
+		'e': {i18n.G("PROJECT"), i18n.G("Project"), func(v api.NetworkAddressSet) string { return v.Project }},
+	}, projectToggle)
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -109,70 +119,37 @@ func (c *cmdNetworkAddressSetList) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the list command logic.
-func (c *cmdNetworkAddressSetList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	remote := ""
-	if len(args) > 0 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdNetworkAddressSetList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+
+	if c.global.flagProject != "" && c.flagAllProjects {
+		return errors.New(i18n.G("Can't specify --project with --all-projects"))
+	}
+
+	err = c.lister.toggle(projectToggle, c.flagAllProjects)
+	if err != nil {
+		return err
+	}
 
 	var sets []api.NetworkAddressSet
 	if c.flagAllProjects {
-		sets, err = resource.server.GetNetworkAddressSetsAllProjects()
+		sets, err = d.GetNetworkAddressSetsAllProjects()
 		if err != nil {
 			return err
 		}
 	} else {
-		sets, err = resource.server.GetNetworkAddressSets()
+		sets, err = d.GetNetworkAddressSets()
 		if err != nil {
 			return err
 		}
 	}
-	data := [][]string{}
-	for _, as := range sets {
-		strUsedBy := fmt.Sprintf("%d", len(as.UsedBy))
-		details := []string{
-			as.Name,
-			as.Description,
-			strings.Join(as.Addresses, "\n"),
-			strUsedBy,
-		}
 
-		if c.flagAllProjects {
-			details = append([]string{as.Project}, details...)
-		}
-
-		data = append(data, details)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{
-		i18n.G("NAME"),
-		i18n.G("DESCRIPTION"),
-		i18n.G("ADDRESSES"),
-		i18n.G("USED BY"),
-	}
-
-	if c.flagAllProjects {
-		header = append([]string{i18n.G("PROJECT")}, header...)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, sets)
+	return c.lister.run(sets)
 }
 
 // cmdNetworkAddressSetShow defines the structure for showing a network address set.
@@ -181,13 +158,14 @@ type cmdNetworkAddressSetShow struct {
 	networkAddressSet *cmdNetworkAddressSet
 }
 
-// Command initializes the show subcommand.
-func (c *cmdNetworkAddressSetShow) Command() *cobra.Command {
+var cmdNetworkAddressSetShowUsage = u.Usage{u.AddressSet.Remote()}
+
+func (c *cmdNetworkAddressSetShow) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<address-set>"))
+	cmd.Use = cli.U("show", cmdNetworkAddressSetShowUsage...)
 	cmd.Short = i18n.G("Show network address set configuration")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Show network address set configuration"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Show network address set configuration"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -200,31 +178,23 @@ func (c *cmdNetworkAddressSetShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the show command logic.
-func (c *cmdNetworkAddressSetShow) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
-	}
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
 
-	addrSet, _, err := resource.server.GetNetworkAddressSet(resource.name)
+	addrSet, _, err := d.GetNetworkAddressSet(addressSetName)
 	if err != nil {
 		return err
 	}
 
 	sort.Strings(addrSet.UsedBy)
 
-	data, err := yaml.Marshal(&addrSet)
+	data, err := yaml.Dump(&addrSet, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -241,19 +211,21 @@ type cmdNetworkAddressSetCreate struct {
 	flagDescription string
 }
 
-// Command initializes the create subcommand.
-func (c *cmdNetworkAddressSetCreate) Command() *cobra.Command {
+var cmdNetworkAddressSetCreateUsage = u.Usage{u.NewName(u.AddressSet).Remote(), u.KV.List(0)}
+
+func (c *cmdNetworkAddressSetCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<address-set> [key=value...]"))
+	cmd.Use = cli.U("create", cmdNetworkAddressSetCreateUsage...)
 	cmd.Short = i18n.G("Create new network address sets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Create new network address sets"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Create new network address sets"))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus network address-set create as1
+    Create network address set as1
 
 incus network address-set create as1 < config.yaml
     Create network address set with configuration from config.yaml`))
 
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Network address set description")+"``")
-	cmd.RunE = c.Run
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Network address set description"))
+	cmd.RunE = c.run
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
 			return c.global.cmpNetworkAddressSets(toComplete)
@@ -265,39 +237,35 @@ incus network address-set create as1 < config.yaml
 	return cmd
 }
 
-// Run executes the create command logic.
-func (c *cmdNetworkAddressSetCreate) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 1, -1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
+	keys, err := kvToMap(parsed[1])
+	if err != nil {
+		return err
 	}
 
 	var asPut api.NetworkAddressSetPut
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
 
-		err = yaml.UnmarshalStrict(contents, &asPut)
-		if err != nil {
+		err = loader.Load(&asPut)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
 
 	addrSet := api.NetworkAddressSetsPost{
 		NetworkAddressSetPost: api.NetworkAddressSetPost{
-			Name: resource.name,
+			Name: addressSetName,
 		},
 		NetworkAddressSetPut: asPut,
 	}
@@ -310,28 +278,23 @@ func (c *cmdNetworkAddressSetCreate) Run(cmd *cobra.Command, args []string) erro
 		addrSet.Config = map[string]string{}
 	}
 
-	for i := 1; i < len(args); i++ {
-		entry := strings.SplitN(args[i], "=", 2)
-		if len(entry) < 2 {
-			return fmt.Errorf(i18n.G("Bad key/value pair: %s"), args[i])
-		}
-
-		if entry[0] == "addresses" {
-			addresses := strings.Split(entry[1], ",") // Split the comma-separated IPs
+	for k, v := range keys {
+		if k == "addresses" {
+			addresses := strings.Split(v, ",") // Split the comma-separated IPs
 			addrSet.Addresses = append(addrSet.Addresses, addresses...)
 			continue
 		}
 
-		addrSet.Config[entry[0]] = entry[1]
+		addrSet.Config[k] = v
 	}
 
-	err = resource.server.CreateNetworkAddressSet(addrSet)
+	err = d.CreateNetworkAddressSet(addrSet)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Network address set %s created")+"\n", resource.name)
+		fmt.Printf(i18n.G("Network address set %s created")+"\n", formatRemote(c.global.conf, parsed[0]))
 	}
 
 	return nil
@@ -345,15 +308,16 @@ type cmdNetworkAddressSetSet struct {
 	flagIsProperty bool
 }
 
-// Command initializes the set subcommand.
-func (c *cmdNetworkAddressSetSet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("set", i18n.G("[<remote>:]<address-set> <key>=<value>..."))
-	cmd.Short = i18n.G("Set network address set configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Set network address set configuration keys`))
+var cmdNetworkAddressSetSetUsage = u.Usage{u.AddressSet.Remote(), u.LegacyKV.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Set the key as a network address set property"))
-	cmd.RunE = c.Run
+func (c *cmdNetworkAddressSetSet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("set", cmdNetworkAddressSetSetUsage...)
+	cmd.Short = i18n.G("Set network address set configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Set network address set configuration keys`))
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Set the key as a network address set property"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -366,30 +330,17 @@ func (c *cmdNetworkAddressSetSet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the set command logic.
-func (c *cmdNetworkAddressSetSet) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+// set runs the post-parsing command logic.
+func (c *cmdNetworkAddressSetSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
+	keys, err := kvToMap(parsed[1])
 	if err != nil {
 		return err
-	}
-
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
 	}
 
 	// Get current address set
-	addrSet, etag, err := resource.server.GetNetworkAddressSet(resource.name)
-	if err != nil {
-		return err
-	}
-
-	keys, err := getConfig(args[1:]...)
+	addrSet, etag, err := d.GetNetworkAddressSet(addressSetName)
 	if err != nil {
 		return err
 	}
@@ -409,7 +360,16 @@ func (c *cmdNetworkAddressSetSet) Run(cmd *cobra.Command, args []string) error {
 		maps.Copy(writable.Config, keys)
 	}
 
-	return resource.server.UpdateNetworkAddressSet(resource.name, writable, etag)
+	return d.UpdateNetworkAddressSet(addressSetName, writable, etag)
+}
+
+func (c *cmdNetworkAddressSetSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetSetUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
 }
 
 // cmdNetworkAddressSetUnset defines the structure for unsetting network address set configuration keys.
@@ -421,15 +381,16 @@ type cmdNetworkAddressSetUnset struct {
 	flagIsProperty bool
 }
 
-// Command initializes the unset subcommand.
-func (c *cmdNetworkAddressSetUnset) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("unset", i18n.G("[<remote>:]<address-set> <key>"))
-	cmd.Short = i18n.G("Unset network address set configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Unset network address set configuration keys"))
-	cmd.RunE = c.Run
+var cmdNetworkAddressSetUnsetUsage = u.Usage{u.AddressSet.Remote(), u.Key.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Unset the key as a network address set property"))
+func (c *cmdNetworkAddressSetUnset) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("unset", cmdNetworkAddressSetUnsetUsage...)
+	cmd.Short = i18n.G("Unset network address set configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Unset network address set configuration keys"))
+	cmd.RunE = c.run
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Unset the keys as network address set properties"))
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -446,16 +407,14 @@ func (c *cmdNetworkAddressSetUnset) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the unset command logic.
-func (c *cmdNetworkAddressSetUnset) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
+func (c *cmdNetworkAddressSetUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetUnsetUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
 	c.networkAddressSetSet.flagIsProperty = c.flagIsProperty
-	args = append(args, "")
-	return c.networkAddressSetSet.Run(cmd, args)
+	return unsetKey(c.networkAddressSetSet, cmd, parsed)
 }
 
 // cmdNetworkAddressSetEdit defines the structure for editing a network address set.
@@ -464,13 +423,14 @@ type cmdNetworkAddressSetEdit struct {
 	networkAddressSet *cmdNetworkAddressSet
 }
 
-// Command initializes the edit subcommand.
-func (c *cmdNetworkAddressSetEdit) Command() *cobra.Command {
+var cmdNetworkAddressSetEditUsage = u.Usage{u.AddressSet.Remote()}
+
+func (c *cmdNetworkAddressSetEdit) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<address-set>"))
+	cmd.Use = cli.U("edit", cmdNetworkAddressSetEditUsage...)
 	cmd.Short = i18n.G("Edit network address set configurations as YAML")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Edit network address set configurations as YAML"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Edit network address set configurations as YAML"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -497,63 +457,56 @@ func (c *cmdNetworkAddressSetEdit) helpTemplate() string {
 ###  - 2001:db8::1
 ### external_ids:
 ###  user.foo: bar
-`)
+`,
+	)
 }
 
-// Run executes the edit command logic.
-func (c *cmdNetworkAddressSetEdit) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
-	}
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
 
 	// If stdin isn't terminal, read yaml from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
 
 		newdata := api.NetworkAddressSet{}
-		err = yaml.UnmarshalStrict(contents, &newdata)
-		if err != nil {
+		err = loader.Load(&newdata)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
-		return resource.server.UpdateNetworkAddressSet(resource.name, newdata.Writable(), "")
+		return d.UpdateNetworkAddressSet(addressSetName, newdata.Writable(), "")
 	}
 
 	// Get current config
-	addrSet, etag, err := resource.server.GetNetworkAddressSet(resource.name)
+	addrSet, etag, err := d.GetNetworkAddressSet(addressSetName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&addrSet)
+	data, err := yaml.Dump(&addrSet, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
 
 	for {
 		newdata := api.NetworkAddressSet{}
-		err = yaml.UnmarshalStrict(content, &newdata)
+		err = yaml.Load(content, &newdata, yaml.WithKnownFields())
 		if err == nil {
-			err = resource.server.UpdateNetworkAddressSet(resource.name, newdata.Writable(), etag)
+			err = d.UpdateNetworkAddressSet(addressSetName, newdata.Writable(), etag)
 		}
 
 		if err != nil {
@@ -565,7 +518,7 @@ func (c *cmdNetworkAddressSetEdit) Run(cmd *cobra.Command, args []string) error 
 				return err2
 			}
 
-			content, err2 = textEditor("", content)
+			content, err2 = cli.TextEditor("", content)
 			if err2 != nil {
 				return err2
 			}
@@ -585,14 +538,15 @@ type cmdNetworkAddressSetRename struct {
 	networkAddressSet *cmdNetworkAddressSet
 }
 
-// Command initializes the rename subcommand.
-func (c *cmdNetworkAddressSetRename) Command() *cobra.Command {
+var cmdNetworkAddressSetRenameUsage = u.Usage{u.AddressSet.Remote(), u.NewName(u.AddressSet)}
+
+func (c *cmdNetworkAddressSetRename) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("rename", i18n.G("[<remote>:]<address-set> <new-name>"))
+	cmd.Use = cli.U("rename", cmdNetworkAddressSetRenameUsage...)
 	cmd.Aliases = []string{"mv"}
 	cmd.Short = i18n.G("Rename network address sets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Rename network address sets"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Rename network address sets"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -605,30 +559,23 @@ func (c *cmdNetworkAddressSetRename) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the rename command logic.
-func (c *cmdNetworkAddressSetRename) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetRename) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetRenameUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
-	}
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
+	newAddressSetName := parsed[1].String
 
-	err = resource.server.RenameNetworkAddressSet(resource.name, api.NetworkAddressSetPost{Name: args[1]})
+	err = d.RenameNetworkAddressSet(addressSetName, api.NetworkAddressSetPost{Name: newAddressSetName})
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Network address set %s renamed to %s")+"\n", resource.name, args[1])
+		fmt.Printf(i18n.G("Network address set %s renamed to %s")+"\n", formatRemote(c.global.conf, parsed[0]), newAddressSetName)
 	}
 
 	return nil
@@ -640,50 +587,42 @@ type cmdNetworkAddressSetDelete struct {
 	networkAddressSet *cmdNetworkAddressSet
 }
 
-// Command initializes the delete subcommand.
-func (c *cmdNetworkAddressSetDelete) Command() *cobra.Command {
+var cmdNetworkAddressSetDeleteUsage = u.Usage{u.AddressSet.Remote().List(1)}
+
+func (c *cmdNetworkAddressSetDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<address-set>"))
+	cmd.Use = cli.U("delete", cmdNetworkAddressSetDeleteUsage...)
 	cmd.Aliases = []string{"rm"}
 	cmd.Short = i18n.G("Delete network address sets")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Delete network address sets"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Delete network address sets"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) == 0 {
-			return c.global.cmpNetworkAddressSets(toComplete)
-		}
-
-		return nil, cobra.ShellCompDirectiveNoFileComp
+		return c.global.cmpNetworkAddressSets(toComplete)
 	}
 
 	return cmd
 }
 
-// Run executes the delete command logic.
-func (c *cmdNetworkAddressSetDelete) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
-	}
+	for _, p := range parsed[0].List {
+		d := p.RemoteServer
+		addressSetName := p.RemoteObject.String
 
-	err = resource.server.DeleteNetworkAddressSet(resource.name)
-	if err != nil {
-		return err
-	}
+		// Delete the address set.
+		err = d.DeleteNetworkAddressSet(addressSetName)
+		if err != nil {
+			return err
+		}
 
-	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Network address set %s deleted")+"\n", resource.name)
+		if !c.global.flagQuiet {
+			fmt.Printf(i18n.G("Network address set %s deleted")+"\n", formatRemote(c.global.conf, p))
+		}
 	}
 
 	return nil
@@ -695,14 +634,15 @@ type cmdNetworkAddressSetAdd struct {
 	networkAddressSet *cmdNetworkAddressSet
 }
 
-// Command initializes the add subcommand.
-func (c *cmdNetworkAddressSetAdd) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("add", i18n.G("[<remote>:]<address-set> <address>..."))
-	cmd.Short = i18n.G("Add addresses to a network address set")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Add addresses to a network address set"))
+var cmdNetworkAddressSetAddUsage = u.Usage{u.AddressSet.Remote(), u.Address.List(1)}
 
-	cmd.RunE = c.Run
+func (c *cmdNetworkAddressSetAdd) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("add", cmdNetworkAddressSetAddUsage...)
+	cmd.Short = i18n.G("Add addresses to a network address set")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Add addresses to a network address set"))
+
+	cmd.RunE = c.run
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
 			return c.global.cmpNetworkAddressSets(toComplete)
@@ -714,32 +654,25 @@ func (c *cmdNetworkAddressSetAdd) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the add command logic.
-func (c *cmdNetworkAddressSetAdd) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetAdd) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetAddUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
-	}
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
+	addresses := parsed[1].StringList
 
-	addrSet, etag, err := resource.server.GetNetworkAddressSet(resource.name)
+	addrSet, etag, err := d.GetNetworkAddressSet(addressSetName)
 	if err != nil {
 		return err
 	}
 
 	// Add addresses
-	addrSet.Addresses = append(addrSet.Addresses, args[1:]...)
+	addrSet.Addresses = append(addrSet.Addresses, addresses...)
 
-	return resource.server.UpdateNetworkAddressSet(resource.name, addrSet.Writable(), etag)
+	return d.UpdateNetworkAddressSet(addressSetName, addrSet.Writable(), etag)
 }
 
 // cmdNetworkAddressSetRemove defines the structure for removing addresses from a network address set.
@@ -748,14 +681,15 @@ type cmdNetworkAddressSetRemove struct {
 	networkAddressSet *cmdNetworkAddressSet
 }
 
-// Command initializes the remove subcommand.
-func (c *cmdNetworkAddressSetRemove) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("remove", i18n.G("[<remote>:]<address-set> <address>..."))
-	cmd.Short = i18n.G("Remove addresses from a network address set")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Remove addresses from a network address set"))
+var cmdNetworkAddressSetRemoveUsage = u.Usage{u.AddressSet.Remote(), u.Address.List(1)}
 
-	cmd.RunE = c.Run
+func (c *cmdNetworkAddressSetRemove) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("remove", cmdNetworkAddressSetRemoveUsage...)
+	cmd.Short = i18n.G("Remove addresses from a network address set")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Remove addresses from a network address set"))
+
+	cmd.RunE = c.run
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
 			return c.global.cmpNetworkAddressSets(toComplete)
@@ -767,36 +701,28 @@ func (c *cmdNetworkAddressSetRemove) Command() *cobra.Command {
 	return cmd
 }
 
-// Run executes the del-addr command logic.
-func (c *cmdNetworkAddressSetRemove) Run(cmd *cobra.Command, args []string) error {
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkAddressSetRemove) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkAddressSetRemoveUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network address set name"))
-	}
+	d := parsed[0].RemoteServer
+	addressSetName := parsed[0].RemoteObject.String
+	addresses := parsed[1].StringList
 
-	addrSet, etag, err := resource.server.GetNetworkAddressSet(resource.name)
+	addrSet, etag, err := d.GetNetworkAddressSet(addressSetName)
 	if err != nil {
 		return err
 	}
 
-	toRemove := args[1:]
 	newAddrs := make([]string, 0, len(addrSet.Addresses))
 	removedCount := 0
 
 	for _, addr := range addrSet.Addresses {
 		match := false
 
-		if slices.Contains(toRemove, addr) {
+		if slices.Contains(addresses, addr) {
 			match = true
 			removedCount++
 		}
@@ -806,10 +732,10 @@ func (c *cmdNetworkAddressSetRemove) Run(cmd *cobra.Command, args []string) erro
 		}
 	}
 
-	if removedCount != len(toRemove) {
+	if removedCount != len(addresses) {
 		return errors.New(i18n.G("One or more provided address isn't currently in the set"))
 	}
 
 	addrSet.Addresses = newAddrs
-	return resource.server.UpdateNetworkAddressSet(resource.name, addrSet.Writable(), etag)
+	return d.UpdateNetworkAddressSet(addressSetName, addrSet.Writable(), etag)
 }

@@ -9,22 +9,22 @@ import (
 	"strings"
 	"time"
 
-	incus "github.com/lxc/incus/v6/client"
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // zone represents a Network zone.
@@ -37,7 +37,7 @@ type zone struct {
 }
 
 // init initialize internal variables.
-func (d *zone) init(state *state.State, id int64, projectName string, info *api.NetworkZone) {
+func (d *zone) init(s *state.State, id int64, projectName string, info *api.NetworkZone) {
 	if info == nil {
 		d.info = &api.NetworkZone{}
 	} else {
@@ -47,7 +47,7 @@ func (d *zone) init(state *state.State, id int64, projectName string, info *api.
 	d.logger = logger.AddContext(logger.Ctx{"project": projectName, "networkzone": d.info.Name})
 	d.id = id
 	d.projectName = projectName
-	d.state = state
+	d.state = s
 
 	if d.info.Config == nil {
 		d.info.Config = make(map[string]string)
@@ -59,7 +59,7 @@ func (d *zone) ID() int64 {
 	return d.id
 }
 
-// Name returns the project.
+// Project returns the project name.
 func (d *zone) Project() string {
 	return d.projectName
 }
@@ -149,8 +149,50 @@ func (d *zone) Etag() []any {
 	return []any{d.info.Name, d.info.Description, d.info.Config}
 }
 
+// validateContact checks a contact, which may be written as an e-mail address.
+func validateContact(contact string) error {
+	return validateDomainName(strings.Replace(contact, "@", ".", 1))
+}
+
+// validateDomainName checks that every label of a name fits on a zone file line.
+func validateDomainName(name string) error {
+	for label := range strings.SplitSeq(strings.TrimSuffix(name, "."), ".") {
+		if label == "*" {
+			continue
+		}
+
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("Invalid DNS name %q", name)
+		}
+
+		for _, r := range label {
+			if r != '-' && r != '_' && (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+				return fmt.Errorf("Invalid DNS name %q", name)
+			}
+		}
+	}
+
+	return nil
+}
+
 // validateName checks name is valid.
 func (d *zone) validateName(name string) error {
+	// Allow root records.
+	if name == "@" {
+		return nil
+	}
+
+	err := validateDomainName(name)
+	if err != nil {
+		return err
+	}
+
+	// Allow wildcards.
+	name = strings.TrimPrefix(name, "*.")
+
+	// Allow underscore prefix (SRV, TXT and other service records).
+	name = strings.TrimPrefix(name, "_")
+
 	return validate.IsAPIName(name, false)
 }
 
@@ -166,7 +208,15 @@ func (d *zone) validateConfig(info *api.NetworkZonePut) error {
 	//  type: string set
 	//  required: no
 	//  shortdesc: Comma-separated list of DNS server FQDNs (for NS records)
-	rules["dns.nameservers"] = validate.IsListOf(validate.IsAny)
+	rules["dns.nameservers"] = validate.Optional(validate.IsListOf(validateDomainName))
+
+	// gendoc:generate(entity=network_zone, group=common, key=dns.contact)
+	//
+	// ---
+	//  type: string
+	//  required: no
+	//  shortdesc: Admin contact email for DNS server
+	rules["dns.contact"] = validate.Optional(validateContact)
 
 	// gendoc:generate(entity=network_zone, group=common, key=network.nat)
 	//
@@ -325,8 +375,8 @@ func (d *zone) Update(config *api.NetworkZonePut, clientType request.ClientType)
 			d.init(d.state, d.id, d.projectName, d.info)
 		})
 
-		// Notify all other nodes to update the network zone if no target specified.
-		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
+		// Notify the online members, the others reload the TSIG entries on startup.
+		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
 			return err
 		}
@@ -343,6 +393,11 @@ func (d *zone) Update(config *api.NetworkZonePut, clientType request.ClientType)
 	err = d.state.DNS.UpdateTSIG()
 	if err != nil {
 		return err
+	}
+
+	// Notify the DNS peers of the zone change.
+	if clientType == request.ClientTypeNormal {
+		d.state.DNS.NotifyZone(d.info.Name)
 	}
 
 	reverter.Success()
@@ -390,12 +445,36 @@ func (d *zone) Content() (*strings.Builder, error) {
 	// Get all managed networks across all projects.
 	var projectNetworks map[string]map[int64]api.Network
 	var zoneProjects map[string]string
+	inheritingProjects := []string{}
+
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		projectNetworks, err = tx.GetCreatedNetworks(ctx)
 		if err != nil {
 			return fmt.Errorf("Failed to load all networks: %w", err)
 		}
 
+		// Get the projects without the network zone feature, they use the zones of the default project.
+		projects, err := dbCluster.GetProjects(ctx, tx.Tx())
+		if err != nil {
+			return fmt.Errorf("Failed to load all projects: %w", err)
+		}
+
+		for _, dbProject := range projects {
+			if dbProject.Name == api.ProjectDefaultName {
+				continue
+			}
+
+			apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return fmt.Errorf("Failed to load project %q: %w", dbProject.Name, err)
+			}
+
+			if !util.IsTrue(apiProject.Config["features.networks.zones"]) {
+				inheritingProjects = append(inheritingProjects, apiProject.Name)
+			}
+		}
+
+		// Get a map of zone names to project.
 		zones, err := dbCluster.GetNetworkZones(ctx, tx.Tx())
 		if err != nil {
 			return fmt.Errorf("Failed to load all network zones: %w", err)
@@ -410,6 +489,15 @@ func (d *zone) Content() (*strings.Builder, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// zoneProjectInstances returns the projects whose instances a forward zone covers.
+	zoneProjectInstances := func(zoneProjectName string) []string {
+		if zoneProjectName == api.ProjectDefaultName {
+			return append([]string{zoneProjectName}, inheritingProjects...)
+		}
+
+		return []string{zoneProjectName}
 	}
 
 	for netProjectName, networks := range projectNetworks {
@@ -430,11 +518,17 @@ func (d *zone) Content() (*strings.Builder, error) {
 			includeV6 := includeNAT || util.IsFalseOrEmpty(netConfig["ipv6.nat"])
 
 			// Check if dealing with a reverse zone.
-			isReverse4 := strings.HasSuffix(d.info.Name, ip4Arpa)
-			isReverse6 := strings.HasSuffix(d.info.Name, ip6Arpa)
+			isReverse4 := strings.HasSuffix(d.info.Name, localUtil.IPv4Arpa)
+			isReverse6 := strings.HasSuffix(d.info.Name, localUtil.IPv6Arpa)
 			isReverse := isReverse4 || isReverse6
 
 			genRecord := func(name string, ip net.IP) map[string]string {
+				// Skip names that can't be written to the zone file as they are.
+				err := validateDomainName(name)
+				if err != nil {
+					return nil
+				}
+
 				isV4 := ip.To4() != nil
 
 				// Skip disabled families.
@@ -468,7 +562,7 @@ func (d *zone) Content() (*strings.Builder, error) {
 					}
 
 					// Get the ARPA record.
-					reverseAddr := reverse(ip)
+					reverseAddr := localUtil.ReverseDNS(ip)
 					if reverseAddr == "" {
 						return nil
 					}
@@ -482,51 +576,54 @@ func (d *zone) Content() (*strings.Builder, error) {
 			}
 
 			if isReverse {
-				// Load network leases in correct project context for each forward zone referenced.
-				for _, forwardZoneName := range util.SplitNTrimSpace(n.Config()["dns.zone.forward"], ",", -1, true) {
-					// Get forward zone's project.
-					forwardZoneProjectName := zoneProjects[forwardZoneName]
-					if forwardZoneProjectName == "" {
-						return nil, fmt.Errorf("Associated project not found for zone %q", forwardZoneName)
+				// A reverse zone holds the PTR of every record the network's forward zones publish.
+				for _, forwardZoneName := range util.SplitNTrimSpace(netConfig["dns.zone.forward"], ",", -1, true) {
+					forwardZoneProjectName, found := zoneProjects[forwardZoneName]
+					if !found {
+						continue
 					}
 
-					// Load the leases for the forward zone project.
-					leases, err := n.Leases(forwardZoneProjectName, request.ClientTypeNormal)
+					for _, instProjectName := range zoneProjectInstances(forwardZoneProjectName) {
+						// Load the leases of the project.
+						leases, err := n.Leases(instProjectName, request.ClientTypeNormal)
+						if err != nil {
+							return nil, err
+						}
+
+						// Convert leases to usable PTR records.
+						for _, lease := range leases {
+							ip := net.ParseIP(lease.Address)
+
+							// Get the record.
+							record := genRecord(fmt.Sprintf("%s.%s", lease.Hostname, forwardZoneName), ip)
+							if record == nil {
+								continue
+							}
+
+							records = append(records, record)
+						}
+					}
+				}
+			} else {
+				for _, instProjectName := range zoneProjectInstances(d.projectName) {
+					// Load the leases of the project.
+					leases, err := n.Leases(instProjectName, request.ClientTypeNormal)
 					if err != nil {
 						return nil, err
 					}
 
-					// Convert leases to usable PTR records.
+					// Convert leases to usable records.
 					for _, lease := range leases {
 						ip := net.ParseIP(lease.Address)
 
 						// Get the record.
-						record := genRecord(fmt.Sprintf("%s.%s", lease.Hostname, forwardZoneName), ip)
+						record := genRecord(lease.Hostname, ip)
 						if record == nil {
 							continue
 						}
 
 						records = append(records, record)
 					}
-				}
-			} else {
-				// Load the leases in the forward zone's project.
-				leases, err := n.Leases(d.projectName, request.ClientTypeNormal)
-				if err != nil {
-					return nil, err
-				}
-
-				// Convert leases to usable records.
-				for _, lease := range leases {
-					ip := net.ParseIP(lease.Address)
-
-					// Get the record.
-					record := genRecord(lease.Hostname, ip)
-					if record == nil {
-						continue
-					}
-
-					records = append(records, record)
 				}
 			}
 		}
@@ -557,8 +654,8 @@ func (d *zone) Content() (*strings.Builder, error) {
 
 	// Get the nameservers.
 	nameservers := []string{}
-	for _, entry := range strings.Split(d.info.Config["dns.nameservers"], ",") {
-		entry = strings.TrimSpace(entry)
+	for entry := range strings.SplitSeq(d.info.Config["dns.nameservers"], ",") {
+		entry = strings.TrimSuffix(strings.TrimSpace(entry), ".")
 		if entry == "" {
 			continue
 		}
@@ -566,15 +663,22 @@ func (d *zone) Content() (*strings.Builder, error) {
 		nameservers = append(nameservers, entry)
 	}
 
-	primary := "hostmaster." + d.info.Name
+	primary := d.info.Name
 	if len(nameservers) > 0 {
 		primary = nameservers[0]
+	}
+
+	contact := "hostmaster." + primary
+	if len(d.info.Config["dns.contact"]) > 0 {
+		contact = d.info.Config["dns.contact"]
+		contact = strings.TrimSuffix(strings.TrimSpace(contact), ".")
 	}
 
 	// Template the zone file.
 	sb := &strings.Builder{}
 	err = zoneTemplate.Execute(sb, map[string]any{
 		"primary":     primary,
+		"contact":     contact,
 		"nameservers": nameservers,
 		"zone":        d.info.Name,
 		"serial":      time.Now().Unix(),
@@ -591,7 +695,7 @@ func (d *zone) Content() (*strings.Builder, error) {
 func (d *zone) SOA() (*strings.Builder, error) {
 	// Get the nameservers.
 	nameservers := []string{}
-	for _, entry := range strings.Split(d.info.Config["dns.nameservers"], ",") {
+	for entry := range strings.SplitSeq(d.info.Config["dns.nameservers"], ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -600,19 +704,24 @@ func (d *zone) SOA() (*strings.Builder, error) {
 		nameservers = append(nameservers, entry)
 	}
 
-	primary := "hostmaster." + d.info.Name
+	primary := d.info.Name
 	if len(nameservers) > 0 {
 		primary = nameservers[0]
 	}
 
-	// Template the zone file.
+	contact := "hostmaster." + primary
+	if len(d.info.Config["dns.contact"]) > 0 {
+		contact = d.info.Config["dns.contact"]
+		contact = strings.TrimSuffix(strings.TrimSpace(contact), ".")
+	}
+
+	// Template the SOA record.
 	sb := &strings.Builder{}
-	err := zoneTemplate.Execute(sb, map[string]any{
-		"primary":     primary,
-		"nameservers": nameservers,
-		"zone":        d.info.Name,
-		"serial":      time.Now().Unix(),
-		"records":     map[string]string{},
+	err := soaTemplate.Execute(sb, map[string]any{
+		"primary": primary,
+		"contact": contact,
+		"zone":    d.info.Name,
+		"serial":  time.Now().Unix(),
 	})
 	if err != nil {
 		return nil, err

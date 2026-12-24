@@ -3,10 +3,10 @@ package drivers
 import (
 	"errors"
 
-	"github.com/lxc/incus/v6/internal/server/storage/quota"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/units"
+	"github.com/lxc/incus/v7/internal/server/storage/quota"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
 )
 
 // withoutGetVolID returns a copy of this struct but with a volIDFunc which will cause quotas to be skipped.
@@ -45,6 +45,11 @@ func (d *dir) setupInitialQuota(vol Volume) (revert.Hook, error) {
 	sizeBytes, err := units.ParseByteSizeString(vol.ConfigSize())
 	if err != nil {
 		return nil, err
+	}
+
+	// Block volumes are size limited by their disk file, only use the project for usage tracking.
+	if IsContentBlock(vol.contentType) {
+		sizeBytes = 0
 	}
 
 	err = d.setQuota(volPath, volID, sizeBytes)

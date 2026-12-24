@@ -13,21 +13,21 @@ import (
 	"strings"
 	"sync"
 
-	incus "github.com/lxc/incus/v6/client"
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	addressset "github.com/lxc/incus/v6/internal/server/network/address-set"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	addressset "github.com/lxc/incus/v7/internal/server/network/address-set"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Define type for rule directions.
@@ -69,7 +69,7 @@ type common struct {
 }
 
 // init initialize internal variables.
-func (d *common) init(state *state.State, id int64, projectName string, info *api.NetworkACL) {
+func (d *common) init(s *state.State, id int64, projectName string, info *api.NetworkACL) {
 	if info == nil {
 		d.info = &api.NetworkACL{}
 	} else {
@@ -79,7 +79,7 @@ func (d *common) init(state *state.State, id int64, projectName string, info *ap
 	d.logger = logger.AddContext(logger.Ctx{"project": projectName, "networkACL": d.info.Name})
 	d.id = id
 	d.projectName = projectName
-	d.state = state
+	d.state = s
 
 	if d.info.Ingress == nil {
 		d.info.Ingress = []api.NetworkACLRule{}
@@ -411,7 +411,8 @@ func (d *common) validateRule(direction ruleDirection, rule api.NetworkACLRule) 
 			return fmt.Errorf("Destination port cannot be used with %q protocol", rule.Protocol)
 		}
 
-		if rule.Protocol == "icmp4" {
+		switch rule.Protocol {
+		case "icmp4":
 			if srcHasIPv6 {
 				return fmt.Errorf("Cannot use IPv6 source addresses with %q protocol", rule.Protocol)
 			}
@@ -419,7 +420,8 @@ func (d *common) validateRule(direction ruleDirection, rule api.NetworkACLRule) 
 			if dstHasIPv6 {
 				return fmt.Errorf("Cannot use IPv6 destination addresses with %q protocol", rule.Protocol)
 			}
-		} else if rule.Protocol == "icmp6" {
+
+		case "icmp6":
 			if srcHasIPv4 {
 				return fmt.Errorf("Cannot use IPv4 source addresses with %q protocol", rule.Protocol)
 			}
@@ -470,10 +472,7 @@ func (d *common) validateRule(direction ruleDirection, rule api.NetworkACLRule) 
 // Returns whether the subjects include names, IPv4 and IPv6 addresses respectively.
 func (d *common) validateRuleSubjects(fieldName string, direction ruleDirection, subjects []string, validSubjectNames []string) (bool, bool, bool, error) {
 	// Check if named subjects are allowed in field/direction combination.
-	allowSubjectNames := false
-	if (fieldName == "Source" && direction == ruleDirectionIngress) || (fieldName == "Destination" && direction == ruleDirectionEgress) {
-		allowSubjectNames = true
-	}
+	allowSubjectNames := (fieldName == "Source" && direction == ruleDirectionIngress) || (fieldName == "Destination" && direction == ruleDirectionEgress)
 
 	isNetworkAddress := func(value string) (uint, error) {
 		ip := net.ParseIP(value)
@@ -613,10 +612,59 @@ func (d *common) validatePorts(ports []string) error {
 	return nil
 }
 
+// validateFirewallUsage returns an error if the rules can't be applied by the non-OVN networks using the ACL.
+func (d *common) validateFirewallUsage(config *api.NetworkACLPut) error {
+	var firewallErr error
+	for _, rule := range append(config.Ingress, config.Egress...) {
+		if rule.State == "disabled" {
+			continue
+		}
+
+		firewallErr = ValidateFirewallAction(rule.Action)
+		if firewallErr != nil {
+			break
+		}
+	}
+
+	if firewallErr == nil {
+		return nil
+	}
+
+	aclNets := map[string]NetworkACLUsage{}
+	err := NetworkUsage(d.state, d.projectName, []string{d.info.Name}, aclNets)
+	if err != nil {
+		return fmt.Errorf("Failed getting ACL network usage: %w", err)
+	}
+
+	for _, aclNet := range aclNets {
+		if aclNet.Type == "ovn" {
+			continue
+		}
+
+		if aclNet.DeviceName != "" {
+			if aclNet.InstanceName == "" {
+				return fmt.Errorf("ACL is used by device %q of profile %q: %w", aclNet.DeviceName, aclNet.Name, firewallErr)
+			}
+
+			return fmt.Errorf("ACL is used by device %q of instance %q: %w", aclNet.DeviceName, aclNet.InstanceName, firewallErr)
+		}
+
+		return fmt.Errorf("ACL is used by network %q: %w", aclNet.Name, firewallErr)
+	}
+
+	return nil
+}
+
 // Update applies the supplied config to the ACL.
 func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType) error {
 	// Validate the configuration.
 	err := d.validateConfig(config)
+	if err != nil {
+		return err
+	}
+
+	// Check that the rules can be applied by every network using the ACL.
+	err = d.validateFirewallUsage(config)
 	if err != nil {
 		return err
 	}
@@ -663,6 +711,7 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 	// applied to the bridge interface, not the network.
 	aclOVNNets := map[string]NetworkACLUsage{}
 	aclBridgeNICs := map[string]NetworkACLUsage{}
+	aclRoutedNICs := map[string]NetworkACLUsage{}
 	for k, v := range aclNets {
 		if v.Type == "ovn" {
 			delete(aclNets, k)
@@ -670,6 +719,9 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 		} else if v.Type == "bridge" && v.DeviceName != "" {
 			delete(aclNets, k)
 			aclBridgeNICs[k] = v
+		} else if v.Type == "routed" {
+			delete(aclNets, k)
+			aclRoutedNICs[k] = v
 		} else if v.Type != "bridge" {
 			return fmt.Errorf("Unsupported network ACL type %q", v.Type)
 		}
@@ -682,9 +734,13 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 			return err
 		}
 
-		err = FirewallApplyACLRules(d.state, d.logger, d.projectName, aclNet)
-		if err != nil {
-			return err
+		// Only trigger application on related bridged networks that directly use the ACL.
+		networkACLs := util.SplitNTrimSpace(aclNet.Config["security.acls"], ",", -1, true)
+		if slices.Contains(networkACLs, d.info.Name) {
+			err = FirewallApplyACLRules(d.state, d.logger, d.projectName, aclNet)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -698,6 +754,19 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 		err := BridgeUpdateACLs(d.state, d.logger, d.projectName, aclBridgeNICs)
 		if err != nil {
 			return fmt.Errorf("Failed updating bridge NIC ACL: %w", err)
+		}
+	}
+
+	// If there are affected routed NICs, apply the ACL changes to their filters in the inet table.
+	if len(aclRoutedNICs) > 0 {
+		err = addressset.FirewallApplyAddressSetsForACLRules(d.state, "inet", d.projectName, []string{d.info.Name})
+		if err != nil {
+			return err
+		}
+
+		err := BridgeUpdateACLs(d.state, d.logger, d.projectName, aclRoutedNICs)
+		if err != nil {
+			return fmt.Errorf("Failed updating routed NIC ACL: %w", err)
 		}
 	}
 
@@ -758,8 +827,8 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 		}
 	}
 
-	// Apply ACL changes to non-OVN networks on cluster members.
-	if clientType == request.ClientTypeNormal && len(aclNets) > 0 {
+	// Apply ACL changes to non-OVN networks and to bridged and routed NICs on cluster members.
+	if clientType == request.ClientTypeNormal && (len(aclNets) > 0 || len(aclBridgeNICs) > 0 || len(aclRoutedNICs) > 0) {
 		// Notify all other nodes to update the network if no target specified.
 		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
 		if err != nil {
@@ -853,7 +922,7 @@ func (d *common) GetLog(clientType request.ClientType) (string, error) {
 		return "", fmt.Errorf("Couldn't open OVN log file: %w", err)
 	}
 
-	defer func() { _ = logFile.Close() }()
+	defer logger.WarnOnError(logFile.Close, "Failed to close log file")
 
 	logEntries := []string{}
 	scanner := bufio.NewScanner(logFile)
@@ -871,10 +940,9 @@ func (d *common) GetLog(clientType request.ClientType) (string, error) {
 		return "", fmt.Errorf("Failed to read OVN log file: %w", err)
 	}
 
-	// Aggregates the entries from the rest of the cluster.
+	// Aggregates the entries from the online members.
 	if clientType == request.ClientTypeNormal {
-		// Setup notifier to reach the rest of the cluster.
-		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
+		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
 			return "", err
 		}
@@ -887,7 +955,7 @@ func (d *common) GetLog(clientType request.ClientType) (string, error) {
 				return err
 			}
 
-			defer func() { _ = entries.Close() }()
+			defer logger.WarnOnError(entries.Close, "Failed to close log entries")
 
 			// Prevent concurrent writes to the log entries slice.
 			mu.Lock()

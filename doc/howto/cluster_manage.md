@@ -7,16 +7,16 @@ After your cluster is formed, use [`incus cluster list`](incus_cluster_list.md) 
 :input: incus cluster list
 :scroll:
 
-+---------+----------------------------+------------------+--------------+----------------+-------------+--------+-------------------+
-| NAME    |            URL             |      ROLES       | ARCHITECTURE | FAILURE DOMAIN | DESCRIPTION | STATE  |      MESSAGE      |
-+---------+----------------------------+------------------+--------------+----------------+-------------+--------+-------------------+
-| server1 | https://192.0.2.101:8443   | database-leader  | x86_64       | default        |             | ONLINE | Fully operational |
-|         |                            | database         |              |                |             |        |                   |
-+---------+----------------------------+------------------+--------------+----------------+-------------+--------+-------------------+
-| server2 | https://192.0.2.102:8443   | database-standby | aarch64      | default        |             | ONLINE | Fully operational |
-+---------+----------------------------+------------------+--------------+----------------+-------------+--------+-------------------+
-| server3 | https://192.0.2.103:8443   | database-standby | aarch64      | default        |             | ONLINE | Fully operational |
-+---------+----------------------------+------------------+--------------+----------------+-------------+--------+-------------------+
+┌─────────┬──────────────────────────┬──────────────────┬──────────────┬────────────────┬─────────────┬────────┬───────────────────┐
+│  NAME   │          URL             │      ROLES       │ ARCHITECTURE │ FAILURE DOMAIN │ DESCRIPTION │ STATUS │      MESSAGE      │
+├─────────┼──────────────────────────┼──────────────────┼──────────────┼────────────────┼─────────────┼────────┼───────────────────┤
+│ server1 │ https://192.0.2.101:8443 │ database-leader  │ x86_64       │ default        │             │ ONLINE │ Fully operational │
+│         │                          │ database         │              │                │             │        │                   │
+├─────────┼──────────────────────────┼──────────────────┼──────────────┼────────────────┼─────────────┼────────┼───────────────────┤
+│ server2 │ https://192.0.2.102:8443 │ database-standby │ aarch64      │ default        │             │ ONLINE │ Fully operational │
+├─────────┼──────────────────────────┼──────────────────┼──────────────┼────────────────┼─────────────┼────────┼───────────────────┤
+│ server3 │ https://192.0.2.103:8443 │ database-standby │ aarch64      │ default        │             │ ONLINE │ Fully operational │
+└─────────┴──────────────────────────┴──────────────────┴──────────────┴────────────────┴─────────────┴────────┴───────────────────┘
 ```
 
 To see more detailed information about an individual cluster member, run the following command:
@@ -32,7 +32,7 @@ To see state and usage information for a cluster member, run the following comma
 To configure your cluster, use [`incus config`](incus_config.md).
 For example:
 
-    incus config set cluster.max_voters 5
+    incus config set cluster.max_voters=5
 
 Keep in mind that some {ref}`server configuration options <server>` are global and others are local.
 You can configure the global options on any cluster member, and the changes are propagated to the other cluster members through the distributed database.
@@ -44,7 +44,7 @@ See {ref}`cluster-member-config` for all available configurations.
 To set these configuration options, use [`incus cluster set`](incus_cluster_set.md) or [`incus cluster edit`](incus_cluster_edit.md).
 For example:
 
-    incus cluster set server1 scheduler.instance manual
+    incus cluster set server1 scheduler.instance=manual
 
 ### Assign member roles
 
@@ -73,14 +73,23 @@ The evacuated cluster member is then transitioned to an "evacuated" state, which
 You can control how each instance is moved through the {config:option}`instance-miscellaneous:cluster.evacuate` instance configuration key.
 Instances are shut down cleanly, respecting the `boot.host_shutdown_timeout` configuration key.
 
+Each project is evacuated independently of the others.
+If {config:option}`instance-boot:boot.stop.priority`, {config:option}`instance-boot:boot.autostart.priority` or {config:option}`instance-boot:boot.autostart.delay` is set on an instance of a project that gets stopped or started, the evacuation honors them for that project.
+Those instances are first all stopped following `boot.stop.priority`, then moved and started in the same order as when the server starts up.
+Instances that are live migrated or aren't running aren't part of that order.
+Otherwise, all instances of the project are processed in parallel.
+
 When the evacuated server is available again, use the [`incus cluster restore`](incus_cluster_restore.md) command to move the server back into a normal running state.
 This command also moves the evacuated instances back from the servers that were temporarily holding them.
+Instances that get started follow the same order as when the server starts up, within their project.
 
 (cluster-automatic-evacuation)=
 ### Cluster healing
 
 Incus can automatically detect and recover from a broken server. This is done by setting the {config:option}`server-cluster:cluster.healing_threshold` configuration to a non-zero value.
 Instances are automatically evacuated to other servers after the leader has marked a cluster member has offline.
+Each healing run makes up to 5 attempts. If some instances can't be moved yet, for example because their storage is still in use,
+healing is retried every minute for as long as the server remains offline.
 
 When the broken server is available again, you must manually restore it as if it had been manually evacuated.
 
@@ -93,8 +102,14 @@ Enabling this feature can come at the risk of data corruption should a server be
 Incus considers a server to be offline when it fails to respond to heartbeat packets and when it also fails to respond to ICMP packets.
 
 It's critical to ensure that a server which is considered offline is in fact offline and isn't still running its instances.
-One way to automatically achieve this is to have a piece of software monitor Incus for a `cluster-member-healed` event and promptly cut the
-power to the server in question by interacting with its BMC or PDU.
+This is particularly important with shared storage that doesn't go through the network, such as Fibre Channel, where a server
+which has lost network connectivity can still be running its instances and writing to the shared disks.
+
+To protect against this, have a piece of software monitor Incus for the `cluster-member-offline` event and promptly cut the
+power to the server in question by interacting with its BMC or PDU, and set {config:option}`server-cluster:cluster.healing_delay` to a
+number of seconds long enough for that power off to complete.
+Incus sends the event as soon as it detects the offline server and only starts evacuating its instances once the delay has elapsed,
+after checking that the server is still offline.
 ```
 
 (cluster-automatic-balancing)=

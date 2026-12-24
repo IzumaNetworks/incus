@@ -11,10 +11,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 func TestContainerList(t *testing.T) {
@@ -425,7 +425,7 @@ func TestGetInstancesByMemberAddress(t *testing.T) {
 	addContainer(t, tx, nodeID3, "c3")
 	addContainer(t, tx, nodeID2, "c4")
 
-	result, err := tx.GetInstancesByMemberAddress(context.Background(), time.Duration(db.DefaultOfflineThreshold)*time.Second, []string{"default"})
+	result, err := tx.GetInstancesByMemberAddress(context.Background(), time.Duration(db.DefaultOfflineThreshold)*time.Second, []string{"default"}, false, "")
 	require.NoError(t, err)
 	assert.Equal(
 		t,
@@ -433,7 +433,143 @@ func TestGetInstancesByMemberAddress(t *testing.T) {
 			"":            {{ID: 2, Project: api.ProjectDefaultName, Name: "c2", Location: "none"}},
 			"1.2.3.4:666": {{ID: 1, Project: api.ProjectDefaultName, Name: "c1", Location: "node2"}, {ID: 4, Project: api.ProjectDefaultName, Name: "c4", Location: "node2"}},
 			"0.0.0.0":     {{ID: 3, Project: api.ProjectDefaultName, Name: "c3", Location: "node3"}},
-		}, result)
+		}, result,
+	)
+
+	result, err = tx.GetInstancesByMemberAddress(context.Background(), time.Duration(db.DefaultOfflineThreshold)*time.Second, []string{"default"}, true, "")
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]db.Instance{"": {{ID: 2, Project: api.ProjectDefaultName, Name: "c2", Location: "none"}}}, result)
+
+	result, err = tx.GetInstancesByMemberAddress(context.Background(), time.Duration(db.DefaultOfflineThreshold)*time.Second, []string{"default"}, false, "C_")
+	require.NoError(t, err)
+	assert.Len(t, result[""], 1)
+	assert.Len(t, result["1.2.3.4:666"], 2)
+	assert.Len(t, result["0.0.0.0"], 1)
+
+	result, err = tx.GetInstancesByMemberAddress(context.Background(), time.Duration(db.DefaultOfflineThreshold)*time.Second, []string{"default"}, false, "c\\_")
+	require.NoError(t, err)
+	assert.Empty(t, result)
+
+	result, err = tx.GetInstancesByMemberAddress(context.Background(), time.Duration(db.DefaultOfflineThreshold)*time.Second, []string{"default"}, false, "c4%")
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]db.Instance{"1.2.3.4:666": {{ID: 4, Project: api.ProjectDefaultName, Name: "c4", Location: "node2"}}}, result)
+}
+
+func TestGetNICConflictCandidateIDs(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	nodeID1 := int64(1) // This is the default local member
+
+	nodeID2, err := tx.CreateNode("node2", "1.2.3.4:666")
+	require.NoError(t, err)
+
+	addContainer(t, tx, nodeID1, "c1")
+	addContainer(t, tx, nodeID1, "c2")
+	addContainer(t, tx, nodeID2, "c3")
+	addContainer(t, tx, nodeID1, "Web")
+
+	addContainerConfig(t, tx, "c1", "volatile.eth0.hwaddr", "AA:BB:CC:DD:EE:01")
+	addContainerDevice(t, tx, "c2", "eth0", "nic", map[string]string{"hwaddr": "aa:bb:cc:dd:ee:02", "ipv4.address": "10.0.0.2/24"})
+	addContainerConfig(t, tx, "c3", "volatile.eth0.hwaddr", "aa:bb:cc:dd:ee:01")
+
+	_, err = tx.Tx().Exec("INSERT INTO profiles(name, project_id, description) VALUES ('p1', 1, '')")
+	require.NoError(t, err)
+
+	_, err = tx.Tx().Exec("INSERT INTO profiles_devices(profile_id, name, type) VALUES ((SELECT id FROM profiles WHERE name = 'p1'), 'eth0', 1)")
+	require.NoError(t, err)
+
+	_, err = tx.Tx().Exec("INSERT INTO profiles_devices_config(profile_device_id, key, value) VALUES ((SELECT id FROM profiles_devices WHERE name = 'eth0'), 'hwaddr', 'aa:bb:cc:dd:ee:03')")
+	require.NoError(t, err)
+
+	_, err = tx.Tx().Exec("INSERT INTO instances_profiles(instance_id, profile_id, apply_order) VALUES (?, (SELECT id FROM profiles WHERE name = 'p1'), 1)", getContainerID(t, tx, "Web"))
+	require.NoError(t, err)
+
+	ids, err := tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "aa:bb:cc:dd:ee:01", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int{1}, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "aa:bb:cc:dd:ee:02", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int{2}, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "", []string{"10.0.0.2"})
+	require.NoError(t, err)
+	assert.Equal(t, []int{2}, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "", []string{"10.0.0.2/24"})
+	require.NoError(t, err)
+	assert.Equal(t, []int{2}, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "web", "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int{4}, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "aa:bb:cc:dd:ee:03", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int{4}, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "aa:bb:cc:dd:ee:09", []string{"10.0.0.9"})
+	require.NoError(t, err)
+	assert.Empty(t, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "none", "", "", nil)
+	require.NoError(t, err)
+	assert.Empty(t, ids)
+
+	ids, err = tx.GetNICConflictCandidateIDs(context.Background(), "node2", "", "aa:bb:cc:dd:ee:01", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int{3}, ids)
+}
+
+func TestGetLocalInstanceIDsWithConfig(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	nodeID1 := int64(1) // This is the default local member
+
+	nodeID2, err := tx.CreateNode("node2", "1.2.3.4:666")
+	require.NoError(t, err)
+
+	addContainer(t, tx, nodeID1, "c1")
+	addContainer(t, tx, nodeID1, "c2")
+	addContainer(t, tx, nodeID2, "c3")
+	addContainer(t, tx, nodeID1, "c4")
+	addContainer(t, tx, nodeID1, "c5")
+
+	addContainerConfig(t, tx, "c1", "snapshots.schedule", "@daily")
+	addContainerConfig(t, tx, "c3", "snapshots.schedule", "@daily")
+	addContainerConfig(t, tx, "c5", "snapshots.schedule", "")
+
+	_, err = tx.Tx().Exec("INSERT INTO profiles(name, project_id, description) VALUES ('p1', 1, '')")
+	require.NoError(t, err)
+
+	_, err = tx.Tx().Exec("INSERT INTO profiles_config(profile_id, key, value) VALUES ((SELECT id FROM profiles WHERE name = 'p1'), 'snapshots.schedule', '@hourly')")
+	require.NoError(t, err)
+
+	_, err = tx.Tx().Exec("INSERT INTO instances_profiles(instance_id, profile_id, apply_order) VALUES (?, (SELECT id FROM profiles WHERE name = 'p1'), 1)", getContainerID(t, tx, "c4"))
+	require.NoError(t, err)
+
+	ids, err := tx.GetLocalInstanceIDsWithConfig(context.Background(), "snapshots.schedule")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []int{1, 4}, ids)
+
+	names := []string{}
+	err = tx.InstanceListByID(context.Background(), func(inst db.InstanceArgs, p api.Project) error {
+		names = append(names, inst.Name)
+		if inst.Name == "c4" {
+			assert.Len(t, inst.Profiles, 1)
+			assert.Equal(t, "@hourly", inst.Profiles[0].Config["snapshots.schedule"])
+		}
+
+		return nil
+	}, ids)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"c1", "c4"}, names)
+
+	ids, err = tx.GetLocalInstanceIDsWithConfig(context.Background(), "snapshots.expiry")
+	require.NoError(t, err)
+	assert.Empty(t, ids)
 }
 
 func TestGetInstancePool(t *testing.T) {

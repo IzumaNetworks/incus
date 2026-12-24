@@ -5,27 +5,27 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/cowsql/go-cowsql/cluster/membership"
 	"github.com/cowsql/go-cowsql/driver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lxc/incus/v6/internal/server/certificate"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterConfig "github.com/lxc/incus/v6/internal/server/cluster/config"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/osarch"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/tls/tlstest"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/endpoints"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/osarch"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/tls/tlstest"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 func init() {
@@ -41,17 +41,8 @@ func TestBootstrap_UnmetPreconditions(t *testing.T) {
 		error string
 	}{
 		{
-			func(f *membershipFixtures) {
-				f.ClusterAddress("1.2.3.4:666")
-				f.RaftNode("5.6.7.8:666")
-				filename := filepath.Join(f.state.OS.VarDir, "cluster.crt")
-				_ = os.WriteFile(filename, []byte{}, 0o644)
-			},
-			"Inconsistent state: found leftover cluster certificate",
-		},
-		{
 			func(*membershipFixtures) {},
-			"No cluster.https_address config is set on this member",
+			"No cluster address config is set on this member",
 		},
 		{
 			func(f *membershipFixtures) {
@@ -64,14 +55,14 @@ func TestBootstrap_UnmetPreconditions(t *testing.T) {
 			func(f *membershipFixtures) {
 				f.RaftNode("5.6.7.8:666")
 			},
-			"Inconsistent state: found leftover entries in raft_nodes",
+			"Inconsistent state: found leftover entries in member cache",
 		},
 		{
 			func(f *membershipFixtures) {
 				f.ClusterAddress("1.2.3.4:666")
 				f.ClusterNode("5.6.7.8:666")
 			},
-			"Inconsistent state: Found leftover entries in cluster members",
+			"Inconsistent state: Found leftover cluster members",
 		},
 	}
 
@@ -86,37 +77,42 @@ func TestBootstrap_UnmetPreconditions(t *testing.T) {
 			state.ServerCert = func() *localtls.CertInfo { return serverCert }
 
 			gateway := newGateway(t, state.DB.Node, serverCert, state)
-			defer func() { _ = gateway.Shutdown() }()
+			cluster.SetClusterDB(gateway, state.DB.Cluster)
+			defer func() { _ = gateway.ShutdownServer() }()
 
-			err := cluster.Bootstrap(state, gateway, "buzz")
+			err := membership.Bootstrap(gateway, "buzz")
 			assert.EqualError(t, err, c.error)
 		})
 	}
 }
 
 func TestBootstrap(t *testing.T) {
-	state, cleanup := state.NewTestState(t)
+	s, cleanup := state.NewTestState(t)
 	defer cleanup()
 
 	serverCert := tlstest.TestingKeyPair(t)
-	state.ServerCert = func() *localtls.CertInfo { return serverCert }
+	s.ServerCert = func() *localtls.CertInfo { return serverCert }
 
-	gateway := newGateway(t, state.DB.Node, serverCert, state)
-	defer func() { _ = gateway.Shutdown() }()
+	gateway := newGateway(t, s.DB.Node, serverCert, s)
+	cluster.SetClusterDB(gateway, s.DB.Cluster)
+	defer func() { _ = gateway.ShutdownServer() }()
 
 	mux := http.NewServeMux()
 	server := newServer(serverCert, mux)
 	defer server.Close()
 
 	address := server.Listener.Addr().String()
-	f := &membershipFixtures{t: t, state: state}
+	f := &membershipFixtures{t: t, state: s}
 	f.ClusterAddress(address)
 
-	err := cluster.Bootstrap(state, gateway, "buzz")
+	// Initialize Endpoints so the gateway thinks we're listening.
+	s.Endpoints = &endpoints.Endpoints{}
+
+	err := membership.Bootstrap(gateway, "buzz")
 	require.NoError(t, err)
 
 	// The node-local database has now an entry in the raft_nodes table
-	err = state.DB.Node.Transaction(context.Background(), func(ctx context.Context, tx *db.NodeTx) error {
+	err = s.DB.Node.Transaction(context.Background(), func(ctx context.Context, tx *db.NodeTx) error {
 		nodes, err := tx.GetRaftNodes(ctx)
 		require.NoError(t, err)
 		require.Len(t, nodes, 1)
@@ -127,7 +123,7 @@ func TestBootstrap(t *testing.T) {
 	require.NoError(t, err)
 
 	// The cluster database has now an entry in the nodes table
-	err = state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		members, err := tx.GetNodes(ctx)
 		require.NoError(t, err)
 		require.Len(t, members, 1)
@@ -138,18 +134,18 @@ func TestBootstrap(t *testing.T) {
 	require.NoError(t, err)
 
 	// The cluster certificate is in place.
-	assert.True(t, util.PathExists(filepath.Join(state.OS.VarDir, "cluster.crt")))
+	assert.True(t, util.PathExists(filepath.Join(s.OS.VarDir, "cluster.crt")))
 
-	// The dqlite driver is now exposed over the network.
-	for path, handler := range gateway.HandlerFuncs(nil, trustedCerts) {
+	// The cowsql driver is now exposed over the network.
+	for path, handler := range gateway.HandlerFuncs(gatewayAccess(t, gateway, nil)) {
 		mux.HandleFunc(path, handler)
 	}
 
-	count, err := cluster.Count(state)
+	count, err := membership.Count(gateway)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count)
 
-	enabled, err := cluster.Enabled(state.DB.Node)
+	enabled, err := membership.Enabled(gateway.Node())
 	require.NoError(t, err)
 	assert.True(t, enabled)
 }
@@ -200,7 +196,7 @@ func TestAccept_UnmetPreconditions(t *testing.T) {
 			func(f *membershipFixtures) {
 				f.ClusterNode("5.6.7.8:666")
 			},
-			fmt.Sprintf("The joining server version doesn't match (expected %s with DB schema %d)", version.Version, cluster.SchemaVersion-1),
+			fmt.Sprintf("The joining server version doesn't match (expected %s with DB schema %d, got %d)", version.Version, cluster.SchemaVersion, cluster.SchemaVersion-1),
 		},
 		{
 			"buzz",
@@ -223,11 +219,14 @@ func TestAccept_UnmetPreconditions(t *testing.T) {
 			state.ServerCert = func() *localtls.CertInfo { return serverCert }
 
 			gateway := newGateway(t, state.DB.Node, serverCert, state)
-			defer func() { _ = gateway.Shutdown() }()
+			defer func() { _ = gateway.ShutdownServer() }()
 
 			c.setup(&membershipFixtures{t: t, state: state})
 
-			_, err := cluster.Accept(state, gateway, c.name, c.address, c.schema, c.api, osarch.ARCH_64BIT_INTEL_X86)
+			serverCertx509, err := serverCert.PublicKeyX509()
+			require.NoError(t, err)
+
+			_, err = membership.Accept(gateway, serverCertx509, c.name, c.address, c.schema, c.api, osarch.ARCH_64BIT_INTEL_X86)
 			assert.EqualError(t, err, c.error)
 		})
 	}
@@ -235,29 +234,29 @@ func TestAccept_UnmetPreconditions(t *testing.T) {
 
 // When a node gets accepted, it gets included in the raft nodes.
 func TestAccept(t *testing.T) {
-	state, cleanup := state.NewTestState(t)
+	s, cleanup := state.NewTestState(t)
 	defer cleanup()
 
 	serverCert := tlstest.TestingKeyPair(t)
-	state.ServerCert = func() *localtls.CertInfo { return serverCert }
+	s.ServerCert = func() *localtls.CertInfo { return serverCert }
 
-	gateway := newGateway(t, state.DB.Node, serverCert, state)
-	defer func() { _ = gateway.Shutdown() }()
+	gateway := newGateway(t, s.DB.Node, serverCert, s)
+	defer func() { _ = gateway.ShutdownServer() }()
 
-	f := &membershipFixtures{t: t, state: state}
+	f := &membershipFixtures{t: t, state: s}
 	f.RaftNode("1.2.3.4:666")
 	f.ClusterNode("1.2.3.4:666")
 
-	err := state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
-		state.GlobalConfig, err = clusterConfig.Load(ctx, tx)
+		s.GlobalConfig, err = clusterConfig.Load(ctx, tx)
 		if err != nil {
 			return err
 		}
 
 		// Get the local node (will be used if clustered).
-		state.ServerName, err = tx.GetLocalNodeName(ctx)
+		s.ServerName, err = tx.GetLocalNodeName(ctx)
 		if err != nil {
 			return err
 		}
@@ -266,8 +265,12 @@ func TestAccept(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	nodes, err := cluster.Accept(
-		state, gateway, "buzz", "5.6.7.8:666", cluster.SchemaVersion, len(version.APIExtensions), osarch.ARCH_64BIT_INTEL_X86)
+	serverCertx509, err := serverCert.PublicKeyX509()
+	require.NoError(t, err)
+
+	nodes, err := membership.Accept(
+		gateway, serverCertx509, "buzz", "5.6.7.8:666", cluster.SchemaVersion, len(version.APIExtensions), osarch.ARCH_64BIT_INTEL_X86,
+	)
 	assert.NoError(t, err)
 	assert.Len(t, nodes, 2)
 	assert.Equal(t, uint64(1), nodes[0].ID)
@@ -289,20 +292,18 @@ func TestJoin(t *testing.T) {
 	targetState.ServerCert = func() *localtls.CertInfo { return targetCert }
 
 	targetGateway := newGateway(t, targetState.DB.Node, targetCert, targetState)
-	defer func() { _ = targetGateway.Shutdown() }()
+	defer func() { _ = targetGateway.ShutdownServer() }()
 
 	altServerCert := tlstest.TestingAltKeyPair(t)
 	trustedAltServerCert, _ := x509.ParseCertificate(altServerCert.KeyPair().Certificate[0])
 
-	trustedCerts := func() (map[certificate.Type]map[string]x509.Certificate, error) {
-		return map[certificate.Type]map[string]x509.Certificate{
-			certificate.TypeServer: {
-				altServerCert.Fingerprint(): *trustedAltServerCert,
-			},
+	trustedCerts := func() (map[string]x509.Certificate, error) {
+		return map[string]x509.Certificate{
+			altServerCert.Fingerprint(): *trustedAltServerCert,
 		}, nil
 	}
 
-	for path, handler := range targetGateway.HandlerFuncs(nil, trustedCerts) {
+	for path, handler := range targetGateway.HandlerFuncs(gatewayAccess(t, targetGateway, trustedCerts)) {
 		targetMux.HandleFunc(path, handler)
 	}
 
@@ -340,7 +341,8 @@ func TestJoin(t *testing.T) {
 	targetF := &membershipFixtures{t: t, state: targetState}
 	targetF.ClusterAddress(targetAddress)
 
-	err = cluster.Bootstrap(targetState, targetGateway, "buzz")
+	cluster.SetClusterDB(targetGateway, targetState.DB.Cluster)
+	err = membership.Bootstrap(targetGateway, "buzz")
 	require.NoError(t, err)
 
 	err = targetState.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -355,37 +357,37 @@ func TestJoin(t *testing.T) {
 	server := newServer(targetCert, mux)
 	defer server.Close()
 
-	state, cleanup := state.NewTestState(t)
+	s, cleanup := state.NewTestState(t)
 	defer cleanup()
 
-	state.ServerCert = func() *localtls.CertInfo { return altServerCert }
+	s.ServerCert = func() *localtls.CertInfo { return altServerCert }
 
-	gateway := newGateway(t, state.DB.Node, targetCert, state)
+	gateway := newGateway(t, s.DB.Node, targetCert, s)
 
-	defer func() { _ = gateway.Shutdown() }()
+	defer func() { _ = gateway.ShutdownServer() }()
 
-	for path, handler := range gateway.HandlerFuncs(nil, trustedCerts) {
+	for path, handler := range gateway.HandlerFuncs(gatewayAccess(t, gateway, nil)) {
 		mux.HandleFunc(path, handler)
 	}
 
 	address := server.Listener.Addr().String()
 
-	require.NoError(t, state.DB.Cluster.Close())
+	require.NoError(t, s.DB.Cluster.Close())
 
 	store := gateway.NodeStore()
 	dialFunc := gateway.DialFunc()
 
-	state.DB.Cluster, err = db.OpenCluster(context.Background(), "db.bin", store, address, "/unused/db/dir", 5*time.Second, driver.WithDialFunc(dialFunc))
+	s.DB.Cluster, err = db.OpenCluster(context.Background(), "db.bin", store, address, "/unused/db/dir", 5*time.Second, driver.WithDialFunc(dialFunc))
 	require.NoError(t, err)
 
-	err = state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		state.GlobalConfig, err = clusterConfig.Load(ctx, tx)
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		s.GlobalConfig, err = clusterConfig.Load(ctx, tx)
 		if err != nil {
 			return err
 		}
 
 		// Get the local node (will be used if clustered).
-		state.ServerName, err = tx.GetLocalNodeName(ctx)
+		s.ServerName, err = tx.GetLocalNodeName(ctx)
 		if err != nil {
 			return err
 		}
@@ -397,23 +399,28 @@ func TestJoin(t *testing.T) {
 	// Save the other instance of PreparedStmts here.
 	sourceStmts := dbCluster.PreparedStmts
 
-	f := &membershipFixtures{t: t, state: state}
+	f := &membershipFixtures{t: t, state: s}
 	f.ClusterAddress(address)
+
+	serverCertx509, err := altServerCert.PublicKeyX509()
+	require.NoError(t, err)
 
 	// Accept the joining node.
 	dbCluster.PreparedStmts = targetStmts
-	raftNodes, err := cluster.Accept(
-		targetState, targetGateway, "rusp", address, cluster.SchemaVersion, len(version.APIExtensions), osarch.ARCH_64BIT_INTEL_X86)
+	raftNodes, err := membership.Accept(
+		targetGateway, serverCertx509, "rusp", address, cluster.SchemaVersion, len(version.APIExtensions), osarch.ARCH_64BIT_INTEL_X86,
+	)
 	require.NoError(t, err)
 
 	// Actually join the cluster.
 	dbCluster.PreparedStmts = sourceStmts
-	err = cluster.Join(state, gateway, targetCert, altServerCert, "rusp", raftNodes)
+	cluster.SetClusterDB(gateway, s.DB.Cluster)
+	err = membership.Join[any](gateway, gateway.NetworkCert().KeyPair(), "rusp", raftNodes)
 	require.NoError(t, err)
 
 	// The leader now returns an updated list of raft nodes.
 	// The new node is not included to ensure distributed consensus.
-	raftNodes, err = targetGateway.RaftNodes()
+	raftNodes, err = targetGateway.CurrentRaftNodes(context.TODO())
 	require.NoError(t, err)
 	assert.Len(t, raftNodes, 2)
 	assert.Equal(t, uint64(1), raftNodes[0].ID)
@@ -424,16 +431,16 @@ func TestJoin(t *testing.T) {
 	assert.Equal(t, db.RaftStandBy, raftNodes[1].Role)
 
 	// The Count function returns the number of nodes.
-	count, err := cluster.Count(state)
+	count, err := membership.Count(gateway)
 	require.NoError(t, err)
 	assert.Equal(t, 2, count)
 
 	// Leave the cluster.
-	leaving, err := cluster.Leave(state, targetGateway, "rusp", false /* force */, false)
+	leaving, err := membership.Leave[any](targetGateway, "rusp", false /* force */, false)
 	require.NoError(t, err)
 	assert.Equal(t, address, leaving)
 	dbCluster.PreparedStmts = targetStmts
-	err = cluster.Purge(targetState.DB.Cluster, "rusp", false)
+	err = membership.Purge[any](targetGateway, "rusp", false)
 	require.NoError(t, err)
 
 	// The node has gone from the cluster db.
@@ -446,7 +453,7 @@ func TestJoin(t *testing.T) {
 	require.NoError(t, err)
 
 	// The node has gone from the raft cluster.
-	members, err := targetGateway.RaftNodes()
+	members, err := targetGateway.CurrentRaftNodes(context.TODO())
 	require.NoError(t, err)
 	assert.Len(t, members, 1)
 }

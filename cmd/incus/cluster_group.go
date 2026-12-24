@@ -7,16 +7,16 @@ import (
 	"maps"
 	"os"
 	"slices"
-	"sort"
-	"strings"
 
 	"github.com/spf13/cobra"
-	yaml "gopkg.in/yaml.v2"
+	yaml "go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/termios"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 type cmdClusterGroup struct {
@@ -24,66 +24,59 @@ type cmdClusterGroup struct {
 	cluster *cmdCluster
 }
 
-type clusterGroupColumn struct {
-	Name string
-	Data func(api.ClusterGroup) string
-}
-
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroup) Command() *cobra.Command {
+func (c *cmdClusterGroup) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("group")
+	cmd.Use = cli.U("group")
 	cmd.Short = i18n.G("Manage cluster groups")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Manage cluster groups`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage cluster groups`))
 
 	// Assign
 	clusterGroupAssignCmd := cmdClusterGroupAssign{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupAssignCmd.Command())
+	cmd.AddCommand(clusterGroupAssignCmd.command())
 
 	// Create
 	clusterGroupCreateCmd := cmdClusterGroupCreate{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupCreateCmd.Command())
+	cmd.AddCommand(clusterGroupCreateCmd.command())
 
 	// Delete
 	clusterGroupDeleteCmd := cmdClusterGroupDelete{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupDeleteCmd.Command())
+	cmd.AddCommand(clusterGroupDeleteCmd.command())
 
 	// Edit
 	clusterGroupEditCmd := cmdClusterGroupEdit{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupEditCmd.Command())
+	cmd.AddCommand(clusterGroupEditCmd.command())
 
 	// List
-	clusterGroupListCmd := cmdClusterGroupList{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupListCmd.Command())
+	clusterGroupListCmd := cmdClusterGroupList{global: c.global, cluster: c.cluster, lister: &listable[api.ClusterGroup]{global: c.global}}
+	cmd.AddCommand(clusterGroupListCmd.command())
 
 	// Remove
 	clusterGroupRemoveCmd := cmdClusterGroupRemove{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupRemoveCmd.Command())
+	cmd.AddCommand(clusterGroupRemoveCmd.command())
 
 	// Rename
 	clusterGroupRenameCmd := cmdClusterGroupRename{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupRenameCmd.Command())
+	cmd.AddCommand(clusterGroupRenameCmd.command())
 
 	// Get
 	clusterGroupGetCmd := cmdClusterGroupGet{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupGetCmd.Command())
+	cmd.AddCommand(clusterGroupGetCmd.command())
 
 	// Set
 	clusterGroupSetCmd := cmdClusterGroupSet{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupSetCmd.Command())
+	cmd.AddCommand(clusterGroupSetCmd.command())
 
 	// Unset
-	clusterGroupUnsetCmd := cmdClusterGroupUnset{global: c.global, cluster: c.cluster, clusterSet: &clusterGroupSetCmd}
-	cmd.AddCommand(clusterGroupUnsetCmd.Command())
+	clusterGroupUnsetCmd := cmdClusterGroupUnset{global: c.global, cluster: c.cluster, clusterGroupSet: &clusterGroupSetCmd}
+	cmd.AddCommand(clusterGroupUnsetCmd.command())
 
 	// Show
 	clusterGroupShowCmd := cmdClusterGroupShow{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupShowCmd.Command())
+	cmd.AddCommand(clusterGroupShowCmd.command())
 
 	// Add
 	clusterGroupAddCmd := cmdClusterGroupAdd{global: c.global, cluster: c.cluster}
-	cmd.AddCommand(clusterGroupAddCmd.Command())
+	cmd.AddCommand(clusterGroupAddCmd.command())
 
 	return cmd
 }
@@ -94,22 +87,25 @@ type cmdClusterGroupAssign struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupAssign) Command() *cobra.Command {
+var cmdClusterGroupAssignUsage = u.Usage{u.Member.Remote(), u.Group.List(1)}
+
+func (c *cmdClusterGroupAssign) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("assign", i18n.G("[<remote>:]<member> <group>"))
+	cmd.Use = cli.U("assign", cmdClusterGroupAssignUsage...)
 	cmd.Aliases = []string{"apply"}
 	cmd.Short = i18n.G("Assign sets of groups to cluster members")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Assign sets of groups to cluster members`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Assign sets of groups to cluster members`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
-		`incus cluster group assign foo default,bar
+		`incus cluster group assign foo default bar
     Set the groups for "foo" to "default" and "bar".
 
 incus cluster group assign foo default
-    Reset "foo" to only using the "default" cluster group.`))
+    Reset "foo" to only using the "default" cluster group.`,
+	))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -126,49 +122,29 @@ incus cluster group assign foo default
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupAssign) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupAssign) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupAssignUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
+	groups := parsed[1]
 
-	// Assign the cluster group
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster member name"))
-	}
-
-	member, etag, err := resource.server.GetClusterMember(resource.name)
+	member, etag, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
-	if args[1] != "" {
-		member.Groups = strings.Split(args[1], ",")
-	} else {
-		member.Groups = nil
-	}
-
-	err = resource.server.UpdateClusterMember(resource.name, member.Writable(), etag)
+	member.Groups = groups.StringList
+	err = d.UpdateClusterMember(memberName, member.Writable(), etag)
 	if err != nil {
 		return err
-	}
-
-	if args[1] == "" {
-		args[1] = i18n.G("(none)")
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Cluster member %s added to cluster groups %s")+"\n", resource.name, args[1])
+		fmt.Printf(i18n.G("Cluster member %s added to cluster groups %v")+"\n", formatRemote(c.global.conf, parsed[0]), groups.StringList)
 	}
 
 	return nil
@@ -182,22 +158,23 @@ type cmdClusterGroupCreate struct {
 	flagDescription string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupCreate) Command() *cobra.Command {
+var cmdClusterGroupCreateUsage = u.Usage{u.NewName(u.Group).Remote()}
+
+func (c *cmdClusterGroupCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<group>"))
+	cmd.Use = cli.U("create", cmdClusterGroupCreateUsage...)
 	cmd.Short = i18n.G("Create a cluster group")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Create a cluster group`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Create a cluster group`))
 
 	cmd.Example = cli.FormatSection("", i18n.G(`incus cluster group create g1
+    Create a cluster group named g1
 
 incus cluster group create g1 < config.yaml
-	Create a cluster group with configuration from config.yaml`))
+    Create a cluster group named g1 with configuration from config.yaml`))
 
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Cluster group description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Cluster group description"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -210,44 +187,32 @@ incus cluster group create g1 < config.yaml
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupCreate) Run(cmd *cobra.Command, args []string) error {
-	var stdinData api.ClusterGroupPut
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// If stdin isn't a terminal, read text from it
-	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return err
-		}
-
-		err = yaml.Unmarshal(contents, &stdinData)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	groupName := parsed[0].RemoteObject.String
+	var stdinData api.ClusterGroupPut
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster group name"))
+	// If stdin isn't a terminal, read text from it
+	if !termios.IsTerminal(getStdinFd()) {
+		loader, err := yaml.NewLoader(os.Stdin)
+		if err != nil {
+			return err
+		}
+
+		err = loader.Load(&stdinData)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
 	}
 
 	// Create the cluster group
 	group := api.ClusterGroupsPost{
-		Name:            resource.name,
+		Name:            groupName,
 		ClusterGroupPut: stdinData,
 	}
 
@@ -255,13 +220,13 @@ func (c *cmdClusterGroupCreate) Run(cmd *cobra.Command, args []string) error {
 		group.Description = c.flagDescription
 	}
 
-	err = resource.server.CreateClusterGroup(group)
+	err = d.CreateClusterGroup(group)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Cluster group %s created")+"\n", resource.name)
+		fmt.Printf(i18n.G("Cluster group %s created")+"\n", formatRemote(c.global.conf, parsed[0]))
 	}
 
 	return nil
@@ -273,56 +238,48 @@ type cmdClusterGroupDelete struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupDelete) Command() *cobra.Command {
+var cmdClusterGroupDeleteUsage = u.Usage{u.Group.Remote().List(1)}
+
+func (c *cmdClusterGroupDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<group>"))
+	cmd.Use = cli.U("delete", cmdClusterGroupDeleteUsage...)
 	cmd.Aliases = []string{"rm"}
-	cmd.Short = i18n.G("Delete a cluster group")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Delete a cluster group`))
+	cmd.Short = i18n.G("Delete cluster groups")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Delete cluster groups`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
-	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) == 0 {
-			return c.global.cmpClusterGroups(toComplete)
-		}
-
-		return nil, cobra.ShellCompDirectiveNoFileComp
+	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return c.global.cmpClusterGroups(toComplete)
 	}
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	var errs []error
+	for _, p := range parsed[0].List {
+		d := p.RemoteServer
+		groupName := p.RemoteObject.String
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster group name"))
+		// Delete the cluster group
+		err = d.DeleteClusterGroup(groupName)
+		if err == nil {
+			if !c.global.flagQuiet {
+				fmt.Printf(i18n.G("Cluster group %s deleted")+"\n", formatRemote(c.global.conf, p))
+			}
+		} else {
+			errs = append(errs, err)
+		}
 	}
 
-	// Delete the cluster group
-	err = resource.server.DeleteClusterGroup(resource.name)
-	if err != nil {
-		return err
-	}
-
-	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Cluster group %s deleted")+"\n", resource.name)
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 
 	return nil
@@ -334,15 +291,15 @@ type cmdClusterGroupEdit struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupEdit) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<group>"))
-	cmd.Short = i18n.G("Edit a cluster group")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Edit a cluster group`))
+var cmdClusterGroupEditUsage = u.Usage{u.Group.Remote()}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupEdit) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("edit", cmdClusterGroupEditUsage...)
+	cmd.Short = i18n.G("Edit a cluster group")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Edit a cluster group`))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -355,56 +312,45 @@ func (c *cmdClusterGroupEdit) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupEdit) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster group name"))
-	}
+	d := parsed[0].RemoteServer
+	groupName := parsed[0].RemoteObject.String
 
 	// If stdin isn't a terminal, read text from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin)
 		if err != nil {
 			return err
 		}
 
 		newdata := api.ClusterGroupPut{}
 
-		err = yaml.Unmarshal(contents, &newdata)
-		if err != nil {
+		err = loader.Load(&newdata)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
-		return resource.server.UpdateClusterGroup(resource.name, newdata, "")
+		return d.UpdateClusterGroup(groupName, newdata, "")
 	}
 
 	// Extract the current value
-	group, etag, err := resource.server.GetClusterGroup(resource.name)
+	group, etag, err := d.GetClusterGroup(groupName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(group)
+	data, err := yaml.Dump(group, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	// Spawn the editor
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
@@ -413,9 +359,9 @@ func (c *cmdClusterGroupEdit) Run(cmd *cobra.Command, args []string) error {
 		// Parse the text received from the editor
 		newdata := api.ClusterGroupPut{}
 
-		err = yaml.Unmarshal(content, &newdata)
+		err = yaml.Load(content, &newdata)
 		if err == nil {
-			err = resource.server.UpdateClusterGroup(resource.name, newdata, etag)
+			err = d.UpdateClusterGroup(groupName, newdata, etag)
 		}
 
 		// Respawn the editor
@@ -428,7 +374,7 @@ func (c *cmdClusterGroupEdit) Run(cmd *cobra.Command, args []string) error {
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -446,52 +392,33 @@ func (c *cmdClusterGroupEdit) Run(cmd *cobra.Command, args []string) error {
 func (c *cmdClusterGroupEdit) helpTemplate() string {
 	return i18n.G(
 		`### This is a YAML representation of the cluster group.
-### Any line starting with a '# will be ignored.`)
+### Any line starting with a '# will be ignored.`,
+	)
 }
 
 // List.
 type cmdClusterGroupList struct {
 	global  *cmdGlobal
 	cluster *cmdCluster
-
-	flagFormat  string
-	flagColumns string
+	lister  *listable[api.ClusterGroup]
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupList) Command() *cobra.Command {
+var cmdClusterGroupListUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdClusterGroupList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]"))
+	cmd.Use = cli.U("list", cmdClusterGroupListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List all the cluster groups")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List all the cluster groups
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List all the cluster groups"))
 
-Default column layout: ndm
+	c.lister.init(cmd, "ndm", map[rune]listColumn[api.ClusterGroup]{
+		'n': {i18n.G("NAME"), i18n.G("Name"), c.clusterGroupNameColumnData},
+		'm': {i18n.G("MEMBERS"), i18n.G("Members"), c.membersColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+	})
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  n - Name
-  d - Description
-  m - Member`))
-
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultClusterGroupColumns, i18n.G("Columns")+"``")
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -502,36 +429,6 @@ Pre-defined column shorthand chars:
 	}
 
 	return cmd
-}
-
-const defaultClusterGroupColumns = "ndm"
-
-func (c *cmdClusterGroupList) parseColumns() ([]clusterGroupColumn, error) {
-	columnsShorthandMap := map[rune]clusterGroupColumn{
-		'n': {i18n.G("NAME"), c.clusterGroupNameColumnData},
-		'm': {i18n.G("MEMBERS"), c.membersColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []clusterGroupColumn{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdClusterGroupList) clusterGroupNameColumnData(group api.ClusterGroup) string {
@@ -546,29 +443,16 @@ func (c *cmdClusterGroupList) membersColumnData(group api.ClusterGroup) string {
 	return fmt.Sprintf("%d", len(group.Members))
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	remote := ""
-	if len(args) == 1 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdClusterGroupList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
 
 	// Check if clustered
-	cluster, _, err := resource.server.GetCluster()
+	cluster, _, err := d.GetCluster()
 	if err != nil {
 		return err
 	}
@@ -577,36 +461,12 @@ func (c *cmdClusterGroupList) Run(cmd *cobra.Command, args []string) error {
 		return errors.New(i18n.G("Server isn't part of a cluster"))
 	}
 
-	groups, err := resource.server.GetClusterGroups()
+	groups, err := d.GetClusterGroups()
 	if err != nil {
 		return err
 	}
 
-	// Parse column flags.
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
-	}
-
-	// Render the table
-	data := [][]string{}
-	for _, group := range groups {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(group))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, groups)
+	return c.lister.run(groups)
 }
 
 // Remove.
@@ -615,15 +475,17 @@ type cmdClusterGroupRemove struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupRemove) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("remove", i18n.G("[<remote>:]<member> <group>"))
-	cmd.Short = i18n.G("Remove member from group")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Remove a cluster member from a cluster group`))
+var cmdClusterGroupRemoveUsage = u.Usage{u.Member.Remote(), u.Group}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupRemove) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("remove", cmdClusterGroupRemoveUsage...)
+	cmd.Short = i18n.G("Remove member from group")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Remove a cluster member from a cluster group`,
+	))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -640,54 +502,44 @@ func (c *cmdClusterGroupRemove) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupRemove) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupRemove) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupRemoveUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster member name"))
-	}
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
+	group := parsed[1].String
 
 	// Remove the cluster group
-	member, etag, err := resource.server.GetClusterMember(resource.name)
+	member, etag, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
-	if !slices.Contains(member.Groups, args[1]) {
-		return fmt.Errorf(i18n.G("Cluster group %s isn't currently applied to %s"), args[1], resource.name)
+	if !slices.Contains(member.Groups, group) {
+		return fmt.Errorf(i18n.G("Cluster group %s isn't currently applied to %s"), group, memberName)
 	}
 
 	groups := []string{}
-	for _, group := range member.Groups {
-		if group == args[1] {
+	for _, g := range member.Groups {
+		if g == group {
 			continue
 		}
 
-		groups = append(groups, group)
+		groups = append(groups, g)
 	}
 
 	member.Groups = groups
 
-	err = resource.server.UpdateClusterMember(resource.name, member.Writable(), etag)
+	err = d.UpdateClusterMember(memberName, member.Writable(), etag)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Cluster member %s removed from group %s")+"\n", resource.name, args[1])
+		fmt.Printf(i18n.G("Cluster member %s removed from group %s")+"\n", formatRemote(c.global.conf, parsed[0]), group)
 	}
 
 	return nil
@@ -699,16 +551,16 @@ type cmdClusterGroupRename struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupRename) Command() *cobra.Command {
+var cmdClusterGroupRenameUsage = u.Usage{u.Group.Remote(), u.NewName(u.Group)}
+
+func (c *cmdClusterGroupRename) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("rename", i18n.G("[<remote>:]<group> <new-name>"))
+	cmd.Use = cli.U("rename", cmdClusterGroupRenameUsage...)
 	cmd.Aliases = []string{"mv"}
 	cmd.Short = i18n.G("Rename a cluster group")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Rename a cluster group`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Rename a cluster group`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -721,30 +573,24 @@ func (c *cmdClusterGroupRename) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupRename) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupRename) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupRenameUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	groupName := parsed[0].RemoteObject.String
+	newGroupName := parsed[1].String
 
 	// Perform the rename
-	err = resource.server.RenameClusterGroup(resource.name, api.ClusterGroupPost{Name: args[1]})
+	err = d.RenameClusterGroup(groupName, api.ClusterGroupPost{Name: newGroupName})
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Cluster group %s renamed to %s")+"\n", resource.name, args[1])
+		fmt.Printf(i18n.G("Cluster group %s renamed to %s")+"\n", formatRemote(c.global.conf, parsed[0]), newGroupName)
 	}
 
 	return nil
@@ -756,15 +602,15 @@ type cmdClusterGroupShow struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupShow) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<group>"))
-	cmd.Short = i18n.G("Show cluster group configurations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show cluster group configurations`))
+var cmdClusterGroupShowUsage = u.Usage{u.Group.Remote()}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupShow) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("show", cmdClusterGroupShowUsage...)
+	cmd.Short = i18n.G("Show cluster group configurations")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Show cluster group configurations`))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -777,39 +623,27 @@ func (c *cmdClusterGroupShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster group name"))
-	}
+	d := parsed[0].RemoteServer
+	groupName := parsed[0].RemoteObject.String
 
 	// Show the cluster group
-	group, _, err := resource.server.GetClusterGroup(resource.name)
+	group, _, err := d.GetClusterGroup(groupName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&group)
+	data, err := yaml.Dump(&group, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("%s", data)
-
+	fmt.Print(string(data))
 	return nil
 }
 
@@ -819,15 +653,17 @@ type cmdClusterGroupAdd struct {
 	cluster *cmdCluster
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupAdd) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("add", i18n.G("[<remote>:]<member> <group>"))
-	cmd.Short = i18n.G("Add member to group")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Add a cluster member to a cluster group`))
+var cmdClusterGroupAddUsage = u.Usage{u.Member.Remote(), u.Group}
 
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupAdd) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("add", cmdClusterGroupAddUsage...)
+	cmd.Short = i18n.G("Add member to group")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Add a cluster member to a cluster group`,
+	))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -844,45 +680,35 @@ func (c *cmdClusterGroupAdd) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupAdd) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupAdd) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupAddUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing cluster member name"))
-	}
+	d := parsed[0].RemoteServer
+	memberName := parsed[0].RemoteObject.String
+	groupName := parsed[1].String
 
 	// Retrieve cluster member information.
-	member, etag, err := resource.server.GetClusterMember(resource.name)
+	member, etag, err := d.GetClusterMember(memberName)
 	if err != nil {
 		return err
 	}
 
-	if slices.Contains(member.Groups, args[1]) {
-		return fmt.Errorf(i18n.G("Cluster member %s is already in group %s"), resource.name, args[1])
+	if slices.Contains(member.Groups, groupName) {
+		return fmt.Errorf(i18n.G("Cluster member %s is already in group %s"), memberName, groupName)
 	}
 
-	member.Groups = append(member.Groups, args[1])
+	member.Groups = append(member.Groups, groupName)
 
-	err = resource.server.UpdateClusterMember(resource.name, member.Writable(), etag)
+	err = d.UpdateClusterMember(memberName, member.Writable(), etag)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Cluster member %s added to group %s")+"\n", resource.name, args[1])
+		fmt.Printf(i18n.G("Cluster member %s added to group %s")+"\n", formatRemote(c.global.conf, parsed[0]), groupName)
 	}
 
 	return nil
@@ -896,15 +722,16 @@ type cmdClusterGroupGet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupGet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("get", i18n.G("[<remote>:]<group> <key>"))
-	cmd.Short = i18n.G("Get values for cluster group configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterGroupGetUsage = u.Usage{u.Group.Remote(), u.Key}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Get the key as a cluster group property"))
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupGet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("get", cmdClusterGroupGetUsage...)
+	cmd.Short = i18n.G("Get values for cluster group configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Get the key as a cluster group property"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -921,24 +748,18 @@ func (c *cmdClusterGroupGet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupGet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdClusterGroupGet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupGetUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	groupName := parsed[0].RemoteObject.String
+	key := parsed[1].String
 
 	// Get the group information
-	group, _, err := resource.server.GetClusterGroup(resource.name)
+	group, _, err := d.GetClusterGroup(groupName)
 	if err != nil {
 		return err
 	}
@@ -947,16 +768,16 @@ func (c *cmdClusterGroupGet) Run(cmd *cobra.Command, args []string) error {
 		w := group.Writable()
 		res, err := getFieldByJSONTag(&w, args[1])
 		if err != nil {
-			return fmt.Errorf(i18n.G("The property %q does not exist on the cluster group %q: %v"), args[1], resource.name, err)
+			return fmt.Errorf(i18n.G("The property %q does not exist on the cluster group %q: %v"), key, formatRemote(c.global.conf, parsed[0]), err)
 		}
 
 		fmt.Printf("%v\n", res)
 		return nil
 	}
 
-	value, ok := group.Config[args[1]]
+	value, ok := group.Config[key]
 	if !ok {
-		return fmt.Errorf(i18n.G("The key %q does not exist on cluster group %q"), args[1], resource.name)
+		return fmt.Errorf(i18n.G("The key %q does not exist on cluster group %q"), key, formatRemote(c.global.conf, parsed[0]))
 	}
 
 	fmt.Printf("%s\n", value)
@@ -971,15 +792,16 @@ type cmdClusterGroupSet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupSet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("set", i18n.G("[<remote>:]<group> <key>=<value>..."))
-	cmd.Short = i18n.G("Set a cluster group's configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterGroupSetUsage = u.Usage{u.Group.Remote(), u.LegacyKV.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Set the key as a cluster group property"))
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupSet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("set", cmdClusterGroupSetUsage...)
+	cmd.Short = i18n.G("Set a cluster group's configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Set the key as a cluster group property"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -992,30 +814,19 @@ func (c *cmdClusterGroupSet) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupSet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
-	if err != nil {
-		return err
-	}
-
-	resource := resources[0]
+// set runs the post-parsing command logic.
+func (c *cmdClusterGroupSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	groupName := parsed[0].RemoteObject.String
 
 	// Get the group information
-	group, _, err := resource.server.GetClusterGroup(resource.name)
+	group, _, err := d.GetClusterGroup(groupName)
 	if err != nil {
 		return err
 	}
 
 	// Get the new config keys
-	keys, err := getConfig(args[1:]...)
+	keys, err := kvToMap(parsed[1])
 	if err != nil {
 		return err
 	}
@@ -1039,27 +850,37 @@ func (c *cmdClusterGroupSet) Run(cmd *cobra.Command, args []string) error {
 		maps.Copy(writable.Config, keys)
 	}
 
-	return resource.server.UpdateClusterGroup(resource.name, writable, "")
+	return d.UpdateClusterGroup(groupName, writable, "")
+}
+
+func (c *cmdClusterGroupSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupSetUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
 }
 
 // Unset.
 type cmdClusterGroupUnset struct {
-	global     *cmdGlobal
-	cluster    *cmdCluster
-	clusterSet *cmdClusterGroupSet
+	global          *cmdGlobal
+	cluster         *cmdCluster
+	clusterGroupSet *cmdClusterGroupSet
 
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdClusterGroupUnset) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("unset", i18n.G("[<remote>:]<group> <key>"))
-	cmd.Short = i18n.G("Unset a cluster group's configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), cmd.Short)
+var cmdClusterGroupUnsetUsage = u.Usage{u.Group.Remote(), u.Key.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Unset the key as a cluster group property"))
-	cmd.RunE = c.Run
+func (c *cmdClusterGroupUnset) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("unset", cmdClusterGroupUnsetUsage...)
+	cmd.Short = i18n.G("Unset a cluster group's configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, cmd.Short)
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Unset the keys as cluster group properties"))
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1076,16 +897,12 @@ func (c *cmdClusterGroupUnset) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdClusterGroupUnset) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
+func (c *cmdClusterGroupUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdClusterGroupUnsetUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
-	c.clusterSet.flagIsProperty = c.flagIsProperty
-
-	args = append(args, "")
-	return c.clusterSet.Run(cmd, args)
+	c.clusterGroupSet.flagIsProperty = c.flagIsProperty
+	return unsetKey(c.clusterGroupSet, cmd, parsed)
 }

@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/sys"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const (
@@ -48,22 +48,12 @@ func Init() error {
 	// Fill in aaCacheDir.
 	basePath := filepath.Join(aaPath, "cache")
 
-	// Multiple policy cache directories were only added in v2.13.
-	minVer, err := version.NewDottedVersion("2.13")
+	output, err := subprocess.RunCommand("apparmor_parser", "-L", basePath, "--print-cache-dir")
 	if err != nil {
 		return err
 	}
 
-	if aaVersion.Compare(minVer) < 0 {
-		aaCacheDir = basePath
-	} else {
-		output, err := subprocess.RunCommand("apparmor_parser", "-L", basePath, "--print-cache-dir")
-		if err != nil {
-			return err
-		}
-
-		aaCacheDir = strings.TrimSpace(output)
-	}
+	aaCacheDir = strings.TrimSpace(output)
 
 	return nil
 }
@@ -184,7 +174,13 @@ func unloadProfile(sysOS *sys.OS, fullName string, name string) error {
 
 // deleteProfile unloads and delete profile and cache for a profile.
 func deleteProfile(sysOS *sys.OS, fullName string, name string) error {
+	// The profile file is written whether or not AppArmor is in use.
 	if !sysOS.AppArmorAvailable || !sysOS.AppArmorAdmin {
+		err := os.Remove(filepath.Join(aaPath, "profiles", name))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("Failed to remove %s: %w", filepath.Join(aaPath, "profiles", name), err)
+		}
+
 		return nil
 	}
 
@@ -221,12 +217,7 @@ func parserSupports(sysOS *sys.OS, feature string) (bool, error) {
 	}
 
 	if feature == "unix" {
-		minVer, err := version.NewDottedVersion("2.10.95")
-		if err != nil {
-			return false, err
-		}
-
-		return aaVersion.Compare(minVer) >= 0, nil
+		return true, nil
 	}
 
 	if feature == "userns" {
@@ -260,4 +251,18 @@ func profileName(prefix string, name string) string {
 	}
 
 	return fmt.Sprintf("incus-%s", name)
+}
+
+// libraryPaths returns the entries of LD_LIBRARY_PATH, skipping empty ones.
+func libraryPaths() []string {
+	paths := []string{}
+	for _, path := range strings.Split(os.Getenv("LD_LIBRARY_PATH"), ":") {
+		if path == "" {
+			continue
+		}
+
+		paths = append(paths, path)
+	}
+
+	return paths
 }

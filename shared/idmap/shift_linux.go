@@ -261,16 +261,21 @@ static void *posix_entry_next(void *value)
 static pid_t do_clone(int (*fn)(void *), void *arg, int flags)
 {
 	void *stack;
+	pid_t pid;
 
 	stack = malloc(__STACK_SIZE);
 	if (!stack)
 		return -ENOMEM;
 
 #ifdef __ia64__
-	return __clone2(fn, stack, __STACK_SIZE, flags | SIGCHLD, arg, NULL);
+	pid = __clone2(fn, stack, __STACK_SIZE, flags | SIGCHLD, arg, NULL);
 #else
-	return clone(fn, stack + __STACK_SIZE, flags | SIGCHLD, arg, NULL);
+	pid = clone(fn, stack + __STACK_SIZE, flags | SIGCHLD, arg, NULL);
 #endif
+
+	// The child runs on its own copy of the address space.
+	free(stack);
+	return pid;
 }
 
 static int get_userns_fd_cb(void *data)
@@ -409,8 +414,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	_ "github.com/lxc/incus/v6/shared/cgo" // Used by cgo
-	"github.com/lxc/incus/v6/shared/logger"
+	_ "github.com/lxc/incus/v7/shared/cgo" // Used by cgo
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // ShiftOwner updates the uid and gid for a file within a specific basepath.
@@ -522,9 +528,9 @@ func shiftACLType(path string, aclType int, shiftIDs func(uid int64, gid int64) 
 		// Shift the value
 		newID := int64(-1)
 		if tag == C.ACL_USER {
-			newID, _ = shiftIDs((int64)(*idp), -1)
+			newID, _ = shiftIDs(int64(*idp), -1)
 		} else {
-			_, newID = shiftIDs(-1, (int64)(*idp))
+			_, newID = shiftIDs(-1, int64(*idp))
 		}
 
 		// Skip values that are out of range.
@@ -559,8 +565,8 @@ func SupportsVFS3FSCaps(prefix string) bool {
 		return false
 	}
 
-	defer func() { _ = tmpfile.Close() }()
-	defer func() { _ = os.Remove(tmpfile.Name()) }()
+	defer logger.WarnOnError(tmpfile.Close, "Failed to close temporary file")
+	defer logger.WarnOnError(func() error { return os.Remove(tmpfile.Name()) }, "Failed to remove temporary file")
 
 	err = os.Chmod(tmpfile.Name(), 0o001)
 	if err != nil {
@@ -698,11 +704,21 @@ const (
 )
 
 // CanIdmapMount checks if the provided path and filesystem can use VFS idmapped mounts.
-func CanIdmapMount(path string, fstype string) bool {
+// An error means the probe itself couldn't run, so the answer isn't known.
+func CanIdmapMount(path string, fstype string) (bool, error) {
+	if util.IsTrue(os.Getenv("INCUS_IDMAPPED_MOUNTS_DISABLE")) {
+		return false, nil
+	}
+
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	cfstype := C.CString(fstype)
 	defer C.free(unsafe.Pointer(cfstype))
 
-	return bool(C.create_detached_idmapped_mount(cpath, cfstype) == 0)
+	ret := C.create_detached_idmapped_mount(cpath, cfstype)
+	if ret == -C.EBADF {
+		return false, errors.New("Failed to create the user namespace for the probe")
+	}
+
+	return ret == 0, nil
 }

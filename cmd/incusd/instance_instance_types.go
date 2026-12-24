@@ -10,17 +10,17 @@ import (
 	"strconv"
 	"strings"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/internal/server/task"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/internal/server/task"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type instanceType struct {
@@ -29,6 +29,9 @@ type instanceType struct {
 
 	// Amount of memory in GiB
 	Memory float32 `yaml:"mem"`
+
+	// Amount of local disk in bytes
+	Disk int64 `yaml:"disk"`
 }
 
 var instanceTypes map[string]map[string]*instanceType
@@ -38,7 +41,7 @@ func instanceSaveCache() error {
 		return nil
 	}
 
-	data, err := yaml.Marshal(&instanceTypes)
+	data, err := yaml.Dump(&instanceTypes, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -61,7 +64,7 @@ func instanceLoadCache() error {
 		return err
 	}
 
-	err = yaml.Unmarshal(content, &instanceTypes)
+	err = yaml.Load(content, &instanceTypes)
 	if err != nil {
 		return err
 	}
@@ -133,7 +136,7 @@ func instanceRefreshTypes(ctx context.Context, s *state.State) error {
 			return ctx.Err()
 		}
 
-		defer func() { _ = resp.Body.Close() }()
+		defer logger.WarnOnError(resp.Body.Close, "Failed to close response body")
 
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("Failed to get %s", url)
@@ -144,7 +147,7 @@ func instanceRefreshTypes(ctx context.Context, s *state.State) error {
 			return err
 		}
 
-		err = yaml.Unmarshal(content, target)
+		err = yaml.Load(content, target)
 		if err != nil {
 			return err
 		}
@@ -169,9 +172,9 @@ func instanceRefreshTypes(ctx context.Context, s *state.State) error {
 		return nil
 	}
 
-	// Get the list of instance type sources
-	sources := map[string]string{}
-	err := downloadParse(".yaml", &sources)
+	// Get the list of clouds
+	clouds := map[string]map[string]string{}
+	err := downloadParse("clouds.yaml", &clouds)
 	if err != nil {
 		if !errors.Is(err, ctx.Err()) {
 			logger.Warnf("Failed to update instance types: %v", err)
@@ -182,9 +185,9 @@ func instanceRefreshTypes(ctx context.Context, s *state.State) error {
 
 	// Parse the individual files
 	newInstanceTypes := map[string]map[string]*instanceType{}
-	for name, filename := range sources {
+	for name := range clouds {
 		types := map[string]*instanceType{}
-		err = downloadParse(filename, &types)
+		err = downloadParse(fmt.Sprintf("%s.yaml", name), &types)
 		if err != nil {
 			logger.Warnf("Failed to update instance types: %v", err)
 			return err
@@ -206,7 +209,7 @@ func instanceRefreshTypes(ctx context.Context, s *state.State) error {
 	return nil
 }
 
-func instanceParseType(value string) (map[string]string, error) {
+func instanceParseType(value string) (map[string]string, int64, error) {
 	sourceName := ""
 	sourceType := ""
 	fields := strings.SplitN(value, ":", 2)
@@ -225,7 +228,7 @@ func instanceParseType(value string) (map[string]string, error) {
 			_, ok := types[sourceType]
 			if ok {
 				if sourceName != "" {
-					return nil, fmt.Errorf("Ambiguous instance type provided: %s", value)
+					return nil, 0, fmt.Errorf("Ambiguous instance type provided: %s", value)
 				}
 
 				sourceName = name
@@ -239,21 +242,24 @@ func instanceParseType(value string) (map[string]string, error) {
 		// Check if it's maybe just a resource limit
 		if sourceName == "" && value != "" {
 			newLimits := instanceType{}
-			fields := strings.Split(value, "-")
-			for _, field := range fields {
-				if len(field) < 2 || (field[0] != 'c' && field[0] != 'm') {
-					return nil, fmt.Errorf("Provided instance type doesn't exist: %s", value)
+			fields := strings.SplitSeq(value, "-")
+			for field := range fields {
+				if len(field) < 2 || (field[0] != 'c' && field[0] != 'm' && field[0] != 'd') {
+					return nil, 0, fmt.Errorf("Provided instance type doesn't exist: %s", value)
 				}
 
 				floatValue, err := strconv.ParseFloat(field[1:], 32)
 				if err != nil {
-					return nil, fmt.Errorf("Bad custom instance type: %s", value)
+					return nil, 0, fmt.Errorf("Bad custom instance type: %s", value)
 				}
 
-				if field[0] == 'c' {
+				switch field[0] {
+				case 'c':
 					newLimits.CPU = float32(floatValue)
-				} else if field[0] == 'm' {
+				case 'm':
 					newLimits.Memory = float32(floatValue)
+				case 'd':
+					newLimits.Disk = int64(floatValue * 1024 * 1024 * 1024)
 				}
 			}
 
@@ -261,7 +267,7 @@ func instanceParseType(value string) (map[string]string, error) {
 		}
 
 		if limits == nil {
-			return nil, fmt.Errorf("Provided instance type doesn't exist: %s", value)
+			return nil, 0, fmt.Errorf("Provided instance type doesn't exist: %s", value)
 		}
 	}
 	out := map[string]string{}
@@ -287,5 +293,5 @@ func instanceParseType(value string) (map[string]string, error) {
 		out["limits.memory"] = fmt.Sprintf("%dMiB", rawLimit)
 	}
 
-	return out, nil
+	return out, limits.Disk, nil
 }

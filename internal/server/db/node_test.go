@@ -10,12 +10,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/osarch"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
 // Add a new raft node.
@@ -37,7 +37,7 @@ func TestNodeAdd(t *testing.T) {
 	assert.Equal(t, "1.2.3.4:666", node.Address)
 	assert.Equal(t, cluster.SchemaVersion, node.Schema)
 	assert.Equal(t, len(version.APIExtensions), node.APIExtensions)
-	assert.Equal(t, [2]int{cluster.SchemaVersion, len(version.APIExtensions)}, node.Version())
+	assert.Equal(t, [2]int{cluster.SchemaVersion, len(version.APIExtensions)}, db.APINodeInfo{NodeInfo: node}.Version())
 	assert.False(t, node.IsOffline(20*time.Second))
 
 	node, err = tx.GetNodeByName(context.Background(), "buzz")
@@ -91,8 +91,8 @@ func TestNodeIsOutdated_OneNodeWithHigherVersion(t *testing.T) {
 	id, err := tx.CreateNode("buzz", "1.2.3.4:666")
 	require.NoError(t, err)
 
-	version := [2]int{cluster.SchemaVersion + 1, len(version.APIExtensions)}
-	err = tx.SetNodeVersion(id, version)
+	ver := [2]int{cluster.SchemaVersion + 1, len(version.APIExtensions)}
+	err = tx.SetNodeVersion(id, ver)
 	require.NoError(t, err)
 
 	outdated, err := tx.NodeIsOutdated(context.Background())
@@ -108,8 +108,8 @@ func TestNodeIsOutdated_OneNodeWithLowerVersion(t *testing.T) {
 	id, err := tx.CreateNode("buzz", "1.2.3.4:666")
 	require.NoError(t, err)
 
-	version := [2]int{cluster.SchemaVersion, len(version.APIExtensions) - 1}
-	err = tx.SetNodeVersion(id, version)
+	ver := [2]int{cluster.SchemaVersion, len(version.APIExtensions) - 1}
+	err = tx.SetNodeVersion(id, ver)
 	require.NoError(t, err)
 
 	outdated, err := tx.NodeIsOutdated(context.Background())
@@ -218,6 +218,38 @@ func TestSetNodeHeartbeat(t *testing.T) {
 
 	node := nodes[1]
 	assert.True(t, node.IsOffline(20*time.Second))
+}
+
+// Members aren't offline when all heartbeats are stale, only the ones behind the latest heartbeat are.
+func TestNodeHeartbeatsStale(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	_, err := tx.CreateNode("buzz", "1.2.3.4:666")
+	require.NoError(t, err)
+
+	_, err = tx.CreateNode("rusp", "5.6.7.8:666")
+	require.NoError(t, err)
+
+	require.NoError(t, tx.SetNodeHeartbeat("0.0.0.0", time.Now().Add(-time.Minute)))
+	require.NoError(t, tx.SetNodeHeartbeat("1.2.3.4:666", time.Now().Add(-time.Minute)))
+	require.NoError(t, tx.SetNodeHeartbeat("5.6.7.8:666", time.Now().Add(-time.Hour)))
+
+	nodes, err := tx.GetNodes(context.Background())
+	require.NoError(t, err)
+	require.Len(t, nodes, 3)
+	assert.False(t, nodes[0].IsOffline(20*time.Second))
+	assert.False(t, nodes[1].IsOffline(20*time.Second))
+	assert.True(t, nodes[2].IsOffline(20*time.Second))
+
+	// A lookup of a single member must still compare it to all the others.
+	node, err := tx.GetNodeByName(context.Background(), "rusp")
+	require.NoError(t, err)
+	assert.True(t, node.IsOffline(20*time.Second))
+
+	result, err := tx.GetInstancesByMemberAddress(context.Background(), 20*time.Second, []string{"default"}, false, "")
+	require.NoError(t, err)
+	assert.NotContains(t, result, "0.0.0.0")
 }
 
 // A node is considered empty only if it has no instances.

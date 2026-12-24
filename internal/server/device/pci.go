@@ -3,15 +3,16 @@ package device
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	pcidev "github.com/lxc/incus/v6/internal/server/device/pci"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 type pci struct {
@@ -19,7 +20,7 @@ type pci struct {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *pci) validateConfig(instConf instance.ConfigReader) error {
+func (d *pci) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -32,7 +33,23 @@ func (d *pci) validateConfig(instConf instance.ConfigReader) error {
 		//  required: yes
 		//  shortdesc: PCI address of the device
 		"address": validate.IsPCIAddress,
+		// gendoc:generate(entity=devices, group=pci, key=firmware)
+		//
+		// ---
+		//  type: bool
+		//  required: no
+		//  default: true
+		//  shortdesc: Whether to expose the device's option ROM to the VM
+		"firmware": validate.Optional(validate.IsBool),
 	}
+
+	// gendoc:generate(entity=devices, group=pci, key=rebar.<N>.size)
+	//
+	// ---
+	//  type: string
+	//  required: no
+	//  shortdesc: Size to set resizable BAR `N` to before passing the device to the VM (for example `8GiB`)
+	rebarValidationRules(rules)
 
 	err := d.config.Validate(rules)
 	if err != nil {
@@ -48,6 +65,17 @@ func (d *pci) validateConfig(instConf instance.ConfigReader) error {
 func (d *pci) validateEnvironment() error {
 	if d.inst.Type() == instancetype.VM && util.IsTrue(d.inst.ExpandedConfig()["migration.stateful"]) {
 		return errors.New("PCI devices cannot be used when migration.stateful is enabled")
+	}
+
+	// If the PCI device is a network device, check its interfaces aren't in use by the host.
+	ents, err := os.ReadDir(filepath.Join("/sys/bus/pci/devices", d.config["address"], "net"))
+	if err == nil {
+		for _, ent := range ents {
+			err = networkInterfaceCheckNotInUse(ent.Name())
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	return validatePCIDevice(d.config["address"])
@@ -85,6 +113,12 @@ func (d *pci) Start() (*deviceConfig.RunConfig, error) {
 		return nil, err
 	}
 
+	// Apply any requested BAR sizes while the device can still be unbound.
+	err = rebarApply(pciDev, d.config, saveData)
+	if err != nil {
+		return nil, err
+	}
+
 	err = pcidev.DeviceDriverOverride(pciDev, "vfio-pci")
 	if err != nil {
 		return nil, fmt.Errorf("Failed to override IOMMU group driver: %w", err)
@@ -93,6 +127,7 @@ func (d *pci) Start() (*deviceConfig.RunConfig, error) {
 	runConf.PCIDevice = append(runConf.PCIDevice,
 		[]deviceConfig.RunConfigItem{
 			{Key: "devName", Value: d.name},
+			{Key: "firmware", Value: d.config["firmware"]},
 			{Key: "pciSlotName", Value: saveData["last_state.pci.slot.name"]},
 			{Key: "pciIOMMUGroup", Value: fmt.Sprintf("%d", pciIOMMUGroup)},
 		}...)
@@ -121,14 +156,17 @@ func (d *pci) Stop() (*deviceConfig.RunConfig, error) {
 
 // postStop is run after the device is removed from the instance.
 func (d *pci) postStop() error {
+	v := d.volatileGet()
+
 	defer func() {
-		_ = d.volatileSet(map[string]string{
+		reset := map[string]string{
 			"last_state.pci.slot.name": "",
 			"last_state.pci.driver":    "",
-		})
-	}()
+		}
 
-	v := d.volatileGet()
+		rebarVolatileReset(reset)
+		_ = d.volatileSet(reset)
+	}()
 
 	// Unbind from vfio-pci and bind back to host driver.
 	if v["last_state.pci.slot.name"] != "" {
@@ -137,7 +175,13 @@ func (d *pci) postStop() error {
 			SlotName: v["last_state.pci.slot.name"],
 		}
 
-		err := pcidev.DeviceDriverOverride(pciDev, v["last_state.pci.driver"])
+		// Put the BARs back to their original sizes while the device is unbound.
+		err := rebarRestore(pciDev, v)
+		if err != nil {
+			return err
+		}
+
+		err = pcidev.DeviceDriverOverride(pciDev, v["last_state.pci.driver"])
 		if err != nil {
 			return err
 		}

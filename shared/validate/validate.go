@@ -3,6 +3,7 @@ package validate
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -19,11 +20,11 @@ import (
 	"github.com/adhocore/gronx"
 	"github.com/google/uuid"
 	"github.com/kballard/go-shellquote"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // And returns a function that runs one or more validators, all must pass without error.
@@ -192,7 +193,7 @@ func IsAny(_ string) error {
 // IsListOf returns a validator for a comma separated list of values.
 func IsListOf(validator func(value string) error) func(value string) error {
 	return func(value string) error {
-		for _, v := range strings.Split(value, ",") {
+		for v := range strings.SplitSeq(value, ",") {
 			v = strings.TrimSpace(v)
 
 			err := validator(v)
@@ -261,6 +262,26 @@ func IsNetworkMAC(value string) error {
 	// Check is valid Ethernet MAC length and delimiter.
 	if err != nil || len(value) != 17 || strings.ContainsAny(value, "-.") {
 		return errors.New("Invalid MAC address, must be 6 bytes of hex separated by colons")
+	}
+
+	return nil
+}
+
+// IsHardwareAddress validates whether the string is a hardware address of any length.
+func IsHardwareAddress(value string) error {
+	_, err := net.ParseMAC(value)
+	if err != nil {
+		return errors.New("Invalid hardware address")
+	}
+
+	return nil
+}
+
+// IsMACPattern validates whether the string is a MAC address pattern.
+func IsMACPattern(value string) error {
+	match, _ := regexp.MatchString(`^(?:[0-9a-fA-FxX]{2}:){5}[0-9a-fA-FxX]{2}$`, value)
+	if !match {
+		return errors.New("Invalid MAC address pattern, must be 6 bytes (hex characters or `x` to denote a wildcard) separated by colons")
 	}
 
 	return nil
@@ -357,7 +378,7 @@ func IsNetworkAddressV4(value string) error {
 }
 
 // IsNetworkAddressCIDRV4 validates an IPv4 address string in CIDR format.
-func IsNetworkAddressCIDRV4(value string) error {
+func IsNetworkAddressCIDRV4(value string, allowSingle bool) error {
 	ip, subnet, err := net.ParseCIDR(value)
 	if err != nil {
 		return err
@@ -365,6 +386,12 @@ func IsNetworkAddressCIDRV4(value string) error {
 
 	if ip.To4() == nil {
 		return fmt.Errorf("Not an IPv4 address %q", value)
+	}
+
+	subnetSize, _ := subnet.Mask.Size()
+	if allowSingle && subnetSize == 32 {
+		// Single addresses are allowed through.
+		return nil
 	}
 
 	if ip.String() == subnet.IP.String() {
@@ -420,7 +447,7 @@ func IsNetworkAddressV6(value string) error {
 }
 
 // IsNetworkAddressCIDRV6 validates an IPv6 address string in CIDR format.
-func IsNetworkAddressCIDRV6(value string) error {
+func IsNetworkAddressCIDRV6(value string, allowSingle bool) error {
 	ip, subnet, err := net.ParseCIDR(value)
 	if err != nil {
 		return err
@@ -428,6 +455,12 @@ func IsNetworkAddressCIDRV6(value string) error {
 
 	if ip.To4() != nil {
 		return fmt.Errorf("Not an IPv6 address %q", value)
+	}
+
+	subnetSize, _ := subnet.Mask.Size()
+	if allowSingle && subnetSize == 128 {
+		// Single addresses are allowed through.
+		return nil
 	}
 
 	if ip.String() == subnet.IP.String() {
@@ -484,6 +517,26 @@ func IsNetworkMTU(value string) error {
 	return nil
 }
 
+// IsBGPCommunity validates whether the string is a standard BGP community (ASN:value).
+func IsBGPCommunity(value string) error {
+	asn, val, found := strings.Cut(value, ":")
+	if !found {
+		return fmt.Errorf("Invalid BGP community %q, expected ASN:value", value)
+	}
+
+	_, err := strconv.ParseUint(asn, 10, 16)
+	if err != nil {
+		return fmt.Errorf("Invalid ASN in BGP community %q: must be between 0 and 65535", value)
+	}
+
+	_, err = strconv.ParseUint(val, 10, 16)
+	if err != nil {
+		return fmt.Errorf("Invalid value in BGP community %q: must be between 0 and 65535", value)
+	}
+
+	return nil
+}
+
 // IsNetworkPort validates an IP port number >= 0 and <= 65535.
 func IsNetworkPort(value string) error {
 	port, err := strconv.ParseUint(value, 10, 32)
@@ -520,6 +573,27 @@ func IsNetworkPortRange(value string) error {
 		if startPort >= endPort {
 			return fmt.Errorf("Start port %d must be lower than end port %d", startPort, endPort)
 		}
+	}
+
+	return nil
+}
+
+// IsSecurityTagList validates a comma-separated list of unique security tags.
+func IsSecurityTagList(value string) error {
+	tagRegex := regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$`)
+
+	seen := map[string]bool{}
+	for tag := range strings.SplitSeq(value, ",") {
+		tag = strings.TrimSpace(tag)
+		if !tagRegex.MatchString(tag) {
+			return fmt.Errorf("Invalid security tag %q", tag)
+		}
+
+		if seen[tag] {
+			return fmt.Errorf("Duplicate security tag %q", tag)
+		}
+
+		seen[tag] = true
 	}
 
 	return nil
@@ -564,7 +638,7 @@ func IsAPIName(value string, allowSlashes bool) error {
 	}
 
 	// Check for special URL characters.
-	reservedChars := []string{"?", "&", "+", "\"", "'", "`", "*"}
+	reservedChars := []string{"$", "?", "&", "+", "\"", "'", "`", "*"}
 	if !allowSlashes {
 		reservedChars = append(reservedChars, "/")
 	}
@@ -576,7 +650,7 @@ func IsAPIName(value string, allowSlashes bool) error {
 	}
 
 	// Check beginning and end.
-	match, err := regexp.MatchString(`^[a-zA-Z0-9]+.*[a-zA-Z0-9]+$`, value)
+	match, err := regexp.MatchString(`^[a-zA-Z0-9]+(.*[a-zA-Z0-9]+)?$`, value)
 	if err != nil {
 		return err
 	}
@@ -588,11 +662,41 @@ func IsAPIName(value string, allowSlashes bool) error {
 	return nil
 }
 
+// IsDeviceName checks whether the provided value is a suitable name for an instance device.
+func IsDeviceName(value string) error {
+	err := IsAPIName(value, false)
+	if err != nil {
+		return err
+	}
+
+	// Device names end up in QEMU identifiers, which only allow a limited character set.
+	match, err := regexp.MatchString(`^[A-Za-z0-9._-]+$`, value)
+	if err != nil {
+		return err
+	}
+
+	if !match {
+		return errors.New("Device names may only contain letters, digits, dots, dashes and underscores")
+	}
+
+	return nil
+}
+
 // IsUUID validates whether a value is a UUID.
 func IsUUID(value string) error {
 	_, err := uuid.Parse(value)
 	if err != nil {
 		return errors.New("Invalid UUID")
+	}
+
+	return nil
+}
+
+// IsSHA256 validates whether a value is a SHA-256 hash in hex form.
+func IsSHA256(value string) error {
+	match, _ := regexp.MatchString(`^[0-9a-f]{64}$`, value)
+	if !match {
+		return errors.New("Invalid SHA-256 hash")
 	}
 
 	return nil
@@ -610,11 +714,12 @@ func IsPCIAddress(value string) error {
 
 // IsCompressionAlgorithm validates whether a value is a valid compression algorithm and is available on the system.
 func IsCompressionAlgorithm(value string) error {
+	// none doesn't need any checking.
 	if value == "none" {
 		return nil
 	}
 
-	// Going to look up tar2sqfs executable binary
+	// Going to look up tar2sqfs executable binary.
 	if value == "squashfs" {
 		value = "tar2sqfs"
 	}
@@ -625,8 +730,41 @@ func IsCompressionAlgorithm(value string) error {
 		return err
 	}
 
+	if len(fields) == 0 {
+		return errors.New("Invalid compressor provided")
+	}
+
+	// Only allow known-safe arguments (compression levels) to avoid argument injection.
+	allowedArgs := []string{"-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9", "--rsyncable"}
+	for _, arg := range fields[1:] {
+		if !slices.Contains(allowedArgs, arg) {
+			return fmt.Errorf("Compression algorithm argument %q isn't allowed", arg)
+		}
+	}
+
+	// Check that we're dealing with a supported option.
+	if !slices.Contains([]string{
+		"bzip2",
+		"gzip",
+		"lz4",
+		"lzma",
+		"pigz",
+		"pzstd",
+		"pxz",
+		"tar2sqfs",
+		"xz",
+		"zstd",
+	}, fields[0]) {
+		return fmt.Errorf("Compression algorithm %q isn't currently supported", fields[0])
+	}
+
+	// Check that the command exists on the system.
 	_, err = exec.LookPath(fields[0])
-	return err
+	if err != nil {
+		return fmt.Errorf("Compression algorithm %q isn't supported on this system", fields[0])
+	}
+
+	return nil
 }
 
 // IsArchitecture validates whether the value is a valid architecture name.
@@ -653,6 +791,10 @@ func IsCron(aliases []string) func(value string) error {
 		// Can be comma+space separated (just commas are valid cron pattern).
 		value = strings.ToLower(value)
 		triggers := strings.Split(value, ", ")
+		if len(triggers) > 64 {
+			return errors.New("Too many cron expressions, at most 64 are allowed")
+		}
+
 		for _, trigger := range triggers {
 			err := isValid(trigger)
 			if err != nil {
@@ -787,29 +929,6 @@ func IsHostname(name string) error {
 	return nil
 }
 
-// IsDeviceName checks name is 1-63 characters long, doesn't start with a full stop and contains only alphanumeric,
-// forward slash, hyphen, colon, underscore and full stop characters.
-func IsDeviceName(name string) error {
-	if len(name) < 1 || len(name) > 63 {
-		return errors.New("Name must be 1-63 characters long")
-	}
-
-	if string(name[0]) == "." {
-		return errors.New(`Name must not start with "." character`)
-	}
-
-	match, err := regexp.MatchString(`^[\/\.\-:_a-zA-Z0-9]+$`, name)
-	if err != nil {
-		return err
-	}
-
-	if !match {
-		return errors.New("Name can only contain alphanumeric, forward slash, hyphen, colon, underscore and full stop characters")
-	}
-
-	return nil
-}
-
 // IsRequestURL checks value is a valid HTTP/HTTPS request URL.
 func IsRequestURL(value string) error {
 	if value == "" {
@@ -845,13 +964,16 @@ func IsCloudInitUserData(value string) error {
 func IsYAML(value string) error {
 	out := struct{}{}
 
-	err := yaml.Unmarshal([]byte(value), &out)
+	err := yaml.Load([]byte(value), &out)
 	if err != nil {
 		return err
 	}
 
 	return nil
 }
+
+// maxCPUSetSize bounds the entries a CPU set may expand to.
+const maxCPUSetSize = 65536
 
 // IsValidCPUSet checks value is a valid CPU set.
 func IsValidCPUSet(value string) error {
@@ -873,9 +995,10 @@ func IsValidCPUSet(value string) error {
 
 	// Handle complex values.
 	cpus := make(map[int64]int)
-	chunks := strings.Split(value, ",")
+	chunks := strings.SplitSeq(value, ",")
+	count := int64(0)
 
-	for _, chunk := range chunks {
+	for chunk := range chunks {
 		if strings.Contains(chunk, "-") {
 			// Range
 			fields := strings.SplitN(chunk, "-", 2)
@@ -890,6 +1013,12 @@ func IsValidCPUSet(value string) error {
 
 			high, err := strconv.ParseInt(fields[1], 10, 64)
 			if err != nil {
+				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			// Refuse what no system can have before expanding.
+			count += high - low + 1
+			if high >= maxCPUSetSize || count > maxCPUSetSize {
 				return fmt.Errorf("Invalid cpuset value: %s", value)
 			}
 
@@ -915,6 +1044,54 @@ func IsValidCPUSet(value string) error {
 	}
 
 	return nil
+}
+
+// ParseCPUTopology parses a CPU topology definition of the form "sockets=2,cores=4,threads=2".
+// Any of the three fields may be omitted, in which case it defaults to 1.
+// It returns the number of sockets, cores (per socket) and threads (per core).
+func ParseCPUTopology(value string) (int, int, int, error) {
+	sockets := 1
+	cores := 1
+	threads := 1
+
+	seen := map[string]bool{}
+	for _, chunk := range util.SplitNTrimSpace(value, ",", -1, true) {
+		fields := util.SplitNTrimSpace(chunk, "=", 2, true)
+		if len(fields) != 2 {
+			return 0, 0, 0, fmt.Errorf("Invalid CPU topology entry: %q", chunk)
+		}
+
+		key := fields[0]
+		if seen[key] {
+			return 0, 0, 0, fmt.Errorf("Duplicate CPU topology entry: %q", key)
+		}
+
+		seen[key] = true
+
+		count, err := strconv.Atoi(fields[1])
+		if err != nil || count < 1 {
+			return 0, 0, 0, fmt.Errorf("Invalid CPU topology value for %q: %q", key, fields[1])
+		}
+
+		switch key {
+		case "sockets":
+			sockets = count
+		case "cores":
+			cores = count
+		case "threads":
+			threads = count
+		default:
+			return 0, 0, 0, fmt.Errorf("Unknown CPU topology entry: %q", key)
+		}
+	}
+
+	return sockets, cores, threads, nil
+}
+
+// IsValidCPUTopology checks value is a valid CPU topology definition.
+func IsValidCPUTopology(value string) error {
+	_, _, _, err := ParseCPUTopology(value)
+	return err
 }
 
 // IsShorterThan checks whether a string is shorter than a specific length.
@@ -952,4 +1129,85 @@ func IsBase64(value string) error {
 	}
 
 	return nil
+}
+
+// IsSELinuxType validates whether the string is valid as SELinux type.
+func IsSELinuxType(value string) error {
+	match, _ := regexp.MatchString(`^[a-z]+[0-9a-z_]*_t$`, value)
+	if !match {
+		return errors.New("Invalid value, must be SELinux type string (e.g. container_init_t)")
+	}
+
+	return nil
+}
+
+// IsSELinuxLevel validates whether the string is valid as SELinux MLS/MCS level.
+func IsSELinuxLevel(value string) error {
+	match, _ := regexp.MatchString(`^s\d+(-s\d+)?(:c\d+(\.c\d+)?(,c\d+(\.c\d+)?)*)?$`, value)
+	if !match {
+		return errors.New("Invalid value, must be SELinux level (e.g. s0:c1,c2)")
+	}
+
+	return nil
+}
+
+// IsRawNVRAMVariable validates whether the string is Base64 encoded, with an optional integer+colon
+// prefix.
+func IsRawNVRAMVariable(value string) error {
+	parts := strings.SplitN(value, ":", 2)
+	value = parts[len(parts)-1]
+	err := IsBase64(value)
+	if err != nil {
+		return fmt.Errorf("Invalid value for NVRAM variable %q: %w", value, err)
+	}
+
+	if len(parts) == 2 {
+		_, err = strconv.ParseUint(parts[0], 0, 32)
+		if err != nil {
+			return fmt.Errorf("Invalid value for NVRAM variable attribute %q: %w", parts[0], err)
+		}
+	}
+
+	return nil
+}
+
+// IsPEM validates whether the string is a valid PEM bundle. This doesn’t validate the content
+// of the individual blocks.
+func IsPEM(bundle bool, armors ...string) func(value string) error {
+	if len(armors) == 0 {
+		armors = []string{"CERTIFICATE"}
+	}
+
+	armorRegex := regexp.MustCompile("^(?:" + strings.Join(armors, "|") + ")$")
+	return func(value string) error {
+		rest := []byte(value)
+		ok := false
+		var block *pem.Block
+		for {
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+
+			if !armorRegex.MatchString(block.Type) {
+				return fmt.Errorf("Unknown armor %s; expected one of %v", block.Type, armors)
+			}
+
+			if ok && !bundle {
+				return errors.New("More than one block found; expected only one")
+			}
+
+			ok = true
+		}
+
+		if !ok {
+			if bundle {
+				return errors.New("Invalid value; must be a PEM bundle")
+			}
+
+			return errors.New("Invalid value; must be a single PEM block")
+		}
+
+		return nil
+	}
 }

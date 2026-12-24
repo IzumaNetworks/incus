@@ -13,30 +13,29 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mdlayher/vsock"
+	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/ports"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/metrics"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/ports"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/metrics"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var (
@@ -45,11 +44,11 @@ var (
 	osMetricsExcludeMountpoints = regexp.MustCompile(`^/(?:dev|proc|sys|var/lib/docker/.+)(?:$|/)`)
 	osMetricsExcludeFilesystems = []string{"autofs", "binfmt_misc", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts", "devtmpfs", "fusectl", "hugetlbfs", "iso9660", "mqueue", "nsfs", "overlay", "proc", "procfs", "pstore", "rpc_pipefs", "securityfs", "selinuxfs", "squashfs", "sysfs", "tracefs"}
 
-	osShutdownSignal       = unix.SIGTERM
-	osExitStatus           = linux.ExitStatus
-	osBaseWorkingDirectory = "/"
-	osMetricsSupported     = true
-	osGuestAPISupport      = true
+	osExitStatus       = linux.ExitStatus
+	osMetricsSupported = true
+	osGuestAPISupport  = true
+	osAgentConfigPath  = "/etc/incus-agent.yml"
+	osVioSerialPath    = "/dev/virtio-ports/org.linuxcontainers.incus"
 )
 
 func osGetEnvironment() (*api.ServerEnvironment, error) {
@@ -125,11 +124,7 @@ func osMountShared(src string, dst string, fstype string, opts []string) error {
 	}
 
 	_, err := subprocess.RunCommand("mount", args...)
-	if err == nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 func osUmount(src string, dst string, fstype string) error {
@@ -577,24 +572,9 @@ func osGetNetworkState() map[string]api.InstanceStateNetwork {
 }
 
 func osGetProcessesState() int64 {
-	pids := []int64{1}
-
-	// Go through the pid list, adding new pids at the end so we go through them all.
-	for i := range pids {
-		fname := fmt.Sprintf("/proc/%d/task/%d/children", pids[i], pids[i])
-		fcont, err := os.ReadFile(fname)
-		if err != nil {
-			// The process terminated during execution of this loop.
-			continue
-		}
-
-		content := strings.Split(string(fcont), " ")
-		for j := range content {
-			pid, err := strconv.ParseInt(content[j], 10, 64)
-			if err == nil {
-				pids = append(pids, pid)
-			}
-		}
+	pids, err := process.Pids()
+	if err != nil {
+		return -1
 	}
 
 	return int64(len(pids))
@@ -785,28 +765,7 @@ func osGetInteractiveConsole(s *execWs) (*os.File, *os.File, error) {
 	return pty, tty, nil
 }
 
-func osPrepareExecCommand(s *execWs, cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential: &syscall.Credential{
-			Uid: s.uid,
-			Gid: s.gid,
-		},
-		// Creates a new session if the calling process is not a process group leader.
-		// The calling process is the leader of the new session, the process group leader of
-		// the new process group, and has no controlling terminal.
-		// This is important to allow remote shells to handle ctrl+c.
-		Setsid: true,
-	}
-
-	// Make the given terminal the controlling terminal of the calling process.
-	// The calling process must be a session leader and not have a controlling terminal already.
-	// This is important as allows ctrl+c to work as expected for non-shell programs.
-	if s.interactive {
-		cmd.SysProcAttr.Setctty = true
-	}
-}
-
-func osHandleExecControl(control api.InstanceExecControl, s *execWs, pty io.ReadWriteCloser, cmd *exec.Cmd, l logger.Logger) {
+func osHandleExecControl(control api.InstanceExecControl, s *execWs, pty io.ReadWriteCloser, proc execProcess, l logger.Logger) {
 	if control.Command == "window-resize" && s.interactive {
 		winchWidth, err := strconv.Atoi(control.Args["width"])
 		if err != nil {
@@ -829,7 +788,7 @@ func osHandleExecControl(control api.InstanceExecControl, s *execWs, pty io.Read
 			}
 		}
 	} else if control.Command == "signal" {
-		err := unix.Kill(cmd.Process.Pid, unix.Signal(control.Signal))
+		err := unix.Kill(proc.Pid(), unix.Signal(control.Signal))
 		if err != nil {
 			l.Debug("Failed forwarding signal", logger.Ctx{"err": err, "signal": control.Signal})
 			return
@@ -904,4 +863,14 @@ func osSetEnv(post *api.InstanceExecPost, env map[string]string) {
 			post.Cwd = "/"
 		}
 	}
+}
+
+// osStepClock moves the system clock forward by the given offset.
+func osStepClock(offset time.Duration) error {
+	_, err := unix.Adjtimex(&unix.Timex{
+		Modes: unix.ADJ_SETOFFSET,
+		Time:  unix.NsecToTimeval(int64(offset)),
+	})
+
+	return err
 }

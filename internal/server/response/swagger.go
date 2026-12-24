@@ -4,7 +4,7 @@
 package response
 
 import (
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // Operation
@@ -80,6 +80,24 @@ type swaggerForbidden struct {
 		Error string `json:"error"`
 
 		// Example: 403
+		ErrorCode int `json:"error_code"`
+	}
+}
+
+// Conflict
+//
+// swagger:response Conflict
+type swaggerConflict struct {
+	// Conflict
+	// in: body
+	Body struct {
+		// Example: error
+		Type string `json:"type"`
+
+		// Example: already exists
+		Error string `json:"error"`
+
+		// Example: 409
 		ErrorCode int `json:"error_code"`
 	}
 }

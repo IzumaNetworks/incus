@@ -15,17 +15,31 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/subprocess"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/subprocess"
 )
 
 // RunWrapper is an optional function that's used to wrap rsync, useful for confinement like AppArmor.
 var RunWrapper func(cmd *exec.Cmd, output string, allowedCmds []string) (func(), error)
 
+// maxErrorOutput is how much of a command's error output is kept, the archive controls how much there is.
+const maxErrorOutput = 1024 * 1024
+
+// nullWriteCloser keeps the beginning of a command's error output and drops the rest.
 type nullWriteCloser struct {
-	*bytes.Buffer
+	buffer *bytes.Buffer
+}
+
+// Write keeps up to maxErrorOutput bytes.
+func (nwc *nullWriteCloser) Write(p []byte) (int, error) {
+	remaining := maxErrorOutput - nwc.buffer.Len()
+	if remaining > 0 {
+		nwc.buffer.Write(p[:min(len(p), remaining)])
+	}
+
+	return len(p), nil
 }
 
 // Close closes the writer.
@@ -49,6 +63,9 @@ func ExtractWithFds(cmdName string, args []string, allowedCmds []string, stdin i
 	cmd.Stdin = stdin
 	cmd.Stdout = output
 	cmd.Stderr = &nullWriteCloser{&buffer}
+
+	// Always run in English so we can do error string matching.
+	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8", "LANGUAGE=en")
 
 	// Call the wrapper if defined.
 	if RunWrapper != nil {
@@ -75,7 +92,8 @@ func ExtractWithFds(cmdName string, args []string, allowedCmds []string, stdin i
 // This can be done before reading to the end of the tarball if desired.
 //
 // This uses RunWrapper if set.
-func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string, outputPath string) (*tar.Reader, context.CancelFunc, error) {
+// A non-negative maxSize bounds the decompressed data, reads fail with ErrDecompressedTooLarge past it.
+func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string, outputPath string, maxSize int64) (*tar.Reader, context.CancelFunc, error) {
 	_, cancelFunc := context.WithCancel(ctx)
 
 	_, err := r.Seek(0, io.SeekStart)
@@ -109,6 +127,14 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 			return nil, cancelFunc, subprocess.NewRunError(unpacker[0], unpacker[1:], err, nil, &buffer)
 		}
 
+		// Close the pipe upon completion.
+		chDone := make(chan struct{}, 1)
+		go func() {
+			err := cmd.Wait()
+			_ = pipeWriter.CloseWithError(err)
+			close(chDone)
+		}()
+
 		ctxCancelFunc := cancelFunc
 
 		// Now that unpacker process has started, wrap context cancel function with one that waits for
@@ -116,19 +142,43 @@ func CompressedTarReader(ctx context.Context, r io.ReadSeeker, unpacker []string
 		cancelFunc = func() {
 			ctxCancelFunc()
 			_ = pipeWriter.Close()
-			_ = cmd.Wait()
+			<-chDone
 
 			if cleanup != nil {
 				cleanup()
 			}
 		}
 
-		tr = tar.NewReader(pipeReader)
+		if maxSize >= 0 {
+			tr = tar.NewReader(&limitedReader{r: pipeReader, limit: maxSize})
+		} else {
+			tr = tar.NewReader(pipeReader)
+		}
 	} else {
 		tr = tar.NewReader(r)
 	}
 
 	return tr, cancelFunc, nil
+}
+
+// ErrDecompressedTooLarge is returned once a tarball decompresses past the allowed size.
+var ErrDecompressedTooLarge = errors.New("Decompressed data exceeds the allowed size")
+
+// limitedReader fails once more than limit bytes went through it.
+type limitedReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	if l.read > l.limit {
+		return n, ErrDecompressedTooLarge
+	}
+
+	return n, err
 }
 
 // Unpack extracts image from archive.
@@ -164,7 +214,7 @@ func Unpack(file string, path string, blockBackend bool, maxMemory int64, tracke
 			return err
 		}
 
-		defer func() { _ = f.Close() }()
+		defer logger.WarnOnError(f.Close, "Failed to close file")
 
 		reader = f
 
@@ -187,6 +237,11 @@ func Unpack(file string, path string, blockBackend bool, maxMemory int64, tracke
 			allowedCmds = append(allowedCmds, unpacker[0])
 		}
 	} else if strings.HasPrefix(extension, ".squashfs") {
+		// Progress tracking with squashfs doesn't work as it needs to seek the file.
+		if tracker != nil && tracker.Handler != nil {
+			tracker.Handler(0, 0)
+		}
+
 		// unsquashfs does not support reading from stdin,
 		// so ProgressTracker is not possible.
 		command = "unsquashfs"
@@ -218,7 +273,7 @@ func Unpack(file string, path string, blockBackend bool, maxMemory int64, tracke
 		return fmt.Errorf("Error opening directory: %w", err)
 	}
 
-	defer func() { _ = outputDir.Close() }()
+	defer logger.WarnOnError(outputDir.Close, "Failed to close directory")
 
 	var readCloser io.ReadCloser
 	if reader != nil {
@@ -235,13 +290,13 @@ func Unpack(file string, path string, blockBackend bool, maxMemory int64, tracke
 			}
 
 			stdErr := runError.StdErr().String()
-			if stdErr == "" {
+			if stdErr == "" || len(stdErr) >= maxErrorOutput {
 				return err
 			}
 
 			// Confirm that all errors are related to character or block devices.
 			found := false
-			for _, line := range strings.Split(stdErr, "\n") {
+			for line := range strings.SplitSeq(stdErr, "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" {
 					continue
@@ -265,16 +320,30 @@ func Unpack(file string, path string, blockBackend bool, maxMemory int64, tracke
 			}
 		}
 
-		// Check if we ran out of space
-		fs := unix.Statfs_t{}
+		// Check if we ran out of space.
+		outOfSpace := false
 
-		err1 := unix.Statfs(path, &fs)
-		if err1 != nil {
-			return err1
+		// Start by checking for the most common unpack error.
+		var runErr subprocess.RunError
+		if errors.As(err, &runErr) && strings.Contains(runErr.StdErr().String(), "No space left on device") {
+			outOfSpace = true
 		}
 
-		// Check if we're running out of space
-		if int64(fs.Bfree) < 10 {
+		// Fallback to checking if we filled the filesystem.
+		if !outOfSpace {
+			fs := unix.Statfs_t{}
+
+			err1 := unix.Statfs(path, &fs)
+			if err1 != nil {
+				return err1
+			}
+
+			if int64(fs.Bfree) < 10 {
+				outOfSpace = true
+			}
+		}
+
+		if outOfSpace {
 			if blockBackend {
 				return errors.New("Unable to unpack image, run out of disk space (consider increasing your pool's volume.size)")
 			}

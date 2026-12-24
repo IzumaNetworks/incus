@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,16 +16,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // cephBlockVolSuffix suffix used for block content type volumes.
@@ -49,6 +52,22 @@ var cephVolTypePrefixes = map[VolumeType]string{
 	VolumeTypeCustom:    db.StoragePoolVolumeTypeNameCustom,
 }
 
+// isRBDNotFoundExitError checks whether an rbd command failed with ENOENT.
+func isRBDNotFoundExitError(err error) bool {
+	runError, ok := errors.AsType[subprocess.RunError](err)
+	if ok {
+		exitError, ok := errors.AsType[*exec.ExitError](runError.Unwrap())
+		if ok {
+			if exitError.ExitCode() == 2 {
+				// ENOENT (no such image or snapshot).
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // osdPoolExists checks whether a given OSD pool exists.
 func (d *ceph) osdPoolExists() (bool, error) {
 	_, err := subprocess.RunCommand(
@@ -59,7 +78,8 @@ func (d *ceph) osdPoolExists() (bool, error) {
 		"pool",
 		"get",
 		d.config["ceph.osd.pool_name"],
-		"size")
+		"size",
+	)
 	if err != nil {
 		status, _ := linux.ExitStatus(err)
 		// If the error status code is 2, the pool definitely doesn't exist.
@@ -74,6 +94,32 @@ func (d *ceph) osdPoolExists() (bool, error) {
 	}
 
 	return true, nil
+}
+
+// rbdListPoolVolumes returns the list of RBD images present in the OSD pool.
+func (d *ceph) rbdListPoolVolumes() ([]string, error) {
+	out, err := subprocess.RunCommand(
+		"rbd",
+		"--id", d.config["ceph.user.name"],
+		"--cluster", d.config["ceph.cluster_name"],
+		"--pool", d.config["ceph.osd.pool_name"],
+		"ls",
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	images := []string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+
+		images = append(images, name)
+	}
+
+	return images, nil
 }
 
 // osdDeletePool destroys an OSD pool.
@@ -93,7 +139,8 @@ func (d *ceph) osdDeletePool() error {
 		"delete",
 		d.config["ceph.osd.pool_name"],
 		d.config["ceph.osd.pool_name"],
-		"--yes-i-really-really-mean-it")
+		"--yes-i-really-really-mean-it",
+	)
 	if err != nil {
 		return err
 	}
@@ -152,7 +199,8 @@ func (d *ceph) rbdDeleteVolume(vol Volume) error {
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
 		"rm",
-		d.getRBDVolumeName(vol, "", false))
+		d.getRBDVolumeName(vol, "", false),
+	)
 	if err != nil {
 		return err
 	}
@@ -165,13 +213,19 @@ func (d *ceph) rbdDeleteVolume(vol Volume) error {
 // in the /dev directory and is therefore necessary in order to mount it.
 func (d *ceph) rbdMapVolume(vol Volume) (string, error) {
 	rbdName := d.getRBDVolumeName(vol, "", false)
+
+	if d.config["ceph.rbd.backend"] == "librbd" {
+		return d.rbdNbdMapVolume(rbdName)
+	}
+
 	devPath, err := subprocess.RunCommand(
 		"rbd",
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
 		"map",
-		rbdName)
+		rbdName,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -193,21 +247,45 @@ func (d *ceph) rbdUnmapVolume(vol Volume, unmapUntilEINVAL bool) error {
 	busyCount := 0
 	rbdVol := d.getRBDVolumeName(vol, "", false)
 
+	// Handle any qemu-nbd mapping.
+	err := d.rbdNbdUnmapVolume(rbdVol, unmapUntilEINVAL)
+	if err != nil {
+		return err
+	}
+
+	// Skip the kernel unmap if the volume isn't mapped through the kernel driver.
+	kernelDevPath, err := d.getRBDKernelMappedDevPath(rbdVol)
+	if err != nil {
+		return err
+	}
+
+	if kernelDevPath == "" {
+		return nil
+	}
+
 	ourDeactivate := false
 
 again:
-	_, err := subprocess.RunCommand(
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	_, err = subprocess.RunCommandContext(
+		ctx,
 		"rbd",
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
 		"unmap",
-		rbdVol)
+		rbdVol,
+	)
+	cancel()
 	if err != nil {
-		var runError subprocess.RunError
-		if errors.As(err, &runError) {
-			var exitError *exec.ExitError
-			if errors.As(runError.Unwrap(), &exitError) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("Timed out unmapping RBD volume %q", rbdVol)
+		}
+
+		runError, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runError.Unwrap())
+			if ok {
 				if exitError.ExitCode() == 22 {
 					// EINVAL (already unmapped).
 					if ourDeactivate {
@@ -247,19 +325,38 @@ again:
 // rbdUnmapVolumeSnapshot unmaps a given RBD snapshot.
 // This is a precondition in order to delete an RBD snapshot can.
 func (d *ceph) rbdUnmapVolumeSnapshot(vol Volume, snapshotName string, unmapUntilEINVAL bool) error {
+	rbdVol := d.getRBDVolumeName(vol, snapshotName, false)
+
+	// Handle any qemu-nbd mapping.
+	err := d.rbdNbdUnmapVolume(rbdVol, unmapUntilEINVAL)
+	if err != nil {
+		return err
+	}
+
+	// Skip the kernel unmap if the snapshot isn't mapped through the kernel driver.
+	kernelDevPath, err := d.getRBDKernelMappedDevPath(rbdVol)
+	if err != nil {
+		return err
+	}
+
+	if kernelDevPath == "" {
+		return nil
+	}
+
 again:
-	_, err := subprocess.RunCommand(
+	_, err = subprocess.RunCommand(
 		"rbd",
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
 		"unmap",
-		d.getRBDVolumeName(vol, snapshotName, false))
+		rbdVol,
+	)
 	if err != nil {
-		var runError subprocess.RunError
-		if errors.As(err, &runError) {
-			var exitError *exec.ExitError
-			if errors.As(runError.Unwrap(), &exitError) {
+		runError, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runError.Unwrap())
+			if ok {
 				if exitError.ExitCode() == 22 {
 					// EINVAL (already unmapped).
 					return nil
@@ -287,7 +384,8 @@ func (d *ceph) rbdCreateVolumeSnapshot(vol Volume, snapshotName string) error {
 		"snap",
 		"create",
 		"--snap", snapshotName,
-		d.getRBDVolumeName(vol, "", false))
+		d.getRBDVolumeName(vol, "", false),
+	)
 	if err != nil {
 		return err
 	}
@@ -306,12 +404,13 @@ func (d *ceph) rbdProtectVolumeSnapshot(vol Volume, snapshotName string) error {
 		"snap",
 		"protect",
 		"--snap", snapshotName,
-		d.getRBDVolumeName(vol, "", false))
+		d.getRBDVolumeName(vol, "", false),
+	)
 	if err != nil {
-		var runError subprocess.RunError
-		if errors.As(err, &runError) {
-			var exitError *exec.ExitError
-			if errors.As(runError.Unwrap(), &exitError) {
+		runError, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runError.Unwrap())
+			if ok {
 				if exitError.ExitCode() == 16 {
 					// EBUSY (snapshot already protected).
 					return nil
@@ -337,12 +436,13 @@ func (d *ceph) rbdUnprotectVolumeSnapshot(vol Volume, snapshotName string) error
 		"snap",
 		"unprotect",
 		"--snap", snapshotName,
-		d.getRBDVolumeName(vol, "", false))
+		d.getRBDVolumeName(vol, "", false),
+	)
 	if err != nil {
-		var runError subprocess.RunError
-		if errors.As(err, &runError) {
-			var exitError *exec.ExitError
-			if errors.As(runError.Unwrap(), &exitError) {
+		runError, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runError.Unwrap())
+			if ok {
 				if exitError.ExitCode() == 22 {
 					// EBUSY (snapshot already unprotected).
 					return nil
@@ -354,6 +454,46 @@ func (d *ceph) rbdUnprotectVolumeSnapshot(vol Volume, snapshotName string) error
 	}
 
 	return nil
+}
+
+// rbdSnapshotIsProtected reports whether the named snapshot of the given volume exists and is
+// protected. Both conditions are required before the snapshot can be used as a clone source by
+// rbdCreateClone. A non-existent snapshot (or volume) is reported as (false, nil).
+func (d *ceph) rbdSnapshotIsProtected(vol Volume, snapshotName string) (bool, error) {
+	snapInfo := struct {
+		Protected string `json:"protected"`
+	}{}
+
+	jsonInfo, err := subprocess.RunCommand(
+		"rbd",
+		"info",
+		"--format", "json",
+		"--id", d.config["ceph.user.name"],
+		"--cluster", d.config["ceph.cluster_name"],
+		"--pool", d.config["ceph.osd.pool_name"],
+		d.getRBDVolumeName(vol, snapshotName, false),
+	)
+	if err != nil {
+		runErr, ok := errors.AsType[subprocess.RunError](err)
+		if ok {
+			exitError, ok := errors.AsType[*exec.ExitError](runErr.Unwrap())
+			if ok {
+				if exitError.ExitCode() == 2 {
+					// ENOENT: the volume or the snapshot doesn't exist yet.
+					return false, nil
+				}
+			}
+		}
+
+		return false, err
+	}
+
+	err = json.Unmarshal([]byte(jsonInfo), &snapInfo)
+	if err != nil {
+		return false, err
+	}
+
+	return snapInfo.Protected == "true", nil
 }
 
 // rbdCreateClone creates a clone from a protected RBD snapshot.
@@ -397,7 +537,8 @@ func (d *ceph) rbdListSnapshotClones(vol Volume, snapshotName string) ([]string,
 		"--pool", d.config["ceph.osd.pool_name"],
 		"children",
 		"--image", d.getRBDVolumeName(vol, "", false),
-		"--snap", snapshotName)
+		"--snap", snapshotName,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +620,8 @@ func (d *ceph) rbdRenameVolumeSnapshot(vol Volume, oldSnapshotName string, newSn
 		"snap",
 		"rename",
 		d.getRBDVolumeName(vol, oldSnapshotName, true),
-		d.getRBDVolumeName(vol, newSnapshotName, true))
+		d.getRBDVolumeName(vol, newSnapshotName, true),
+	)
 	if err != nil {
 		return err
 	}
@@ -501,7 +643,8 @@ func (d *ceph) rbdGetVolumeParent(vol Volume) (string, error) {
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
 		"info",
-		d.getRBDVolumeName(vol, "", false))
+		d.getRBDVolumeName(vol, "", false),
+	)
 	if err != nil {
 		return "", err
 	}
@@ -536,7 +679,8 @@ func (d *ceph) rbdDeleteVolumeSnapshot(vol Volume, snapshotName string) error {
 		"--pool", d.config["ceph.osd.pool_name"],
 		"snap",
 		"rm",
-		d.getRBDVolumeName(vol, snapshotName, false))
+		d.getRBDVolumeName(vol, snapshotName, false),
+	)
 	if err != nil {
 		return err
 	}
@@ -559,7 +703,8 @@ func (d *ceph) rbdListVolumeSnapshots(vol Volume) ([]string, error) {
 		"--format", "json",
 		"snap",
 		"ls",
-		d.getRBDVolumeName(vol, "", false))
+		d.getRBDVolumeName(vol, "", false),
+	)
 	if err != nil {
 		return []string{}, err
 	}
@@ -618,7 +763,8 @@ func (d *ceph) copyWithSnapshots(sourceVolumeName string, targetVolumeName strin
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
 		"-",
-		targetVolumeName)
+		targetVolumeName,
+	)
 
 	rbdRecvCmd.Stdin, _ = rbdSendCmd.StdoutPipe()
 	rbdRecvCmd.Stdout = os.Stdout
@@ -693,11 +839,15 @@ func (d *ceph) deleteVolume(vol Volume) (int, error) {
 		} else if zombies == 0 {
 			// Delete.
 			err = d.rbdDeleteVolume(vol)
-			if err != nil {
+			if err != nil && !isRBDNotFoundExitError(err) {
 				return -1, err
 			}
 		}
 	} else {
+		if isRBDNotFoundExitError(err) {
+			return 0, nil
+		}
+
 		if !response.IsNotFoundError(err) {
 			return -1, err
 		}
@@ -717,7 +867,7 @@ func (d *ceph) deleteVolume(vol Volume) (int, error) {
 
 			// Delete.
 			err = d.rbdDeleteVolume(vol)
-			if err != nil {
+			if err != nil && !isRBDNotFoundExitError(err) {
 				return -1, err
 			}
 
@@ -731,6 +881,10 @@ func (d *ceph) deleteVolume(vol Volume) (int, error) {
 				}
 			}
 		} else {
+			if isRBDNotFoundExitError(err) {
+				return 0, nil
+			}
+
 			if !response.IsNotFoundError(err) {
 				return -1, err
 			}
@@ -743,7 +897,7 @@ func (d *ceph) deleteVolume(vol Volume) (int, error) {
 
 			// Delete.
 			err = d.rbdDeleteVolume(vol)
-			if err != nil {
+			if err != nil && !isRBDNotFoundExitError(err) {
 				return -1, err
 			}
 		}
@@ -772,13 +926,17 @@ func (d *ceph) deleteVolume(vol Volume) (int, error) {
 func (d *ceph) deleteVolumeSnapshot(vol Volume, snapshotName string) (int, error) {
 	clones, err := d.rbdListSnapshotClones(vol, snapshotName)
 	if err != nil {
+		if isRBDNotFoundExitError(err) {
+			return 1, nil
+		}
+
 		if !response.IsNotFoundError(err) {
 			return -1, err
 		}
 
 		// Unprotect.
 		err = d.rbdUnprotectVolumeSnapshot(vol, snapshotName)
-		if err != nil {
+		if err != nil && !isRBDNotFoundExitError(err) {
 			return -1, err
 		}
 
@@ -790,7 +948,7 @@ func (d *ceph) deleteVolumeSnapshot(vol Volume, snapshotName string) (int, error
 
 		// Delete.
 		err = d.rbdDeleteVolumeSnapshot(vol, snapshotName)
-		if err != nil {
+		if err != nil && !isRBDNotFoundExitError(err) {
 			return -1, err
 		}
 
@@ -832,7 +990,7 @@ func (d *ceph) deleteVolumeSnapshot(vol Volume, snapshotName string) (int, error
 	if canDelete {
 		// Unprotect.
 		err = d.rbdUnprotectVolumeSnapshot(vol, snapshotName)
-		if err != nil {
+		if err != nil && !isRBDNotFoundExitError(err) {
 			return -1, err
 		}
 
@@ -844,7 +1002,7 @@ func (d *ceph) deleteVolumeSnapshot(vol Volume, snapshotName string) (int, error
 
 		// Delete.
 		err = d.rbdDeleteVolumeSnapshot(vol, snapshotName)
-		if err != nil {
+		if err != nil && !isRBDNotFoundExitError(err) {
 			return -1, err
 		}
 
@@ -869,6 +1027,10 @@ func (d *ceph) deleteVolumeSnapshot(vol Volume, snapshotName string) (int, error
 		newSnapshotName := fmt.Sprintf("zombie_snapshot_%s", uuid.New().String())
 		err = d.rbdRenameVolumeSnapshot(vol, snapshotName, newSnapshotName)
 		if err != nil {
+			if isRBDNotFoundExitError(err) {
+				return 1, nil
+			}
+
 			return -1, err
 		}
 	}
@@ -911,8 +1073,9 @@ func (d *ceph) parseParent(parent string) (Volume, string, error) {
 		name = strings.SplitN(name, "image_", 2)[1]
 
 		// Check for block indicator.
-		if strings.HasSuffix(name, ".block") {
-			name = strings.TrimSuffix(name, ".block")
+		before, ok := strings.CutSuffix(name, ".block")
+		if ok {
+			name = before
 			vol.contentType = ContentTypeBlock
 		} else {
 			vol.contentType = ContentTypeFS
@@ -953,11 +1116,12 @@ func (d *ceph) parseParent(parent string) (Volume, string, error) {
 		name = strings.SplitN(name, "custom_", 2)[1]
 
 		// Check for block or ISO indicator.
-		if strings.HasSuffix(name, ".block") {
-			name = strings.TrimSuffix(name, ".block")
+		before, ok := strings.CutSuffix(name, ".block")
+		if ok {
+			name = before
 			vol.contentType = ContentTypeBlock
-		} else if strings.HasSuffix(name, ".iso") {
-			name = strings.TrimSuffix(name, ".iso")
+		} else if before, ok := strings.CutSuffix(name, ".iso"); ok {
+			name = before
 			vol.contentType = ContentTypeISO
 		} else {
 			vol.contentType = ContentTypeFS
@@ -987,8 +1151,9 @@ func (d *ceph) parseParent(parent string) (Volume, string, error) {
 		name = strings.SplitN(name, "container_", 2)[1]
 
 		// Check for block indicator.
-		if strings.HasSuffix(name, ".block") {
-			name = strings.TrimSuffix(name, ".block")
+		before, ok := strings.CutSuffix(name, ".block")
+		if ok {
+			name = before
 			vol.contentType = ContentTypeBlock
 		} else {
 			vol.contentType = ContentTypeFS
@@ -1018,8 +1183,9 @@ func (d *ceph) parseParent(parent string) (Volume, string, error) {
 		name = strings.SplitN(name, "virtual-machine_", 2)[1]
 
 		// Check for block indicator.
-		if strings.HasSuffix(name, ".block") {
-			name = strings.TrimSuffix(name, ".block")
+		before, ok := strings.CutSuffix(name, ".block")
+		if ok {
+			name = before
 			vol.contentType = ContentTypeBlock
 		} else {
 			vol.contentType = ContentTypeFS
@@ -1061,13 +1227,16 @@ func (d *ceph) parseClone(clone string) (string, string, string, bool, error) {
 	return poolName, volumeType, volumeName, volumeDeleted, nil
 }
 
-// getRBDMappedDevPath looks at sysfs to retrieve the device path. If it doesn't find it it will map it if told to
-// do so. Returns bool indicating if map was needed and device path e.g. "/dev/rbd<idx>" for an RBD image.
-func (d *ceph) getRBDMappedDevPath(vol Volume, mapIfMissing bool) (bool, string, error) {
+// getRBDKernelMappedDevPath looks at sysfs to retrieve the device path of an RBD image mapped
+// through the kernel driver. Returns an empty string if the image isn't currently mapped.
+func (d *ceph) getRBDKernelMappedDevPath(rbdName string) (string, error) {
+	// Split RBD name into volume name and snapshot name parts.
+	rbdNameParts := strings.SplitN(rbdName, "@", 2)
+
 	// List all RBD devices.
 	files, err := os.ReadDir("/sys/devices/rbd")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, "", err
+		return "", err
 	}
 
 	// Go through the existing RBD devices.
@@ -1088,12 +1257,13 @@ func (d *ceph) getRBDMappedDevPath(vol Volume, mapIfMissing bool) (bool, string,
 		// Get the pool for the RBD device.
 		devPoolName, err := os.ReadFile(fmt.Sprintf("/sys/devices/rbd/%s/pool", fName))
 		if err != nil {
-			// Skip if no pool file.
-			if errors.Is(err, fs.ErrNotExist) {
+			// A concurrent unmap can remove the device, or make its attributes return ENODEV,
+			// between the directory listing and this read.
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENODEV) {
 				continue
 			}
 
-			return false, "", err
+			return "", err
 		}
 
 		// Skip if the pools don't match.
@@ -1104,18 +1274,12 @@ func (d *ceph) getRBDMappedDevPath(vol Volume, mapIfMissing bool) (bool, string,
 		// Get the volume name for the RBD device.
 		devName, err := os.ReadFile(fmt.Sprintf("/sys/devices/rbd/%s/name", fName))
 		if err != nil {
-			// Skip if no name file.
-			if errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENODEV) {
 				continue
 			}
 
-			return false, "", err
+			return "", err
 		}
-
-		rbdName := d.getRBDVolumeName(vol, "", false)
-
-		// Split RBD name into volume name and snapshot name parts.
-		rbdNameParts := strings.SplitN(rbdName, "@", 2)
 
 		// Skip if the names don't match (excluding snapshot part of RBD volume name).
 		if strings.TrimSpace(string(devName)) != rbdNameParts[0] {
@@ -1124,23 +1288,147 @@ func (d *ceph) getRBDMappedDevPath(vol Volume, mapIfMissing bool) (bool, string,
 
 		// Get the snapshot name for the RBD device (if exists).
 		devSnap, err := os.ReadFile(fmt.Sprintf("/sys/devices/rbd/%s/current_snap", fName))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return false, "", err
+		if err != nil {
+			if errors.Is(err, unix.ENODEV) {
+				continue
+			}
+
+			if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
 		}
 
 		devSnapName := strings.TrimSpace(string(devSnap))
 
-		if vol.IsSnapshot() {
+		if len(rbdNameParts) == 2 {
 			// Volume is a snapshot, check device's snapshot name matches the volume's snapshot name.
-			if len(rbdNameParts) == 2 && rbdNameParts[1] == devSnapName {
-				return false, fmt.Sprintf("/dev/rbd%d", idx), nil // We found a match.
+			if rbdNameParts[1] == devSnapName {
+				return fmt.Sprintf("/dev/rbd%d", idx), nil // We found a match.
 			}
 		} else if slices.Contains([]string{"-", ""}, devSnapName) {
 			// Volume is not a snapshot and neither is this device.
-			return false, fmt.Sprintf("/dev/rbd%d", idx), nil // We found a match.
+			return fmt.Sprintf("/dev/rbd%d", idx), nil // We found a match.
 		}
 
 		continue
+	}
+
+	return "", nil
+}
+
+// getRBDNbdImageSpec returns the QEMU image specification used to access the given RBD image through librbd.
+func (d *ceph) getRBDNbdImageSpec(rbdName string) string {
+	// Keep the path unresolved as librados derives the cluster name from the file name.
+	confPath := fmt.Sprintf("/etc/ceph/%s.conf", d.config["ceph.cluster_name"])
+
+	// Configuration values containing :, @, or = can be escaped with a leading \ character.
+	optEscaper := strings.NewReplacer(":", `\:`, "@", `\@`, "=", `\=`)
+
+	imageName, snapName, _ := strings.Cut(rbdName, "@")
+
+	spec := fmt.Sprintf("rbd:%s/%s", optEscaper.Replace(d.config["ceph.osd.pool_name"]), optEscaper.Replace(imageName))
+	if snapName != "" {
+		spec = fmt.Sprintf("%s@%s", spec, optEscaper.Replace(snapName))
+	}
+
+	// Only "id" and "conf" are valid here, anything else is passed to rados_conf_set and rejected.
+	opts := []string{
+		fmt.Sprintf("id=%s", optEscaper.Replace(d.config["ceph.user.name"])),
+		fmt.Sprintf("conf=%s", optEscaper.Replace(confPath)),
+	}
+
+	return fmt.Sprintf("%s:%s", spec, strings.Join(opts, ":"))
+}
+
+// rbdNbdMapOptions returns the qemu-nbd detect-zeroes mode and read-only flag for the given RBD image.
+func (d *ceph) rbdNbdMapOptions(rbdName string) (string, bool) {
+	// Snapshots can only be mapped read-only.
+	if strings.Contains(rbdName, "@") {
+		return "", true
+	}
+
+	return "unmap", false
+}
+
+// rbdNbdMapVolume maps a given RBD image through qemu-nbd.
+func (d *ceph) rbdNbdMapVolume(rbdName string) (string, error) {
+	detectZeroes, readOnly := d.rbdNbdMapOptions(rbdName)
+
+	devPath, err := ConnectQemuNbd(d.getRBDNbdImageSpec(rbdName), "raw", detectZeroes, readOnly)
+	if err != nil {
+		return "", err
+	}
+
+	d.logger.Debug("Activated RBD volume", logger.Ctx{"volName": rbdName, "dev": devPath})
+	return devPath, nil
+}
+
+// rbdRefreshDevice makes a mapped device reflect a size change of the RBD image.
+// Kernel mappings track resizes on their own, qemu-nbd ones are reconnected on the same device.
+func (d *ceph) rbdRefreshDevice(vol Volume, devPath string) error {
+	if !strings.HasPrefix(devPath, "/dev/nbd") {
+		return nil
+	}
+
+	rbdName := d.getRBDVolumeName(vol, "", false)
+	detectZeroes, readOnly := d.rbdNbdMapOptions(rbdName)
+
+	err := ReconnectQemuNbd(devPath, d.getRBDNbdImageSpec(rbdName), "raw", detectZeroes, readOnly)
+	if err != nil {
+		return err
+	}
+
+	d.logger.Debug("Refreshed RBD volume mapping", logger.Ctx{"volName": rbdName, "dev": devPath})
+	return nil
+}
+
+// rbdNbdUnmapVolume unmaps any qemu-nbd mapping of the given RBD image.
+func (d *ceph) rbdNbdUnmapVolume(rbdName string, unmapAll bool) error {
+	devPaths, err := QemuNbdDevices(d.getRBDNbdImageSpec(rbdName))
+	if err != nil {
+		return err
+	}
+
+	for _, devPath := range devPaths {
+		// Wait for qemu-nbd to exit so that the RBD image is fully closed.
+		err = DisconnectQemuNbdWait(devPath)
+		if err != nil {
+			return err
+		}
+
+		d.logger.Debug("Deactivated RBD volume", logger.Ctx{"volName": rbdName, "dev": devPath})
+
+		if !unmapAll {
+			break
+		}
+	}
+
+	return nil
+}
+
+// getRBDMappedDevPath checks for an existing kernel or qemu-nbd mapping of the volume. If it doesn't find
+// one it will map it if told to do so. Returns bool indicating if map was needed and the device path.
+func (d *ceph) getRBDMappedDevPath(vol Volume, mapIfMissing bool) (bool, string, error) {
+	rbdName := d.getRBDVolumeName(vol, "", false)
+
+	// Check for a kernel mapping.
+	devPath, err := d.getRBDKernelMappedDevPath(rbdName)
+	if err != nil {
+		return false, "", err
+	}
+
+	if devPath != "" {
+		return false, devPath, nil
+	}
+
+	// Check for a qemu-nbd mapping.
+	devPaths, err := QemuNbdDevices(d.getRBDNbdImageSpec(rbdName))
+	if err != nil {
+		return false, "", err
+	}
+
+	if len(devPaths) > 0 {
+		return false, devPaths[0], nil
 	}
 
 	// No device could be found, map it ourselves.
@@ -1204,7 +1492,7 @@ func (d *ceph) getRBDVolumeName(vol Volume, snapName string, withPoolName bool) 
 //	rbd export-diff pool1/container_a@snapshot_snap1 --from-snap snapshot_snap0 - | rbd import-diff - pool2/container_a
 //	rbd export-diff pool1/container_a --from-snap snapshot_snap1 - | rbd import-diff - pool2/container_a
 func (d *ceph) sendVolume(conn io.ReadWriteCloser, volumeName string, volumeParentName string, tracker *ioprogress.ProgressTracker) error {
-	defer func() { _ = conn.Close() }()
+	defer logger.WarnOnError(conn.Close, "Failed to close connection")
 
 	args := []string{
 		"export-diff",
@@ -1278,7 +1566,7 @@ func (d *ceph) receiveVolume(volumeName string, conn io.ReadWriteCloser, writeWr
 	// Forward input through stdin.
 	chCopyConn := make(chan error, 1)
 	go func() {
-		_, err = io.Copy(stdin, conn)
+		_, err = util.SafeCopy(stdin, conn)
 		_ = stdin.Close()
 		chCopyConn <- err
 	}()
@@ -1322,7 +1610,8 @@ func (d *ceph) resizeVolume(vol Volume, sizeBytes int64, allowShrink bool) error
 		args = append(args, "--allow-shrink")
 	}
 
-	args = append(args,
+	args = append(
+		args,
 		"--id", d.config["ceph.user.name"],
 		"--cluster", d.config["ceph.cluster_name"],
 		"--pool", d.config["ceph.osd.pool_name"],
@@ -1334,4 +1623,54 @@ func (d *ceph) resizeVolume(vol Volume, sizeBytes int64, allowShrink bool) error
 	_, err := subprocess.TryRunCommand("rbd", args...)
 
 	return err
+}
+
+// rbdFlattenVolume detaches a cloned RBD volume from its parent snapshot.
+func (d *ceph) rbdFlattenVolume(vol Volume) error {
+	_, err := subprocess.RunCommand(
+		"rbd",
+		"--id", d.config["ceph.user.name"],
+		"--cluster", d.config["ceph.cluster_name"],
+		"--pool", d.config["ceph.osd.pool_name"],
+		"flatten",
+		"--no-progress",
+		d.getRBDVolumeName(vol, "", false),
+	)
+	return err
+}
+
+// flattenLockName returns the lock held while a volume is being flattened in the background.
+func (d *ceph) flattenLockName(vol Volume) string {
+	return OperationLockName("FlattenVolume", d.name, vol.volType, vol.contentType, vol.name)
+}
+
+// rbdReleaseVolumeSnapshot unprotects a snapshot that no clone depends on anymore, deleting it if it's a zombie.
+func (d *ceph) rbdReleaseVolumeSnapshot(vol Volume, snapshotName string) error {
+	// Serialize with clone deletions cleaning up the same parent.
+	unlock, err := locking.Lock(context.TODO(), OperationLockName("DeleteVolume", d.name, vol.volType, vol.contentType, vol.name))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	clones, err := d.rbdListSnapshotClones(vol, snapshotName)
+	if err != nil && !response.IsNotFoundError(err) {
+		return err
+	}
+
+	if len(clones) > 0 {
+		return nil
+	}
+
+	err = d.rbdUnprotectVolumeSnapshot(vol, snapshotName)
+	if err != nil {
+		return err
+	}
+
+	if !strings.HasPrefix(snapshotName, "zombie_") {
+		return nil
+	}
+
+	return d.rbdDeleteVolumeSnapshot(vol, snapshotName)
 }

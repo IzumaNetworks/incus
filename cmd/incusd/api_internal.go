@@ -5,11 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,39 +17,44 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/gorilla/mux"
 	"golang.org/x/sys/unix"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	internalSQL "github.com/lxc/incus/v6/internal/sql"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	internalSQL "github.com/lxc/incus/v7/internal/sql"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/revert"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var apiInternal = []APIEndpoint{
+	internalACMEChallengeCmd,
 	internalBGPStateCmd,
+	internalDebugLocksCmd,
+	internalDebugPprofCmd,
 	internalClusterAcceptCmd,
 	internalClusterAssignCmd,
 	internalClusterHandoverCmd,
@@ -66,6 +71,7 @@ var apiInternal = []APIEndpoint{
 	internalRAFTSnapshotCmd,
 	internalRebalanceLoadCmd,
 	internalReadyCmd,
+	internalServerCertificateCmd,
 	internalShutdownCmd,
 	internalSQLCmd,
 	internalWarningCreateCmd,
@@ -76,6 +82,12 @@ var internalReadyCmd = APIEndpoint{
 	Path: "ready",
 
 	Get: APIEndpointAction{Handler: internalWaitReady, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit)},
+}
+
+var internalServerCertificateCmd = APIEndpoint{
+	Path: "server-certificate",
+
+	Put: APIEndpointAction{Handler: internalServerCertificatePut, AccessHandler: allowPermission(auth.ObjectTypeServer, auth.EntitlementCanEdit)},
 }
 
 var internalShutdownCmd = APIEndpoint{
@@ -296,22 +308,26 @@ func internalShutdown(d *Daemon, r *http.Request) response.Response {
 	logger.Info("Asked to shutdown by API", logger.Ctx{"force": force})
 
 	if d.State().ShutdownCtx.Err() != nil {
+		// Let a forced request stop the in-progress shutdown from waiting on operations and instances.
+		if force == "true" {
+			logger.Info("Forcing the shutdown already in progress")
+			d.shutdownForceCancel()
+
+			return response.EmptySyncResponse
+		}
+
 		return response.SmartError(api.StatusErrorf(http.StatusTooManyRequests, "Shutdown already in progress"))
 	}
 
-	forceCtx, forceCtxCancel := context.WithCancel(context.Background())
-
 	if force == "true" {
-		forceCtxCancel() // Don't wait for operations to finish.
+		d.shutdownForceCancel() // Don't wait for operations to finish.
 	}
 
 	return response.ManualResponse(func(w http.ResponseWriter) error {
-		defer forceCtxCancel()
-
 		<-d.setupChan // Wait for daemon to start.
 
 		// Run shutdown sequence synchronously.
-		stopErr := d.Stop(forceCtx, unix.SIGPWR)
+		stopErr := d.Stop(d.shutdownForceCtx, unix.SIGPWR)
 		err := response.SmartError(stopErr).Render(w)
 		if err != nil {
 			return err
@@ -319,11 +335,11 @@ func internalShutdown(d *Daemon, r *http.Request) response.Response {
 
 		// Send the response before the daemon process ends.
 		f, ok := w.(http.Flusher)
-		if ok {
-			f.Flush()
-		} else {
+		if !ok {
 			return errors.New("http.ResponseWriter is not type http.Flusher")
 		}
+
+		f.Flush()
 
 		// Send result of d.Stop() to cmdDaemon so that process stops with correct exit code from Stop().
 		go func() {
@@ -335,11 +351,70 @@ func internalShutdown(d *Daemon, r *http.Request) response.Response {
 	})
 }
 
+type internalServerCertificatePutRequest struct {
+	Certificate string `json:"certificate" yaml:"certificate"`
+	Key         string `json:"key"         yaml:"key"`
+}
+
+// serverCertificateUpdateMu prevents concurrent certificate updates.
+var serverCertificateUpdateMu sync.Mutex
+
+func internalServerCertificatePut(d *Daemon, r *http.Request) response.Response {
+	s := d.State()
+
+	if s.ServerClustered {
+		return response.BadRequest(errors.New("Server certificate updates aren't supported in clusters"))
+	}
+
+	req := internalServerCertificatePutRequest{}
+
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
+	certBytes := []byte(req.Certificate)
+	keyBytes := []byte(req.Key)
+
+	certBlock, _ := pem.Decode(certBytes)
+	if certBlock == nil {
+		return response.BadRequest(errors.New("Certificate must be a PEM encoded certificate"))
+	}
+
+	keyBlock, _ := pem.Decode(keyBytes)
+	if keyBlock == nil {
+		return response.BadRequest(errors.New("Private key must be a PEM encoded key"))
+	}
+
+	_, err = localtls.KeyPairFromRaw(certBytes, keyBytes)
+	if err != nil {
+		return response.BadRequest(fmt.Errorf("Invalid certificate or key: %w", err))
+	}
+
+	serverCertificateUpdateMu.Lock()
+	defer serverCertificateUpdateMu.Unlock()
+
+	err = internalUtil.WriteCert(s.OS.VarDir, "server", certBytes, keyBytes, nil)
+	if err != nil {
+		return response.SmartError(fmt.Errorf("Failed to write new server certificate: %w", err))
+	}
+
+	// Load it back from disk so the CA and CRL come along.
+	cert, err := internalUtil.LoadServerCert(s.OS.VarDir)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	s.Endpoints.NetworkUpdateCert(cert)
+
+	return response.EmptySyncResponse
+}
+
 // internalContainerHookLoadFromRequestReference loads the container from the instance reference in the request.
 // It detects whether the instance reference is an instance ID or instance name and loads instance accordingly.
 func internalContainerHookLoadFromReference(s *state.State, r *http.Request) (instance.Instance, error) {
 	var inst instance.Instance
-	instanceRef, err := url.PathUnescape(mux.Vars(r)["instanceRef"])
+	instanceRef, err := pathVar(r, "instanceRef")
 	if err != nil {
 		return nil, err
 	}
@@ -359,11 +434,11 @@ func internalContainerHookLoadFromReference(s *state.State, r *http.Request) (in
 				return nil, err
 			}
 
-			// If DB not available, try loading from backup file.
-			logger.Warn("Failed loading instance from database, trying backup file", logger.Ctx{"project": projectName, "instance": instanceRef, "err": err})
+			// If DB not available, try loading from disk.
+			logger.Warn("Failed loading instance from database, trying disk", logger.Ctx{"project": projectName, "instance": instanceRef, "err": err})
 
 			instancePath := filepath.Join(internalUtil.VarPath("containers"), project.Instance(projectName, instanceRef))
-			inst, err = instance.LoadFromBackup(s, projectName, instancePath, false)
+			inst, err = instanceLoadFromDisk(s, instancetype.Container, projectName, instancePath)
 			if err != nil {
 				return nil, err
 			}
@@ -396,6 +471,9 @@ func internalContainerOnStart(d *Daemon, r *http.Request) response.Response {
 }
 
 func internalContainerOnStopNS(d *Daemon, r *http.Request) response.Response {
+	// Wait until the daemon state is ready, autostart may still be in progress.
+	<-d.stateReady.Done()
+
 	s := d.State()
 
 	inst, err := internalContainerHookLoadFromReference(s, r)
@@ -426,6 +504,9 @@ func internalContainerOnStopNS(d *Daemon, r *http.Request) response.Response {
 }
 
 func internalContainerOnStop(d *Daemon, r *http.Request) response.Response {
+	// Wait until the daemon state is ready, autostart may still be in progress.
+	<-d.stateReady.Done()
+
 	s := d.State()
 
 	inst, err := internalContainerHookLoadFromReference(s, r)
@@ -453,10 +534,13 @@ func internalContainerOnStop(d *Daemon, r *http.Request) response.Response {
 }
 
 func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Response {
+	// Wait until the daemon state is ready, autostart may still be in progress.
+	<-d.stateReady.Done()
+
 	s := d.State()
 
 	// Get the instance ID.
-	instanceID, err := strconv.Atoi(mux.Vars(r)["instanceRef"])
+	instanceID, err := strconv.Atoi(r.PathValue("instanceRef"))
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -474,13 +558,13 @@ func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Respons
 	}
 
 	// Update the local instance.
-	for _, dev := range strings.Split(devices, ",") {
+	for dev := range strings.SplitSeq(devices, ",") {
 		fields := strings.SplitN(dev, ":", 2)
 		if len(fields) != 2 {
 			return response.BadRequest(fmt.Errorf("Invalid device/size tuple: %s", dev))
 		}
 
-		size, err := strconv.ParseInt(fields[1], 16, 64)
+		size, err := strconv.ParseInt(fields[1], 10, 64)
 		if err != nil {
 			return response.BadRequest(err)
 		}
@@ -520,14 +604,14 @@ func internalSQLGet(d *Daemon, r *http.Request) response.Response {
 
 	dumpOption := query.DumpOptions(dumpInt)
 
-	var db *sql.DB
+	var dbConn *sql.DB
 	if database == "global" {
-		db = s.DB.Cluster.DB()
+		dbConn = s.DB.Cluster.DB
 	} else {
-		db = s.DB.Node.DB()
+		dbConn = s.DB.Node.DB
 	}
 
-	tx, err := db.BeginTx(r.Context(), nil)
+	tx, err := dbConn.BeginTx(r.Context(), nil)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed to start transaction: %w", err))
 	}
@@ -561,11 +645,11 @@ func internalSQLPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(errors.New("No query provided"))
 	}
 
-	var db *sql.DB
+	var dbConn *sql.DB
 	if req.Database == "global" {
-		db = s.DB.Cluster.DB()
+		dbConn = s.DB.Cluster.DB
 	} else {
-		db = s.DB.Node.DB()
+		dbConn = s.DB.Node.DB
 	}
 
 	batch := internalSQL.SQLBatch{}
@@ -575,31 +659,37 @@ func internalSQLPost(d *Daemon, r *http.Request) response.Response {
 		return response.SyncResponse(true, batch)
 	}
 
-	for _, query := range strings.Split(req.Query, ";") {
-		query = strings.TrimLeft(query, " ")
+	for statement := range strings.SplitSeq(req.Query, ";") {
+		statement = strings.TrimLeft(statement, " ")
 
-		if query == "" {
+		if statement == "" {
 			continue
 		}
 
-		result := internalSQL.SQLResult{}
+		var result internalSQL.SQLResult
 
-		tx, err := db.Begin()
-		if err != nil {
-			return response.SmartError(err)
-		}
+		err := query.Retry(r.Context(), func(_ context.Context) error {
+			result = internalSQL.SQLResult{}
 
-		if strings.HasPrefix(strings.ToUpper(query), "SELECT") {
-			err = internalSQLSelect(tx, query, &result)
-			_ = tx.Rollback()
-		} else {
-			err = internalSQLExec(tx, query, &result)
+			tx, err := dbConn.Begin()
 			if err != nil {
+				return err
+			}
+
+			if strings.HasPrefix(strings.ToUpper(statement), "SELECT") {
+				err = internalSQLSelect(tx, statement, &result)
 				_ = tx.Rollback()
 			} else {
-				err = tx.Commit()
+				err = internalSQLExec(tx, statement, &result)
+				if err != nil {
+					_ = tx.Rollback()
+				} else {
+					err = tx.Commit()
+				}
 			}
-		}
+
+			return err
+		})
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -610,19 +700,19 @@ func internalSQLPost(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponse(true, batch)
 }
 
-func internalSQLSelect(tx *sql.Tx, query string, result *internalSQL.SQLResult) error {
+func internalSQLSelect(tx *sql.Tx, statement string, result *internalSQL.SQLResult) error {
 	result.Type = "select"
 
-	rows, err := tx.Query(query)
+	rows, err := tx.Query(statement)
 	if err != nil {
 		return fmt.Errorf("Failed to execute query: %w", err)
 	}
 
-	defer func() { _ = rows.Close() }()
+	defer logger.WarnOnError(rows.Close, "Failed to close rows")
 
 	result.Columns, err = rows.Columns()
 	if err != nil {
-		return fmt.Errorf("Failed to fetch colume names: %w", err)
+		return fmt.Errorf("Failed to fetch column names: %w", err)
 	}
 
 	for rows.Next() {
@@ -657,9 +747,9 @@ func internalSQLSelect(tx *sql.Tx, query string, result *internalSQL.SQLResult) 
 	return nil
 }
 
-func internalSQLExec(tx *sql.Tx, query string, result *internalSQL.SQLResult) error {
+func internalSQLExec(tx *sql.Tx, statement string, result *internalSQL.SQLResult) error {
 	result.Type = "exec"
-	r, err := tx.Exec(query)
+	r, err := tx.Exec(statement)
 	if err != nil {
 		return fmt.Errorf("Failed to exec query: %w", err)
 	}
@@ -745,6 +835,10 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 	backupConf, err := backup.ParseConfigYamlFile(backupYamlPath)
 	if err != nil {
 		return err
+	}
+
+	if backupConf.Container == nil {
+		return errors.New("No instance configuration found in backup file.")
 	}
 
 	if allowNameOverride {
@@ -843,6 +937,10 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		backupConf.Container.Config = map[string]string{}
 	}
 
+	if backupConf.Container.ExpandedConfig == nil {
+		backupConf.Container.ExpandedConfig = map[string]string{}
+	}
+
 	if backupConf.Container.Devices == nil {
 		backupConf.Container.Devices = make(map[string]map[string]string)
 	}
@@ -865,6 +963,13 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 				backupConf.Container.ExpandedDevices[k] = map[string]string{}
 			}
 
+			// An empty value unsets the key.
+			if value == "" {
+				delete(backupConf.Container.Devices[k], key)
+				delete(backupConf.Container.ExpandedDevices[k], key)
+				continue
+			}
+
 			backupConf.Container.Devices[k][key] = value
 			backupConf.Container.ExpandedDevices[k][key] = value
 		}
@@ -872,8 +977,21 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 
 	// Override config.
 	for key, value := range configMap {
+		// An empty value unsets the key.
+		if value == "" {
+			delete(backupConf.Container.Config, key)
+			delete(backupConf.Container.ExpandedConfig, key)
+			continue
+		}
+
 		backupConf.Container.Config[key] = value
 		backupConf.Container.ExpandedConfig[key] = value
+	}
+
+	// The root disk must stay on the pool the backup was imported to.
+	rootName, rootDev, _ := internalInstance.GetRootDiskDevice(backupConf.Container.Devices)
+	if rootName != "" && rootDev["pool"] != instancePoolName {
+		return fmt.Errorf("Root disk device pool %q doesn't match the import pool %q", rootDev["pool"], instancePoolName)
 	}
 
 	reverter := revert.New()
@@ -883,12 +1001,47 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		return errors.New("No instance config in backup config")
 	}
 
+	// Drop the host interface names, those belong to the instance the backup was made from.
+	dropHostNames := func(config map[string]string) {
+		for key := range config {
+			if strings.HasPrefix(key, internalInstance.ConfigVolatilePrefix) && strings.HasSuffix(key, ".host_name") {
+				delete(config, key)
+			}
+		}
+	}
+
+	dropHostNames(backupConf.Container.Config)
+
+	for _, snap := range backupConf.Snapshots {
+		dropHostNames(snap.Config)
+	}
+
+	// Drop the volatile keys that restricted projects don't allow, the server regenerates them.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := project.StripRestrictedVolatileConfig(tx, projectName, instanceType, backupConf.Container.Config)
+		if err != nil {
+			return err
+		}
+
+		for _, snap := range backupConf.Snapshots {
+			err = project.StripRestrictedVolatileConfig(tx, projectName, instanceType, snap.Config)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
 	instDBArgs, err := backup.ConfigToInstanceDBArgs(s, backupConf, projectName, true)
 	if err != nil {
 		return err
 	}
 
-	_, instOp, cleanup, err := instance.CreateInternal(s, *instDBArgs, nil, true, true)
+	_, instOp, cleanup, err := instance.CreateInternal(s, *instDBArgs, nil, true, true, false)
 	if err != nil {
 		return fmt.Errorf("Failed creating instance record: %w", err)
 	}
@@ -897,15 +1050,19 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 	defer instOp.Done(err)
 
 	instancePath := storagePools.InstancePath(instanceType, projectName, backupConf.Container.Name, false)
-	isPrivileged := false
-	if backupConf.Container.Config["security.privileged"] == "" {
-		isPrivileged = true
-	}
+	isPrivileged := backupConf.Container.Config["security.privileged"] == ""
 
 	err = storagePools.CreateContainerMountpoint(instanceMountPoint, instancePath, isPrivileged)
 	if err != nil {
 		return err
 	}
+
+	var snapInstOps []*operationlock.InstanceOperation
+	defer func() {
+		for _, snapInstOp := range snapInstOps {
+			snapInstOp.Done(nil)
+		}
+	}()
 
 	for _, snap := range existingSnapshots {
 		snapInstName := fmt.Sprintf("%s%s%s", backupConf.Container.Name, internalInstance.SnapshotDelimiter, snap.Name)
@@ -985,13 +1142,13 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 			Name:         snapInstName,
 			Profiles:     profiles,
 			Stateful:     snap.Stateful,
-		}, nil, true, true)
+		}, nil, true, true, false)
 		if err != nil {
 			return fmt.Errorf("Failed creating instance snapshot record %q: %w", snap.Name, err)
 		}
 
 		reverter.Add(cleanup)
-		defer snapInstOp.Done(err)
+		snapInstOps = append(snapInstOps, snapInstOp)
 
 		// Recreate missing mountpoints and symlinks.
 		volStorageName := project.Instance(projectName, snapInstName)

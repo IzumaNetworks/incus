@@ -7,11 +7,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/events"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/ws"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/events"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 var eventsCmd = APIEndpoint{
@@ -56,7 +57,7 @@ func eventsSocket(d *Daemon, r *http.Request, w http.ResponseWriter) error {
 			return err
 		}
 
-		defer func() { _ = conn.Close() }() // Ensure listener below ends when this function ends.
+		defer logger.WarnOnError(conn.Close, "Failed to close connection") // Ensure listener below ends when this function ends.
 
 		listenerConnection = events.NewWebsocketListenerConnection(conn)
 	} else {
@@ -70,7 +71,7 @@ func eventsSocket(d *Daemon, r *http.Request, w http.ResponseWriter) error {
 			return err
 		}
 
-		defer func() { _ = conn.Close() }() // Ensure listener below ends when this function ends.
+		defer logger.WarnOnError(conn.Close, "Failed to close connection") // Ensure listener below ends when this function ends.
 
 		listenerConnection, err = events.NewStreamListenerConnection(conn)
 		if err != nil {
@@ -79,7 +80,7 @@ func eventsSocket(d *Daemon, r *http.Request, w http.ResponseWriter) error {
 	}
 
 	// As we don't know which project we are in, subscribe to events from all projects.
-	listener, err := d.events.AddListener("", true, nil, listenerConnection, strings.Split(typeStr, ","), nil, nil, nil)
+	listener, err := d.events.AddListener("", true, true, nil, listenerConnection, strings.Split(typeStr, ","), nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -107,12 +108,17 @@ func eventsPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Handle device related actions locally.
-	go eventsProcess(event)
+	go eventsProcess(d, event)
 
 	return response.SyncResponse(true, nil)
 }
 
-func eventsProcess(event api.Event) {
+func eventsProcess(d *Daemon, event api.Event) {
+	// As we only handle mounts, skip if disabled.
+	if d.Features != nil && !d.Features["mounts"] {
+		return
+	}
+
 	// We currently only need to react to device events.
 	if event.Type != "device" {
 		return
@@ -140,7 +146,8 @@ func eventsProcess(event api.Event) {
 		return
 	}
 
-	mntSource := "incus_" + e.Name
+	// Must match mountTagName in the QEMU driver.
+	mntSource := "incus_" + internalInstance.HashName(e.Name, 30)
 
 	if e.Action == "added" {
 		// Attempt to perform the mount.

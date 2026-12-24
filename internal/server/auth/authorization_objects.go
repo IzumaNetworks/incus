@@ -7,9 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/gorilla/mux"
-
-	"github.com/lxc/incus/v6/internal/version"
+	"github.com/lxc/incus/v7/internal/version"
 )
 
 // Object is a string alias that represents an authorization object. These are formatted strings that
@@ -62,7 +60,7 @@ func (o Object) projectAndElements() (string, []string) {
 	_, identifier, _ := strings.Cut(o.String(), objectTypeDelimiter)
 
 	var projectName string
-	escapedObjectComponents := strings.SplitN(identifier, objectElementDelimiter, -1)
+	escapedObjectComponents := strings.Split(identifier, objectElementDelimiter)
 	components := make([]string, 0, len(escapedObjectComponents))
 	for i, escapedComponent := range escapedObjectComponents {
 		if validator.requireProject && i == 0 {
@@ -123,6 +121,7 @@ var objectValidators = map[ObjectType]objectValidator{
 	ObjectTypeProfile:            {minIdentifierElements: 1, maxIdentifierElements: 1, requireProject: true},
 	ObjectTypeStorageBucket:      {minIdentifierElements: 2, maxIdentifierElements: 3, requireProject: true},
 	ObjectTypeStorageVolume:      {minIdentifierElements: 3, maxIdentifierElements: 4, requireProject: true},
+	ObjectTypeSecurityTag:        {minIdentifierElements: 1, maxIdentifierElements: 1, requireProject: false},
 }
 
 // NewObject returns an Object of the given type. The passed in arguments must be in the correct
@@ -170,7 +169,7 @@ func NewObject(objectType ObjectType, projectName string, identifierElements ...
 // Mux vars must be provided in the order that they are found in the endpoint path. If the object
 // requires a project name, this is taken from the project query parameter unless the URL begins
 // with /1.0/projects.
-func ObjectFromRequest(r *http.Request, objectType ObjectType, expandProject func(string) string, expandFingerprint func(string, string) string, expandVolumeLocation func(string, string, string, string) string, muxVars ...string) (Object, error) {
+func ObjectFromRequest(r *http.Request, objectType ObjectType, expandProject func(string) string, expandFingerprint func(string, string) string, expandVolumeLocation func(string, string, string, string) string, expandBucketLocation func(string, string, string) string, muxVars ...string) (Object, error) {
 	// Shortcut for server objects which don't require any arguments.
 	if objectType == ObjectTypeServer {
 		return ObjectServer(), nil
@@ -191,28 +190,25 @@ func ObjectFromRequest(r *http.Request, objectType ObjectType, expandProject fun
 	location := values.Get("target")
 
 	muxValues := make([]string, 0, len(muxVars))
-	vars := mux.Vars(r)
 	for _, muxVar := range muxVars {
-		var err error
 		var muxValue string
 
 		if muxVar == "location" {
-			// Special handling for the location which is not present as a real mux var.
+			// Special handling for the location which is not present as a real path variable.
 			if location != "" {
 				muxValue = location
 			} else if objectType == ObjectTypeStorageVolume {
-				muxValue = expandVolumeLocation(projectName, vars["poolName"], vars["type"], vars["volumeName"])
+				muxValue = expandVolumeLocation(projectName, r.PathValue("poolName"), r.PathValue("type"), r.PathValue("volumeName"))
+			} else if objectType == ObjectTypeStorageBucket {
+				muxValue = expandBucketLocation(projectName, r.PathValue("poolName"), r.PathValue("bucketName"))
 			}
 
 			if muxValue == "" {
 				continue
 			}
 		} else {
-			muxValue, err = url.PathUnescape(vars[muxVar])
-			if err != nil {
-				return "", fmt.Errorf("Failed to unescape mux var %q for object type %q: %w", muxVar, objectType, err)
-			}
-
+			// The HTTP router already URL-decodes path segments.
+			muxValue = r.PathValue(muxVar)
 			if muxValue == "" {
 				return "", fmt.Errorf("Mux var %q not found for object type %q", muxVar, objectType)
 			}
@@ -330,6 +326,12 @@ func ObjectNetworkZone(projectName string, networkZoneName string) Object {
 // ObjectProfile represents a profile.
 func ObjectProfile(projectName string, profileName string) Object {
 	object, _ := NewObject(ObjectTypeProfile, projectName, profileName)
+	return object
+}
+
+// ObjectSecurityTag represents a security tag.
+func ObjectSecurityTag(tagName string) Object {
+	object, _ := NewObject(ObjectTypeSecurityTag, "", tagName)
 	return object
 }
 

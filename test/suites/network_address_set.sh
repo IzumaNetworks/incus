@@ -7,11 +7,26 @@ test_address_set() {
     incus network address-set create testAS
     incus network address-set delete testAS
 
-    incus project create testproj -c features.networks=true
-    incus network address-set create testAS --project testproj
-    incus network address-set ls --project testproj | grep -q "testAS"
-    incus network address-set delete testAS --project testproj
-    incus project delete testproj
+    # IP ranges are accepted, including across both address families.
+    incus network address-set create testAS
+    incus network address-set add testAS 10.0.0.120-10.0.0.130
+    incus network address-set show testAS | grep -q "10.0.0.120-10.0.0.130"
+    incus network address-set add testAS 2001:db8::1-2001:db8::10
+    incus network address-set show testAS | grep -q "2001:db8::1-2001:db8::10"
+    # An invalid range (start after end) is rejected.
+    ! incus network address-set add testAS 10.0.0.130-10.0.0.120 || false
+    # A range exceeding 256 addresses is rejected, CIDR should be used instead.
+    ! incus network address-set add testAS 10.0.0.0-10.0.255.255 || false
+    incus network address-set delete testAS
+
+    if incus project create testproj -c features.networks=true; then
+        incus network address-set create testAS --project testproj
+        incus network address-set ls --project testproj | grep -q "testAS"
+        incus network address-set delete testAS --project testproj
+        incus project delete testproj
+    else
+        echo "==> SKIP: Skipping project-specific network address set tests as OVN isn't available"
+    fi
 
     cat << EOF | incus network address-set create testAS
 description: Test Address set from STDIN
@@ -83,6 +98,12 @@ EOF
     incus network acl rule add allowping ingress action=allow protocol=icmp4 destination='\$testAS' # single quote to avoid expansion
     incus network set "${brName}" security.acls="allowping"
     ping -c2 192.0.2.2 > /dev/null
+
+    # A rejected overlapping member leaves the applied set untouched.
+    ! incus network address-set add testAS 192.0.2.0/24 || false
+    nft list set inet incus testAS_ipv4 | grep -q "192.0.2.2"
+    ping -c2 192.0.2.2 > /dev/null
+
     incus network address-set remove testAS 192.0.2.2
     incus network set "${brName}" security.acls=""
     incus network acl delete allowping
@@ -116,6 +137,18 @@ EOF
     incus network acl delete cidrACL
     incus network address-set rm testAS
 
+    # An IP range covering the container address is expanded and applied to the firewall.
+    incus network address-set create testAS
+    incus network address-set add testAS 192.0.2.1-192.0.2.5
+    incus network acl create rangeACL
+    # shellcheck disable=2016
+    incus network acl rule add rangeACL ingress action=allow protocol=icmp4 destination='\$testAS'
+    incus network set "${brName}" security.acls="rangeACL"
+    ping -c2 192.0.2.2 > /dev/null
+    incus network set "${brName}" security.acls=""
+    incus network acl delete rangeACL
+    incus network address-set rm testAS
+
     incus network address-set create testAS
     incus network address-set add testAS 192.0.2.1
     incus network acl create allowtcp8080
@@ -124,6 +157,10 @@ EOF
     incus network set "${brName}" security.acls="allowtcp8080"
     nc -l -p 8080 -q0 -s 192.0.2.1 < /dev/null > /dev/null &
     nc -l -p 8080 -q0 -s 2001:db8::1 < /dev/null > /dev/null &
+
+    # Give the listeners a chance to bind.
+    sleep 1
+
     incus exec testct --disable-stdin -- nc -w2 192.0.2.1 8080
     incus network address-set add testAS 2001:db8::1
     incus exec testct --disable-stdin -- nc -w2 2001:db8::1 8080

@@ -8,12 +8,13 @@ import (
 	"path"
 	"strings"
 
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // usbDevPath is the path where USB devices can be enumerated.
@@ -35,6 +36,34 @@ func usbIsOurDevice(config deviceConfig.Device, usb *USBEvent) bool {
 	return true
 }
 
+// usbMatchEvent indicates whether the USB event qualifies as part of our device.
+// Removal events lack the serial, so serialDevs tracks the bus and device numbers of serial matches.
+func usbMatchEvent(config deviceConfig.Device, serialDevs map[[2]int]bool, usb *USBEvent) bool {
+	if config["serial"] == "" {
+		return usbIsOurDevice(config, usb)
+	}
+
+	devKey := [2]int{usb.BusNum, usb.DevNum}
+	if usb.Action == "remove" {
+		if !serialDevs[devKey] {
+			return false
+		}
+
+		delete(serialDevs, devKey)
+		return true
+	}
+
+	if !usbIsOurDevice(config, usb) {
+		return false
+	}
+
+	if usb.Action == "add" {
+		serialDevs[devKey] = true
+	}
+
+	return true
+}
+
 type usb struct {
 	deviceCommon
 }
@@ -46,7 +75,7 @@ func (d *usb) isRequired() bool {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *usb) validateConfig(instConf instance.ConfigReader) error {
+func (d *usb) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -150,20 +179,35 @@ func (d *usb) Register() error {
 	deviceName := d.name
 	state := d.state
 
+	// Seed the serial matches with the devices already present.
+	serialDevs := map[[2]int]bool{}
+	if devConfig["serial"] != "" {
+		usbs, err := d.loadUsb()
+		if err != nil {
+			return err
+		}
+
+		for _, usb := range usbs {
+			usbMatchEvent(devConfig, serialDevs, &usb)
+		}
+	}
+
 	// Handler for when a USB event occurs.
 	f := func(e USBEvent) (*deviceConfig.RunConfig, error) {
-		if !usbIsOurDevice(devConfig, &e) || !util.IsTrueOrEmpty(devConfig["attached"]) {
+		if !usbMatchEvent(devConfig, serialDevs, &e) || !util.IsTrueOrEmpty(devConfig["attached"]) {
 			return nil, nil
 		}
 
 		runConf := deviceConfig.RunConfig{}
 
-		if e.Action == "add" {
+		switch e.Action {
+		case "add":
 			err := unixDeviceSetupCharNum(state, devicesPath, "unix", deviceName, devConfig, e.Major, e.Minor, e.Path, false, &runConf)
 			if err != nil {
 				return nil, err
 			}
-		} else if e.Action == "remove" {
+
+		case "remove":
 			relativeTargetPath := strings.TrimPrefix(e.Path, "/")
 			err := unixDeviceRemove(devicesPath, "unix", deviceName, relativeTargetPath, &runConf)
 			if err != nil {
@@ -402,7 +446,7 @@ func (d *usb) loadRawValues(p string) (map[string]string, error) {
 // device unidentifiable when using hotplugging. Including the bus and device number makes the
 // device identifiable.
 func (d *usb) getUniqueDeviceNameFromUSBEvent(e USBEvent) string {
-	return fmt.Sprintf("%s-%03d-%03d", d.name, e.BusNum, e.DevNum)
+	return fmt.Sprintf("%s-%03d-%03d", linux.PathNameEncode(d.name), e.BusNum, e.DevNum)
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running.

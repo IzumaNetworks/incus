@@ -4,23 +4,57 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	firewallDrivers "github.com/lxc/incus/v6/internal/server/firewall/drivers"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	firewallDrivers "github.com/lxc/incus/v7/internal/server/firewall/drivers"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // FirewallApplyACLRules applies ACL rules to network firewall.
-func FirewallApplyACLRules(s *state.State, logger logger.Logger, aclProjectName string, aclNet NetworkACLUsage) error {
+func FirewallApplyACLRules(s *state.State, l logger.Logger, aclProjectName string, aclNet NetworkACLUsage) error {
 	rules, err := FirewallACLRules(s, aclNet.Name, aclProjectName, aclNet.Config)
 	if err != nil {
 		return err
 	}
 
 	return s.Firewall.NetworkApplyACLRules(aclNet.Name, rules)
+}
+
+// ValidateFirewallAction returns an error if the action can't be applied by the host firewall.
+func ValidateFirewallAction(action string) error {
+	if action == "allow-stateless" {
+		return fmt.Errorf("Action %q is only supported on OVN networks", action)
+	}
+
+	return nil
+}
+
+// ValidateFirewallACLs returns an error if any of the ACLs contain a rule that can't be applied by the host firewall.
+func ValidateFirewallACLs(s *state.State, projectName string, aclNames ...string) error {
+	return s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		for _, aclName := range aclNames {
+			_, aclInfo, err := dbCluster.GetNetworkACLAPI(ctx, tx.Tx(), projectName, aclName)
+			if err != nil {
+				return fmt.Errorf("Failed loading ACL %q: %w", aclName, err)
+			}
+
+			for _, rule := range append(aclInfo.Ingress, aclInfo.Egress...) {
+				if rule.State == "disabled" {
+					continue
+				}
+
+				err = ValidateFirewallAction(rule.Action)
+				if err != nil {
+					return fmt.Errorf("Invalid ACL %q: %w", aclName, err)
+				}
+			}
+		}
+
+		return nil
+	})
 }
 
 // FirewallACLRules returns ACL rules for network firewall.
@@ -55,14 +89,14 @@ func FirewallACLRules(s *state.State, aclDeviceName string, aclProjectName strin
 				firewallACLRule.LogName = fmt.Sprintf("%s-%s-%d", logPrefix, direction, ruleIndex)
 			}
 
-			switch {
-			case rule.Action == "drop":
+			switch rule.Action {
+			case "drop":
 				dropRules = append(dropRules, firewallACLRule)
-			case rule.Action == "reject":
+			case "reject":
 				rejectRules = append(rejectRules, firewallACLRule)
-			case rule.Action == "allow":
+			case "allow":
 				allowRules = append(allowRules, firewallACLRule)
-			case rule.Action == "allow-stateless": // TODO: add NOTRACK support
+			case "allow-stateless": // TODO: add NOTRACK support
 				allowStatelessRules = append(allowStatelessRules, firewallACLRule)
 			default:
 				return fmt.Errorf("Unrecognised action %q", rule.Action)

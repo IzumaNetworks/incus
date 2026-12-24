@@ -14,17 +14,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 const lvmVgPoolMarker = "incus_pool" // Indicator tag used to mark volume groups as in use.
@@ -37,8 +37,9 @@ var (
 )
 
 var (
-	lvmLoaded  bool
-	lvmVersion string
+	lvmLoaded        bool
+	lvmClusterLoaded bool
+	lvmVersion       string
 )
 
 type lvm struct {
@@ -50,40 +51,35 @@ type lvm struct {
 func (d *lvm) load() error {
 	// Register the patches.
 	d.patches = map[string]func() error{
-		"storage_lvm_skipactivation":                         d.patchStorageSkipActivation,
-		"storage_missing_snapshot_records":                   nil,
-		"storage_delete_old_snapshot_records":                nil,
-		"storage_zfs_drop_block_volume_filesystem_extension": nil,
-		"storage_prefix_bucket_names_with_project":           nil,
+		"storage_lvm_skipactivation": d.patchStorageSkipActivation,
 	}
 
 	// Done if previously loaded.
-	if lvmLoaded {
+	if !d.clustered && lvmLoaded {
 		return nil
 	}
 
-	// Handle IncusOS services.
-	if d.state.OS.IncusOS != nil {
-		ok, err := d.state.OS.IncusOS.IsServiceEnabled("lvm")
-		if err != nil {
-			return err
-		}
-
-		if !ok {
-			return errors.New("IncusOS service \"lvm\" isn't currently enabled")
-		}
+	if d.clustered && lvmClusterLoaded {
+		return nil
 	}
 
 	// Validate the required binaries.
 	tools := []string{"lvm"}
 	if d.clustered {
-		tools = append(tools, []string{"lvmlockctl", "sanlock"}...)
+		tools = append(tools, []string{"dmsetup", "lvmlockctl", "sanlock", "btrfs"}...)
 	}
 
 	for _, tool := range tools {
 		_, err := exec.LookPath(tool)
 		if err != nil {
 			return fmt.Errorf("Required tool %q is missing", tool)
+		}
+	}
+
+	if d.clustered {
+		err := linux.LoadModule("nbd")
+		if err != nil {
+			return fmt.Errorf("Error loading nbd module: %w", err)
 		}
 	}
 
@@ -113,20 +109,26 @@ func (d *lvm) load() error {
 		}
 	}
 
-	lvmLoaded = true
+	if d.clustered {
+		lvmClusterLoaded = true
+	} else {
+		lvmLoaded = true
+	}
+
 	return nil
 }
 
 func (d *lvm) init(s *state.State, name string, config map[string]string, log logger.Logger, volIDFunc func(volType VolumeType, volName string) (int64, error), commonRules *Validators) {
 	d.common.init(s, name, config, log, volIDFunc, commonRules)
 
-	if d.clustered && d.config != nil {
+	if d.config != nil {
 		_, exists := d.config["lvm.vg_name"]
 		if !exists {
-			sourceType := d.getSourceType()
-			if sourceType == lvmSourceTypeDefault || sourceType == lvmSourceTypePhysicalDevice {
+			sourceType := d.getSourceType(d.config["source"])
+			switch sourceType {
+			case lvmSourceTypeDefault, lvmSourceTypePhysicalDevice:
 				d.config["lvm.vg_name"] = d.name
-			} else if sourceType == lvmSourceTypeVolumeGroup {
+			case lvmSourceTypeVolumeGroup:
 				d.config["lvm.vg_name"] = d.config["source"]
 			}
 		}
@@ -141,8 +143,10 @@ func (d *lvm) isRemote() bool {
 // Info returns info about the driver and its environment.
 func (d *lvm) Info() Info {
 	name := "lvm"
+	targetFormat := BlockVolumeTypeRaw
 	if d.clustered {
 		name = "lvmcluster"
+		targetFormat = BlockVolumeTypeQcow2
 	}
 
 	return Info{
@@ -152,6 +156,7 @@ func (d *lvm) Info() Info {
 		OptimizedImages:              d.usesThinpool(), // Only thinpool pools support optimized images.
 		PreservesInodes:              false,
 		Remote:                       d.isRemote(),
+		NearLiveMigration:            false,
 		VolumeTypes:                  []VolumeType{VolumeTypeBucket, VolumeTypeCustom, VolumeTypeImage, VolumeTypeContainer, VolumeTypeVM},
 		VolumeMultiNode:              d.isRemote(),
 		BlockBacking:                 true,
@@ -163,6 +168,7 @@ func (d *lvm) Info() Info {
 		Buckets:                      !d.isRemote(),
 		Deactivate:                   d.isRemote(),
 		ZeroUnpack:                   !d.usesThinpool(),
+		TargetFormat:                 targetFormat,
 	}
 }
 
@@ -195,9 +201,31 @@ func (d *lvm) Create() error {
 
 	var usingLoopFile bool
 
-	sourceType := d.getSourceType()
+	sourceType := d.getSourceType(d.config["source"])
 
-	if sourceType == lvmSourceTypeDefault {
+	// Require the LVM service when on IncusOS.
+	if d.state.OS.IncusOS != nil {
+		ok, err := d.state.OS.IncusOS.IsServiceEnabled("lvm")
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			return errors.New("IncusOS service \"lvm\" isn't currently enabled")
+		}
+	}
+
+	switch sourceType {
+	case lvmSourceTypeDefault:
+		if d.clustered {
+			return errors.New("lvmcluster requires a shared physical device or a pre-existing shared VG to be used as source")
+		}
+
+		// Check for IncusOS.
+		if d.state.OS.IncusOS != nil {
+			return errors.New("Loop backed pools aren't supported on IncusOS")
+		}
+
 		usingLoopFile = true
 		defaultSource := loopFilePath(d.name)
 
@@ -239,7 +267,7 @@ func (d *lvm) Create() error {
 			return err
 		}
 
-		defer func() { _ = loopDeviceAutoDetach(loopDevPath) }()
+		defer logger.WarnOnError(func() error { return loopDeviceAutoDetach(loopDevPath) }, "Failed to detach loop device")
 
 		// Check if the physical volume already exists.
 		pvName = loopDevPath
@@ -261,7 +289,8 @@ func (d *lvm) Create() error {
 		if vgExists {
 			return fmt.Errorf("A volume group already exists called %q", d.config["lvm.vg_name"])
 		}
-	} else if sourceType == lvmSourceTypePhysicalDevice {
+
+	case lvmSourceTypePhysicalDevice:
 		// We are using an existing physical device.
 		srcPath := d.config["source"]
 
@@ -282,9 +311,9 @@ func (d *lvm) Create() error {
 
 		// Wipe if requested.
 		if util.IsTrue(d.config["source.wipe"]) {
-			err := wipeBlockHeaders(d.config["source"])
+			err := wipeBlockHeaders(srcPath)
 			if err != nil {
-				return fmt.Errorf("Failed to wipe headers from disk %q: %w", d.config["source"], err)
+				return fmt.Errorf("Failed to wipe headers from disk %q: %w", srcPath, err)
 			}
 
 			d.config["source.wipe"] = ""
@@ -306,7 +335,8 @@ func (d *lvm) Create() error {
 		if err != nil {
 			return err
 		}
-	} else if sourceType == lvmSourceTypeVolumeGroup {
+
+	case lvmSourceTypeVolumeGroup:
 		// We are using an existing volume group, so physical must exist already.
 		pvExists = true
 
@@ -330,7 +360,8 @@ func (d *lvm) Create() error {
 		if !vgExists {
 			return fmt.Errorf("The requested volume group %q does not exist", d.config["lvm.vg_name"])
 		}
-	} else {
+
+	default:
 		return errors.New("Invalid source property")
 	}
 
@@ -436,6 +467,16 @@ func (d *lvm) Create() error {
 		reverter.Add(func() { _, _ = subprocess.TryRunCommand("vgremove", d.config["lvm.vg_name"]) })
 	}
 
+	if d.clustered {
+		currentSize, err := d.volumeGroupSize(d.config["lvm.vg_name"])
+		if err != nil {
+			return err
+		}
+
+		// Record initial size of volume group.
+		d.config["size"] = fmt.Sprintf("%d", currentSize)
+	}
+
 	// Create thin pool if needed.
 	if d.usesThinpool() {
 		if !thinPoolExists {
@@ -488,12 +529,21 @@ func (d *lvm) Delete(op *operations.Operation) error {
 			return err
 		}
 
-		defer func() { _ = loopDeviceAutoDetach(loopDevPath) }()
+		defer logger.WarnOnError(func() error { return loopDeviceAutoDetach(loopDevPath) }, "Failed to detach loop device")
 	}
 
 	vgExists, vgTags, err := d.volumeGroupExists(d.config["lvm.vg_name"])
 	if err != nil {
 		return err
+	}
+
+	// A shared VG that was wiped or lost while its lockspace was started leaves its sanlock
+	// lease volume mapped, which prevents a VG of the same name from being created again.
+	if d.clustered && !vgExists {
+		err := d.removeStaleSanlockLV(d.config["lvm.vg_name"])
+		if err != nil {
+			return err
+		}
 	}
 
 	removeVg := false
@@ -544,13 +594,54 @@ func (d *lvm) Delete(op *operations.Operation) error {
 
 		// Remove volume group if needed.
 		if removeVg {
+			var otherSanlockVGs []string
+
+			args := []string{"-f"}
+
+			if d.clustered {
+				// Record the other shared VGs using sanlock as removing this VG may
+				// destroy the sanlock global lock if this VG happens to host it.
+				otherSanlockVGs, err = d.sanlockVolumeGroups(d.config["lvm.vg_name"])
+				if err != nil {
+					return err
+				}
+
+				// In lvmlockd version 2.03.31 (2025-02-27), there appears to be a bug causing an inconsistent state
+				// between sanlock and lvmlockd during shared VG removal, which results in lock-related errors.
+				// Unmount the pool (perform vgchange --lockstop) to release and clear all shared locks.
+				// Next, change the VG lock type to 'none'. Changing the lock type to 'none' avoids this behavior by
+				// converting the VG to a non-shared configuration.
+				// After that, the VG can be removed with lvmlockd disabled, as vgremove would
+				// otherwise still require the sanlock global lock which may just have been
+				// destroyed by the lock type change if this VG was the one hosting it.
+				_, err := d.Unmount()
+				if err != nil {
+					return err
+				}
+
+				_, err = subprocess.TryRunCommand("vgchange", "-y", "--locktype", "none", "--lockopt", "force", d.config["lvm.vg_name"])
+				if err != nil {
+					return fmt.Errorf("Failed to change lock type to none for %q", d.config["lvm.vg_name"])
+				}
+
+				args = append(args, "--config", "global{use_lvmlockd=0}")
+			}
+
+			args = append(args, d.config["lvm.vg_name"])
+
 			// When deleting a shared VG, it may take more than a minute for the previously released shared locks to clear.
-			_, err := subprocess.TryRunCommandAttemptsDuration(240, 500*time.Millisecond, "vgremove", "-f", d.config["lvm.vg_name"])
+			_, err := subprocess.TryRunCommandAttemptsDuration(240, 500*time.Millisecond, "vgremove", args...)
 			if err != nil {
 				return fmt.Errorf("Failed to delete the volume group for the lvm storage pool: %w", err)
 			}
 
 			d.logger.Debug("Volume group removed", logger.Ctx{"vg_name": d.config["lvm.vg_name"]})
+
+			// The removed VG may have been hosting the sanlock global lock.
+			err = d.restoreSanlockGlobalLock(otherSanlockVGs)
+			if err != nil {
+				return err
+			}
 		} else {
 			// Otherwise just remove the lvmVgPoolMarker tag to indicate Incus no longer uses this VG.
 			if slices.Contains(vgTags, lvmVgPoolMarker) {
@@ -596,6 +687,7 @@ func (d *lvm) Delete(op *operations.Operation) error {
 	return nil
 }
 
+// Validate checks that all provided keys are supported and that no conflicting or missing config exists.
 func (d *lvm) Validate(config map[string]string) error {
 	// gendoc:generate(entity=storage_lvm, group=common, key=source)
 	//
@@ -614,6 +706,21 @@ func (d *lvm) Validate(config map[string]string) error {
 	//  shortdesc: Wipe the block device specified in `source` prior to creating the storage pool.
 
 	rules := map[string]func(value string) error{
+		// gendoc:generate(entity=storage_lvm, group=common, key=size)
+		//
+		// ---
+		//  type: string
+		//  scope: local
+		//  default: auto (20% of free disk space, >= 5 GiB and <= 30 GiB) for `lvm`.
+		//  shortdesc: Storage pool size (in bytes, suffixes supported, can be increased to grow storage pool). `lvmcluster` pools: cannot set at creation, but can be updated.
+		"size": validate.Optional(func(value string) error {
+			if d.clustered && value == MaxValue {
+				return nil
+			}
+
+			return validate.IsSize(value)
+		}),
+
 		// gendoc:generate(entity=storage_lvm, group=common, key=lvm.vg_name)
 		//
 		// ---
@@ -634,15 +741,6 @@ func (d *lvm) Validate(config map[string]string) error {
 	}
 
 	if !d.clustered {
-		// gendoc:generate(entity=storage_lvm, group=common, key=size)
-		//
-		// ---
-		//  type: string
-		//  scope: local
-		//  default: auto (20% of free disk space, >= 5 GiB and <= 30 GiB)
-		//  shortdesc: Size of the storage pool when creating loop-based pools (in bytes, suffixes supported, can be increased to grow storage pool). Not usable with `lvmcluster`.
-		rules["size"] = validate.Optional(validate.IsSize)
-
 		// gendoc:generate(entity=storage_lvm, group=common, key=lvm.thinpool_name)
 		//
 		// ---
@@ -693,6 +791,8 @@ func (d *lvm) Validate(config map[string]string) error {
 		if config["lvm.thinpool_metadata_size"] != "" {
 			return errors.New("The key lvm.use_thinpool cannot be set to false when lvm.thinpool_metadata_size is set")
 		}
+	} else if !d.clustered && config["volume.lvm.snapshots.chunk_size"] != "" {
+		return errors.New("The key volume.lvm.snapshots.chunk_size cannot be set when using a thin pool")
 	}
 
 	return nil
@@ -725,6 +825,11 @@ func (d *lvm) Update(changedConfig map[string]string) error {
 		return errors.New("volume.lvm.stripes.size cannot be changed when using thin pool")
 	}
 
+	_, changed = changedConfig["volume.block.type"]
+	if changed {
+		return errors.New("volume.block.type cannot be changed after creation")
+	}
+
 	if changedConfig["lvm.vg_name"] != "" {
 		_, err := subprocess.TryRunCommand("vgrename", d.config["lvm.vg_name"], changedConfig["lvm.vg_name"])
 		if err != nil {
@@ -735,7 +840,7 @@ func (d *lvm) Update(changedConfig map[string]string) error {
 	}
 
 	if changedConfig["lvm.thinpool_name"] != "" {
-		_, err := subprocess.TryRunCommand("lvrename", d.config["lvm.vg_name"], d.thinpoolName(), changedConfig["lvm.thinpool_name"])
+		_, err := lvmTryRunCommand("lvrename", d.config["lvm.vg_name"], d.thinpoolName(), changedConfig["lvm.thinpool_name"])
 		if err != nil {
 			return fmt.Errorf("Error renaming LVM thin pool from %q to %q: %w", d.thinpoolName(), changedConfig["lvm.thinpool_name"], err)
 		}
@@ -744,7 +849,80 @@ func (d *lvm) Update(changedConfig map[string]string) error {
 	}
 
 	size, ok := changedConfig["size"]
-	if ok {
+	if ok && size != "" {
+		if d.clustered {
+			oldSize, err := d.volumeGroupSize(d.config["lvm.vg_name"])
+			if err != nil {
+				return err
+			}
+
+			devices, err := d.getPhysicalDevices(d.config["lvm.vg_name"])
+			if err != nil {
+				return err
+			}
+
+			sourceType := d.getSourceType(d.config["volatile.initial_source"])
+
+			switch sourceType {
+			case lvmSourceTypePhysicalDevice:
+				var sizeBytes int64
+				if size != MaxValue {
+					sizeBytes, _ = units.ParseByteSizeString(size)
+
+					if oldSize >= sizeBytes {
+						return fmt.Errorf("The new size must be larger than the current size")
+					}
+				}
+
+				if len(devices) != 1 {
+					return fmt.Errorf("Physical device source type should have only one device. Current number: %d", len(devices))
+				}
+
+				blockdevSize, err := BlockDiskSizeBytes(devices[0])
+				if err != nil {
+					return err
+				}
+
+				if sizeBytes > 0 && sizeBytes > blockdevSize {
+					return fmt.Errorf("Specified size is larger than the physical device size")
+				}
+
+				err = d.resizePhysicalVolume(devices[0], sizeBytes)
+				if err != nil {
+					return err
+				}
+
+			case lvmSourceTypeVolumeGroup:
+				if size != MaxValue {
+					return fmt.Errorf("Volume group source type supports only the 'max' size value")
+				}
+
+				for _, dev := range devices {
+					err = d.resizePhysicalVolume(dev, 0)
+					if err != nil {
+						return err
+					}
+				}
+
+			default:
+				return fmt.Errorf("Resize is only supported when the source is a physical device or a volume group")
+			}
+
+			currentSize, err := d.volumeGroupSize(d.config["lvm.vg_name"])
+			if err != nil {
+				return err
+			}
+
+			if oldSize == currentSize {
+				return fmt.Errorf("The volume group is already at the maximum size")
+			}
+
+			// Record the new size.
+			d.config["size"] = fmt.Sprintf("%d", currentSize)
+
+			return nil
+		}
+
 		// Figure out loop path
 		loopPath := loopFilePath(d.name)
 
@@ -758,7 +936,7 @@ func (d *lvm) Update(changedConfig map[string]string) error {
 			return err
 		}
 
-		defer func() { _ = f.Close() }()
+		defer logger.WarnOnError(f.Close, "Failed to close file")
 
 		sizeBytes, _ := units.ParseByteSizeString(size)
 
@@ -903,6 +1081,7 @@ func (d *lvm) GetResources() (*api.ResourcesStoragePool, error) {
 	} else {
 		// If thinpools are not in use, calculate used space in volume group.
 		args := []string{
+			"-qq",
 			d.config["lvm.vg_name"],
 			"--noheadings",
 			"--units", "b",
@@ -948,5 +1127,5 @@ func (d *lvm) roundVolumeBlockSizeBytes(vol Volume, sizeBytes int64) (int64, err
 		return -1, err
 	}
 
-	return roundAbove(vgExtentSize, sizeBytes), nil
+	return RoundAbove(vgExtentSize, sizeBytes), nil
 }

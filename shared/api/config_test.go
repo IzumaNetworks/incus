@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 func TestConfigMap_UnmarshalJSON(t *testing.T) {
@@ -40,7 +40,7 @@ func TestConfigMap_UnmarshalJSON(t *testing.T) {
 			},
 		},
 		{
-			name:  "empty",
+			name:  "empty with defaults",
 			input: map[string]any{},
 			target: api.ConfigMap{
 				"default_string": "string",
@@ -379,10 +379,10 @@ func TestConfigMap_UnmarshalYAML(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			in, err := yaml.Marshal(tc.input)
+			in, err := yaml.Dump(tc.input, yaml.WithV2Defaults())
 			require.NoError(t, err)
 
-			err = yaml.Unmarshal(in, &tc.target)
+			err = yaml.Load(in, &tc.target)
 			tc.assertErr(t, err)
 
 			require.Equal(t, tc.want, tc.target)

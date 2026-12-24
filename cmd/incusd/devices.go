@@ -1,32 +1,38 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	"github.com/lxc/incus/v6/internal/server/device"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	"github.com/lxc/incus/v7/internal/server/device"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type deviceTaskCPU struct {
 	id    int64
-	strId string
+	strID string
 	count *int
 }
 
@@ -37,12 +43,12 @@ func (c deviceTaskCPUs) Less(i, j int) bool { return *c[i].count < *c[j].count }
 func (c deviceTaskCPUs) Swap(i, j int)      { c[i], c[j] = c[j], c[i] }
 
 func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.UnixHotplugEvent, error) {
-	NETLINK_KOBJECT_UEVENT := 15
-	UEVENT_BUFFER_SIZE := 2048
+	netlinkKObjectUevent := 15
+	ueventBufferSize := 2048
 
 	fd, err := unix.Socket(
 		unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC,
-		NETLINK_KOBJECT_UEVENT,
+		netlinkKObjectUevent,
 	)
 	if err != nil {
 		return nil, nil, nil, err
@@ -64,7 +70,7 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 	chUnix := make(chan device.UnixHotplugEvent)
 
 	go func(chCPU chan []string, chUSB chan device.USBEvent, chUnix chan device.UnixHotplugEvent) {
-		b := make([]byte, UEVENT_BUFFER_SIZE*2)
+		b := make([]byte, ueventBufferSize*2)
 		for {
 			r, err := unix.Read(fd, b)
 			if err != nil {
@@ -139,7 +145,7 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					continue
 				}
 
-				if !util.PathExists(fmt.Sprintf("/sys/class/net/%s", props["INTERFACE"])) {
+				if !network.InterfaceExists(props["INTERFACE"]) {
 					continue
 				}
 			}
@@ -179,6 +185,13 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					return strings.Repeat("0", l-len(s)) + s
 				}
 
+				// Kernel uevents don't carry the serial, so read it from sysfs.
+				serial := ""
+				content, err := os.ReadFile(filepath.Join("/sys", props["DEVPATH"], "serial"))
+				if err == nil {
+					serial = strings.TrimSpace(string(content))
+				}
+
 				usb, err := device.USBNewEvent(
 					props["ACTION"],
 					/* udev doesn't zero pad these, while
@@ -187,7 +200,7 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					 */
 					zeroPad(parts[0], 4),
 					zeroPad(parts[1], 4),
-					props["SERIAL"],
+					serial,
 					major,
 					minor,
 					busnum,
@@ -231,6 +244,11 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					continue
 				}
 
+				var pci string
+				if strings.HasPrefix(props["DEVPATH"], "/devices/pci") {
+					pci = filepath.Base(strings.Split(props["DEVPATH"], "/usb")[0])
+				}
+
 				vendor := ""
 				product := ""
 				if action == "add" {
@@ -261,6 +279,7 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					 */
 					vendor,
 					product,
+					pci,
 					major,
 					minor,
 					subsystem,
@@ -289,16 +308,16 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
  * The `loadBalancing` flag indicates whether the CPU pinning should be load balanced or not (e.g, NUMA placement when `limits.cpu` is a single number which means
  * a required number of vCPUs per instance that can be chosen within a CPU pool).
  */
-func fillFixedInstances(fixedInstances map[int64][]instance.Instance, inst instance.Instance, effectiveCpus []int64, targetCpuPool []int64, targetCpuNum int, loadBalancing bool) {
-	if len(targetCpuPool) < targetCpuNum {
-		diffCount := len(targetCpuPool) - targetCpuNum
-		logger.Warnf("%v CPUs have been required for pinning, but %v CPUs won't be allocated", len(targetCpuPool), -diffCount)
-		targetCpuNum = len(targetCpuPool)
+func fillFixedInstances(fixedInstances map[int64][]instance.Instance, inst instance.Instance, effectiveCpus []int64, targetCPUPool []int64, targetCPUNum int, loadBalancing bool) {
+	if len(targetCPUPool) < targetCPUNum {
+		diffCount := len(targetCPUPool) - targetCPUNum
+		logger.Warnf("%v CPUs have been required for pinning, but %v CPUs won't be allocated", len(targetCPUPool), -diffCount)
+		targetCPUNum = len(targetCPUPool)
 	}
 
-	// If the `targetCpuPool` has been manually specified (explicit CPU IDs/ranges specified with `limits.cpu`)
-	if len(targetCpuPool) == targetCpuNum && !loadBalancing {
-		for _, nr := range targetCpuPool {
+	// If the `targetCPUPool` has been manually specified (explicit CPU IDs/ranges specified with `limits.cpu`)
+	if len(targetCPUPool) == targetCPUNum && !loadBalancing {
+		for _, nr := range targetCPUPool {
 			if !slices.Contains(effectiveCpus, nr) {
 				continue
 			}
@@ -314,14 +333,14 @@ func fillFixedInstances(fixedInstances map[int64][]instance.Instance, inst insta
 		return
 	}
 
-	// If we need to load-balance the instance across the CPUs of `targetCpuPool` (e.g, NUMA placement),
-	// the heuristic is to sort the `targetCpuPool` by usage (number of instances already pinned to each CPU)
+	// If we need to load-balance the instance across the CPUs of `targetCPUPool` (e.g, NUMA placement),
+	// the heuristic is to sort the `targetCPUPool` by usage (number of instances already pinned to each CPU)
 	// and then assign the instance to the first `desiredCpuNum` least used CPUs.
 	usage := map[int64]deviceTaskCPU{}
-	for _, id := range targetCpuPool {
+	for _, id := range targetCPUPool {
 		cpu := deviceTaskCPU{}
 		cpu.id = id
-		cpu.strId = fmt.Sprintf("%d", id)
+		cpu.strID = fmt.Sprintf("%d", id)
 
 		count := 0
 		_, ok := fixedInstances[id]
@@ -341,7 +360,7 @@ func fillFixedInstances(fixedInstances map[int64][]instance.Instance, inst insta
 	sort.Sort(sortedUsage)
 	count := 0
 	for _, cpu := range sortedUsage {
-		if count == targetCpuNum {
+		if count == targetCPUNum {
 			break
 		}
 
@@ -387,12 +406,12 @@ func deviceTaskBalance(s *state.State) {
 	}
 
 	// Don't bother running when CGroup support isn't there
-	if !s.OS.CGInfo.Supports(cgroup.CPUSet, nil) {
+	if !cgroup.Supports(cgroup.CPUSet) {
 		return
 	}
 
 	// Get effective cpus list - those are all guaranteed to be online
-	cg, err := cgroup.NewFileReadWriter(1, true)
+	cg, err := cgroup.NewFileReadWriter(1)
 	if err != nil {
 		logger.Errorf("Unable to load cgroup writer: %v", err)
 		return
@@ -520,7 +539,8 @@ func deviceTaskBalance(s *state.State) {
 			// Pinned
 			containerCpus, err := resources.ParseCpuset(cpulimit)
 			if err != nil {
-				return
+				logger.Warn("Skipping instance with an invalid CPU set", logger.Ctx{"instance": c.Name(), "project": c.Project().Name, "cpuset": cpulimit, "err": err})
+				continue
 			}
 
 			if conf["limits.cpu"] != "" && len(numaCpus) > 0 {
@@ -538,7 +558,7 @@ func deviceTaskBalance(s *state.State) {
 	for _, id := range cpus {
 		cpu := deviceTaskCPU{}
 		cpu.id = id
-		cpu.strId = fmt.Sprintf("%d", id)
+		cpu.strID = fmt.Sprintf("%d", id)
 		count := 0
 		cpu.count = &count
 
@@ -552,7 +572,7 @@ func deviceTaskBalance(s *state.State) {
 			continue
 		}
 
-		id := c.strId
+		id := c.strID
 		for _, ctn := range ctns {
 			_, ok := pinning[ctn]
 			if ok {
@@ -578,7 +598,7 @@ func deviceTaskBalance(s *state.State) {
 
 			count -= 1
 
-			id := cpu.strId
+			id := cpu.strID
 			_, ok := pinning[ctn]
 			if ok {
 				pinning[ctn] = append(pinning[ctn], id)
@@ -629,7 +649,7 @@ func deviceEventListener(stateFunc func() *state.State) {
 
 			s := stateFunc()
 
-			if !s.OS.CGInfo.Supports(cgroup.CPUSet, nil) {
+			if !cgroup.Supports(cgroup.CPUSet) {
 				continue
 			}
 
@@ -648,7 +668,7 @@ func deviceEventListener(stateFunc func() *state.State) {
 
 			s := stateFunc()
 
-			if !s.OS.CGInfo.Supports(cgroup.CPUSet, nil) {
+			if !cgroup.Supports(cgroup.CPUSet) {
 				continue
 			}
 
@@ -663,12 +683,124 @@ func deviceEventListener(stateFunc func() *state.State) {
 func devicesRegister(instances []instance.Instance) {
 	logger.Debug("Registering running instances")
 
+	// Checking a VM reconnects its monitor, so spread the instances over workers to keep startup short.
+	queue := make(chan instance.Instance)
+	wg := sync.WaitGroup{}
+
+	for range min(len(instances), max(runtime.NumCPU()/2, 1)) {
+		wg.Go(func() {
+			for inst := range queue {
+				if !inst.IsRunning() { // For VMs this will also trigger a connection to the QMP socket if running.
+					continue
+				}
+
+				inst.RegisterDevices()
+			}
+		})
+	}
+
 	for _, inst := range instances {
-		if !inst.IsRunning() { // For VMs this will also trigger a connection to the QMP socket if running.
+		queue <- inst
+	}
+
+	close(queue)
+	wg.Wait()
+}
+
+// devicesRegisterPools re-registers the disk devices of running instances that use the given pools.
+// Their registration failed at startup if the pool wasn't available at the time.
+func devicesRegisterPools(s *state.State, instances []instance.Instance, poolNames []string) {
+	for _, inst := range instances {
+		if !inst.IsRunning() {
 			continue
 		}
 
-		inst.RegisterDevices()
+		for _, entry := range inst.ExpandedDevices().Sorted() {
+			if entry.Config["type"] != "disk" || !slices.Contains(poolNames, entry.Config["pool"]) {
+				continue
+			}
+
+			err := device.Register(inst, s, entry.Name, entry.Config, func() map[string]string {
+				volatile := make(map[string]string)
+				prefix := fmt.Sprintf("volatile.%s.", entry.Name)
+				for k, v := range inst.LocalConfig() {
+					if strings.HasPrefix(k, prefix) {
+						volatile[strings.TrimPrefix(k, prefix)] = v
+					}
+				}
+
+				return volatile
+			})
+			if err != nil {
+				logger.Error("Failed to register device", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "device": entry.Name, "err": err})
+			}
+		}
+	}
+}
+
+// cleanupOrphanedProxyHelpers reaps forkproxy helpers left running for stopped containers.
+func cleanupOrphanedProxyHelpers(instances []instance.Instance) {
+	for _, inst := range instances {
+		// Only containers spawn forkproxy helpers; proxy devices on VMs only support NAT mode.
+		if inst.Type() != instancetype.Container {
+			continue
+		}
+
+		// Running instances still need their helpers; only consider stopped instances.
+		if inst.IsRunning() {
+			continue
+		}
+
+		devicesPath := inst.DevicesPath()
+		if !util.PathExists(devicesPath) {
+			continue
+		}
+
+		for devName, devConfig := range inst.ExpandedDevices() {
+			if devConfig["type"] != "proxy" {
+				continue
+			}
+
+			pidPath := filepath.Join(devicesPath, fmt.Sprintf("proxy.%s", devName))
+			if !util.PathExists(pidPath) {
+				continue
+			}
+
+			p, err := subprocess.ImportProcess(pidPath)
+			if err != nil {
+				logger.Warn("Failed to import orphaned forkproxy helper, removing stale pid file", logger.Ctx{
+					"project":  inst.Project().Name,
+					"instance": inst.Name(),
+					"device":   devName,
+					"err":      err,
+				})
+
+				_ = os.Remove(pidPath)
+				continue
+			}
+
+			// Verify the PID still belongs to a forkproxy helper before
+			// signalling it, otherwise PID reuse could result in killing
+			// an unrelated process.
+			cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p.PID))
+			if err != nil || !bytes.Contains(cmdline, []byte("forkproxy")) {
+				_ = os.Remove(pidPath)
+				continue
+			}
+
+			err = p.Stop()
+			if err != nil && !errors.Is(err, subprocess.ErrNotRunning) {
+				logger.Warn("Failed to stop orphaned forkproxy helper", logger.Ctx{
+					"project":  inst.Project().Name,
+					"instance": inst.Name(),
+					"device":   devName,
+					"pid":      p.PID,
+					"err":      err,
+				})
+			}
+
+			_ = os.Remove(pidPath)
+		}
 	}
 }
 
@@ -709,7 +841,7 @@ func ueventParseVendorProduct(props map[string]string, subsystem string, devname
 		return "", "", false
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnError(file.Close, "Failed to close device file")
 
 	vendor, product, err = getHidrawDevInfo(int(file.Fd()))
 	if err != nil {

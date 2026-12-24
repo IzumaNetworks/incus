@@ -7,47 +7,53 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
-	yaml "gopkg.in/yaml.v2"
+	yaml "go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ask"
-	"github.com/lxc/incus/v6/shared/osarch"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ask"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
 type cmdGenerateMetadata struct {
 	global *cmdGlobal
+
+	flagOptions []string
 }
 
-// Command generates the command definition.
-func (c *cmdGenerateMetadata) Command() *cobra.Command {
+func (c *cmdGenerateMetadata) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "generate-metadata <path>"
 	cmd.Short = "Generate a metadata tarball"
-	cmd.Long = cli.FormatSection("Description",
+	cmd.Long = cli.FormatSection("Description:",
 		`Generate a metadata tarball
 
 This command produces an incus.tar.xz tarball for use with an existing QCOW2 or squashfs disk image.
 
-This command will prompt for all of the metadata tarball fields:
- - Operating system name
- - Release
- - Variant
- - Architecture
- - Description
+This command will prompt for any of the metadata tarball fields not passed with --option:
+ - os (Operating system name)
+ - release (Release name)
+ - variant (Variant name)
+ - architecture (Architecture name)
+ - description (Description)
+
+Any other key passed with --option is written to the metadata as is, e.g. requirements.cdrom_agent=true.
 `)
-	cmd.RunE = c.Run
+	cmd.Flags().StringArrayVarP(&c.flagOptions, "option", "o", nil, "Set a metadata property (key=value, may be passed multiple times)")
+
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdGenerateMetadata) Run(cmd *cobra.Command, args []string) error {
+func (c *cmdGenerateMetadata) run(cmd *cobra.Command, args []string) error {
 	// Quick checks.
-	exit, err := c.global.CheckArgs(cmd, args, 1, 1)
+	exit, err := cli.CheckArgs(cmd, args, 1, 1)
 	if exit {
 		return err
 	}
@@ -61,7 +67,18 @@ func (c *cmdGenerateMetadata) Run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	defer metaFile.Close()
+	defer logger.WarnOnError(metaFile.Close, "Failed to close file")
+
+	// Collect the supplied properties.
+	properties := map[string]string{}
+	for _, option := range c.flagOptions {
+		key, value, found := strings.Cut(option, "=")
+		if !found || key == "" {
+			return fmt.Errorf("Invalid option %q, expected key=value", option)
+		}
+
+		properties[key] = value
+	}
 
 	// Generate the metadata.
 	timestamp := time.Now().UTC()
@@ -71,32 +88,41 @@ func (c *cmdGenerateMetadata) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Question - os
-	metaOS, err := asker.AskString("Operating system name: ", "", nil)
-	if err != nil {
-		return err
+	metaOS, ok := properties["os"]
+	if !ok {
+		metaOS, err = asker.AskString("Operating system name: ", "", nil)
+		if err != nil {
+			return err
+		}
 	}
 
 	metadata.Properties["os"] = metaOS
 
 	// Question - release
-	metaRelease, err := asker.AskString("Release name: ", "", nil)
-	if err != nil {
-		return err
+	metaRelease, ok := properties["release"]
+	if !ok {
+		metaRelease, err = asker.AskString("Release name: ", "", nil)
+		if err != nil {
+			return err
+		}
 	}
 
 	metadata.Properties["release"] = metaRelease
 
 	// Question - variant
-	metaVariant, err := asker.AskString("Variant name [default=\"default\"]: ", "default", nil)
-	if err != nil {
-		return err
+	metaVariant, ok := properties["variant"]
+	if !ok {
+		metaVariant, err = asker.AskString("Variant name [default=\"default\"]: ", "default", nil)
+		if err != nil {
+			return err
+		}
 	}
 
 	metadata.Properties["variant"] = metaVariant
 
 	// Question - architecture
 	var incusArch string
-	metaArchitecture, err := asker.AskString("Architecture name: ", "", func(value string) error {
+	checkArchitecture := func(value string) error {
 		id, err := osarch.ArchitectureID(value)
 		if err != nil {
 			return err
@@ -108,9 +134,19 @@ func (c *cmdGenerateMetadata) Run(cmd *cobra.Command, args []string) error {
 		}
 
 		return nil
-	})
-	if err != nil {
-		return err
+	}
+
+	metaArchitecture, ok := properties["architecture"]
+	if ok {
+		err = checkArchitecture(metaArchitecture)
+		if err != nil {
+			return err
+		}
+	} else {
+		metaArchitecture, err = asker.AskString("Architecture name: ", "", checkArchitecture)
+		if err != nil {
+			return err
+		}
 	}
 
 	metadata.Properties["architecture"] = metaArchitecture
@@ -118,15 +154,23 @@ func (c *cmdGenerateMetadata) Run(cmd *cobra.Command, args []string) error {
 
 	// Question - description
 	defaultDescription := fmt.Sprintf("%s %s (%s) (%s) (%s)", metaOS, metaRelease, metaVariant, metaArchitecture, timestamp.Format("200601021504"))
-	metaDescription, err := asker.AskString(fmt.Sprintf("Description [default=\"%s\"]: ", defaultDescription), defaultDescription, nil)
-	if err != nil {
-		return err
+	metaDescription, ok := properties["description"]
+	if !ok {
+		metaDescription, err = asker.AskString(fmt.Sprintf("Description [default=\"%s\"]: ", defaultDescription), defaultDescription, nil)
+		if err != nil {
+			return err
+		}
 	}
 
 	metadata.Properties["description"] = metaDescription
 
+	// Copy any other supplied property as is.
+	for key, value := range properties {
+		metadata.Properties[key] = value
+	}
+
 	// Generate YAML.
-	body, err := yaml.Marshal(&metadata)
+	body, err := yaml.Dump(&metadata, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}

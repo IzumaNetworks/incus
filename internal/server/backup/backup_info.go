@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"io"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/internal/server/backup/config"
-	"github.com/lxc/incus/v6/internal/server/sys"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/backup/config"
+	"github.com/lxc/incus/v7/internal/server/sys"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // Type indicates the type of backup.
@@ -28,6 +29,9 @@ const TypeCustom = Type("custom")
 
 // TypeBucket defines the backup type value for a storage bucket.
 const TypeBucket = Type("bucket")
+
+// DefaultBackupPrefix is the default path prefix used for volume export/import.
+const DefaultBackupPrefix = "backup"
 
 const backupIndexPath = "backup/index.yaml"
 
@@ -56,8 +60,8 @@ type Info struct {
 	Config           *config.Config `json:"config,omitempty" yaml:"config,omitempty"`                     // Equivalent of backup.yaml but embedded in index for quick retrieval.
 }
 
-// GetInfo extracts backup information from a given ReadSeeker.
-func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
+// GetInfo extracts backup information from a given ReadSeeker, reading at most maxSize decompressed bytes.
+func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string, maxSize int64) (*Info, error) {
 	result := Info{}
 	hasIndexFile := false
 	hasOptimizedHeader := false
@@ -67,7 +71,7 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 	optimizedHeaderFalse := false
 
 	// Extract.
-	tr, cancelFunc, err := TarReader(r, sysOS, outputPath)
+	tr, cancelFunc, err := TarReader(r, sysOS, outputPath, maxSize)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +89,12 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 		}
 
 		if hdr.Name == backupIndexPath {
-			err = yaml.NewDecoder(tr).Decode(&result)
+			loader, err := yaml.NewLoader(localUtil.MaxBytesReader(tr, 1024*1024))
+			if err != nil {
+				return nil, err
+			}
+
+			err = loader.Load(&result)
 			if err != nil {
 				return nil, err
 			}
@@ -113,7 +122,12 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 
 		// Load old backup data.
 		if result.Config == nil && hdr.Name == "backup/container/backup.yaml" {
-			err = yaml.NewDecoder(tr).Decode(&result.Config)
+			loader, err := yaml.NewLoader(localUtil.MaxBytesReader(tr, 1024*1024))
+			if err != nil {
+				return nil, err
+			}
+
+			err = loader.Load(&result.Config)
 			if err != nil {
 				return nil, err
 			}

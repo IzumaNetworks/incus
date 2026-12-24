@@ -10,18 +10,21 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/archive"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/simplestreams"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/simplestreams"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdAdd struct {
@@ -29,15 +32,16 @@ type cmdAdd struct {
 
 	flagAliases        []string
 	flagNoDefaultAlias bool
+	flagProductName    string
+	flagImageVersion   string
 }
 
-// Command generates the command definition.
-func (c *cmdAdd) Command() *cobra.Command {
+func (c *cmdAdd) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "add <metadata tarball> [<data file>]"
 	cmd.Aliases = []string{"import"}
 	cmd.Short = "Add an image"
-	cmd.Long = cli.FormatSection("Description",
+	cmd.Long = cli.FormatSection("Description:",
 		`Add an image to the server
 
 This command parses the metadata tarball to retrieve the following fields from its metadata.yaml:
@@ -54,15 +58,24 @@ already on the image server and finally adds it to the index.
 
 Unless "--no-default-alias" is specified, it generates a default "{os}/{release}/{variant}" alias.
 
+Unless "--product-name" is specified, the product name is generated as "{os}:{release}:{variant}:{architecture}".
+
+Unless "--image-version" is specified, the version name is derived from
+creation_date in metadata.yaml.  Pass the same --image-version when adding
+the container and the VM of one image so both land in one product
+version, sharing its aliases.
+
 If one argument is specified, it is assumed to be a unified image,
 with both the metadata and rootfs in a single tarball.
 
 Otherwise, it is a split image (separate files for metadata and rootfs/disk).
 `)
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.Flags().StringArrayVar(&c.flagAliases, "alias", nil, "Add alias")
 	cmd.Flags().BoolVar(&c.flagNoDefaultAlias, "no-default-alias", false, "Do not add the default alias")
+	cmd.Flags().StringVar(&c.flagProductName, "product-name", "", "Set the product name")
+	cmd.Flags().StringVar(&c.flagImageVersion, "image-version", "", "Set the image version (default: metadata creation date)")
 
 	return cmd
 }
@@ -92,11 +105,14 @@ func (c *cmdAdd) parseImage(metaFile *os.File, dataFile *os.File) (*dataItem, er
 
 	item.Extension = extension
 
-	if item.Extension == ".squashfs" {
+	switch item.Extension {
+	case ".squashfs":
 		item.FileType = "squashfs"
-	} else if item.Extension == ".qcow2" {
+	case ".qcow2":
 		item.FileType = "disk-kvm.img"
-	} else {
+	case ".tar.xz":
+		item.FileType = "root.tar.xz"
+	default:
 		return nil, fmt.Errorf("Unsupported data type %q", item.Extension)
 	}
 
@@ -115,7 +131,7 @@ func (c *cmdAdd) parseImage(metaFile *os.File, dataFile *os.File) (*dataItem, er
 	}
 
 	hash256 := sha256.New()
-	_, err = io.Copy(hash256, dataFile)
+	_, err = util.SafeCopy(hash256, dataFile)
 	if err != nil {
 		return nil, err
 	}
@@ -134,12 +150,12 @@ func (c *cmdAdd) parseImage(metaFile *os.File, dataFile *os.File) (*dataItem, er
 	}
 
 	hash256 = sha256.New()
-	_, err = io.Copy(hash256, metaFile)
+	_, err = util.SafeCopy(hash256, metaFile)
 	if err != nil {
 		return nil, err
 	}
 
-	_, err = io.Copy(hash256, dataFile)
+	_, err = util.SafeCopy(hash256, dataFile)
 	if err != nil {
 		return nil, err
 	}
@@ -149,10 +165,9 @@ func (c *cmdAdd) parseImage(metaFile *os.File, dataFile *os.File) (*dataItem, er
 	return &item, nil
 }
 
-// Run runs the actual command logic.
-func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
+func (c *cmdAdd) run(cmd *cobra.Command, args []string) error {
 	// Quick checks.
-	exit, err := c.global.CheckArgs(cmd, args, 1, 2)
+	exit, err := cli.CheckArgs(cmd, args, 1, 2)
 	if exit {
 		return err
 	}
@@ -165,7 +180,7 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	defer metaFile.Close()
+	defer logger.WarnOnError(metaFile.Close, "Failed to close file")
 
 	// Read the header.
 	_, _, unpacker, err := archive.DetectCompressionFile(metaFile)
@@ -188,7 +203,7 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	hash256 := sha256.New()
-	_, err = io.Copy(hash256, metaFile)
+	_, err = util.SafeCopy(hash256, metaFile)
 	if err != nil {
 		return err
 	}
@@ -204,7 +219,7 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	metaTar, metaTarCancel, err := archive.CompressedTarReader(context.Background(), metaFile, unpacker, "")
+	metaTar, metaTarCancel, err := archive.CompressedTarReader(context.Background(), metaFile, unpacker, "", -1)
 	if err != nil {
 		return err
 	}
@@ -239,7 +254,7 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	err = yaml.Unmarshal(body, &metadata)
+	err = yaml.Load(body, &metadata)
 	if err != nil {
 		return err
 	}
@@ -262,6 +277,7 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	var data *dataItem
+	imageType := "container"
 	if !isUnifiedTarball {
 		// Open the data.
 		dataFile, err := os.Open(args[1])
@@ -269,12 +285,46 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
-		defer dataFile.Close()
+		defer logger.WarnOnError(dataFile.Close, "Failed to close file")
 
 		// Parse the content.
 		data, err = c.parseImage(metaFile, dataFile)
 		if err != nil {
 			return err
+		}
+	} else {
+		// Detect the image type by looking for a VM disk in the unified tarball.
+		_, err = metaFile.Seek(0, 0)
+		if err != nil {
+			return err
+		}
+
+		typeTar, typeTarCancel, err := archive.CompressedTarReader(context.Background(), metaFile, unpacker, "", -1)
+		if err != nil {
+			return err
+		}
+
+		defer typeTarCancel()
+
+		for {
+			hdr, err = typeTar.Next()
+			if err != nil {
+				if err == io.EOF {
+					break
+				}
+
+				return err
+			}
+
+			if hdr.Name == "rootfs" || hdr.Name == "./rootfs" {
+				imageType = "container"
+				break
+			}
+
+			if hdr.Name == "rootfs.img" || hdr.Name == "./rootfs.img" {
+				imageType = "virtual-machine"
+				break
+			}
 		}
 	}
 
@@ -313,14 +363,20 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	var productName string
+	if c.flagProductName != "" {
+		productName = c.flagProductName
+	} else {
+		productName = fmt.Sprintf("%s:%s:%s:%s", metadata.Properties["os"], metadata.Properties["release"], metadata.Properties["variant"], metadata.Properties["architecture"])
+	}
+
 	// Check if the product already exists.
-	productName := fmt.Sprintf("%s:%s:%s:%s", metadata.Properties["os"], metadata.Properties["release"], metadata.Properties["variant"], metadata.Properties["architecture"])
 	product, ok := products.Products[productName]
 	if !ok {
 		var aliases []string
 		if !c.flagNoDefaultAlias {
 			// Generate a default alias
-			aliases = append(aliases, fmt.Sprintf("%s/%s/%s",
+			aliases = append(aliases, path.Join(
 				metadata.Properties["os"],
 				metadata.Properties["release"],
 				metadata.Properties["variant"]))
@@ -352,19 +408,31 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 		metaTargetPath = fmt.Sprintf("images/%s.incus_combined.tar.gz", metaSha256)
 	}
 
+	// Prepare the metadata entry.
+	metaVersionItem := simplestreams.ProductVersionItem{
+		FileType:   fileType,
+		HashSha256: metaSha256,
+		Size:       metaSize,
+		Path:       metaTargetPath,
+	}
+
+	if isUnifiedTarball {
+		// Set combined_type for unified images.
+		metaVersionItem.CombinedType = imageType
+	}
+
 	// Check if a version already exists.
-	versionName := time.Unix(metadata.CreationDate, 0).Format("200601021504")
+	versionName := c.flagImageVersion
+	if versionName == "" {
+		versionName = time.Unix(metadata.CreationDate, 0).Format("200601021504")
+	}
+
 	version, ok := product.Versions[versionName]
 	if !ok {
 		// Create a new version.
 		version = simplestreams.ProductVersion{
 			Items: map[string]simplestreams.ProductVersionItem{
-				fileKey: {
-					FileType:   fileType,
-					HashSha256: metaSha256,
-					Size:       metaSize,
-					Path:       metaTargetPath,
-				},
+				fileKey: metaVersionItem,
 			},
 		}
 	} else {
@@ -372,12 +440,7 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 		_, ok := version.Items[fileKey]
 		if !ok {
 			// No fileKey found, add it.
-			version.Items[fileKey] = simplestreams.ProductVersionItem{
-				FileType:   fileType,
-				HashSha256: metaSha256,
-				Size:       metaSize,
-				Path:       metaTargetPath,
-			}
+			version.Items[fileKey] = metaVersionItem
 		}
 	}
 
@@ -406,10 +469,13 @@ func (c *cmdAdd) Run(cmd *cobra.Command, args []string) error {
 
 		// Add the combined hash.
 		metaItem := version.Items["incus.tar.xz"]
-		if data.FileType == "squashfs" {
+		switch data.FileType {
+		case "squashfs":
 			metaItem.CombinedSha256SquashFs = data.combinedSha256
-		} else if data.FileType == "disk-kvm.img" {
+		case "disk-kvm.img":
 			metaItem.CombinedSha256DiskKvmImg = data.combinedSha256
+		case "root.tar.xz":
+			metaItem.CombinedSha256RootXz = data.combinedSha256
 		}
 
 		version.Items["incus.tar.xz"] = metaItem

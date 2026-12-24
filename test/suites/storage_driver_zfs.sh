@@ -7,6 +7,10 @@ test_storage_driver_zfs() {
     do_zfs_delegate
 
     do_zfs_encryption
+
+    do_zfs_export_with_dependent_volumes
+
+    do_zfs_resize_limits
 }
 
 do_zfs_delegate() {
@@ -36,8 +40,24 @@ do_zfs_delegate() {
     PID=$(incus info c1 | awk '/^PID:/ {print $2}')
     nsenter -t "${PID}" -U -- zfs list | grep -q containers/c1
 
-    # Confirm that ZFS dataset is empty when off.
+    # Confirm the host-side protection properties are set.
+    zfs_pool=$(incus storage get "${storage_pool}" zfs.pool_name)
+    [ "$(zfs get -H -o value zoned "${zfs_pool}/containers/c1")" = "on" ]
+    [ "$(zfs get -H -o value org.openzfs.systemd:ignore "${zfs_pool}/containers/c1")" = "on" ]
+
+    # Confirm the properties are restored after being changed from inside the container, including on children.
+    nsenter -t "${PID}" -U -- zfs set org.openzfs.systemd:ignore=off "${zfs_pool}/containers/c1"
+    nsenter -t "${PID}" -U -- zfs create -o org.openzfs.systemd:ignore=off "${zfs_pool}/containers/c1/child"
+    nsenter -t "${PID}" -U -- zfs snapshot "${zfs_pool}/containers/c1/child@snap"
+    [ "$(zfs get -H -o value org.openzfs.systemd:ignore "${zfs_pool}/containers/c1")" = "off" ]
+    [ "$(zfs get -H -o value org.openzfs.systemd:ignore "${zfs_pool}/containers/c1/child")" = "off" ]
     incus stop -f c1
+    [ "$(zfs get -H -o value zoned "${zfs_pool}/containers/c1")" = "off" ]
+    [ "$(zfs get -H -o value org.openzfs.systemd:ignore "${zfs_pool}/containers/c1")" = "on" ]
+    [ "$(zfs get -H -o value org.openzfs.systemd:ignore "${zfs_pool}/containers/c1/child")" = "on" ]
+    zfs destroy -r "${zfs_pool}/containers/c1/child"
+
+    # Confirm that ZFS dataset is empty when off.
     incus storage volume unset "${storage_pool}" container/c1 zfs.delegate
     incus start c1
 
@@ -85,6 +105,20 @@ do_zfs_encryption() {
     # Make sure that incus sees that the pool is imported.
     zfs get -H -o name,property,value keystatus "$zpool_name" | grep -Eq "$zpool_name\s+keystatus\s+available"
     INCUS_DIR="${INCUS_STORAGE_DIR}" incus storage list -f csv -c nDs | grep -q "zpool_encrypted,zfs,CREATED"
+
+    # Regression test for copying non-clone datasets with snapshots inside an
+    # encrypted ZFS pool. This used to receive a raw replication stream, creating
+    # a new encryption root with an unavailable key and making the final mount fail.
+    INCUS_DIR="${INCUS_STORAGE_DIR}" ensure_import_testimage
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus storage create zfs-encryption-dir dir
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus init testimage zfs-encryption-dir-source -s zfs-encryption-dir
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus copy zfs-encryption-dir-source zfs-encryption-copy-source -s zpool_encrypted
+    [ "$(zfs get -H -o value origin "$zpool_name/containers/zfs-encryption-copy-source")" = "-" ]
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus snapshot create zfs-encryption-copy-source snap0
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus copy zfs-encryption-copy-source zfs-encryption-copy-target
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus info zfs-encryption-copy-target | grep -q "snap0"
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus delete -f zfs-encryption-dir-source zfs-encryption-copy-source zfs-encryption-copy-target
+    INCUS_DIR="${INCUS_STORAGE_DIR}" incus storage delete zfs-encryption-dir
 
     # Shut down Incus to force the pool to get exported.
     shutdown_incus "${INCUS_STORAGE_DIR}"
@@ -198,11 +232,6 @@ do_storage_driver_zfs() {
         return
     fi
 
-    if [ "${filesystem}" = "xfs" ] && grep -q noble /etc/os-release; then
-        echo "==> SKIP: Skipping block mode test on ${filesystem} due to broken OS tools."
-        return
-    fi
-
     # shellcheck disable=2039,3043
     local INCUS_STORAGE_DIR incus_backend
 
@@ -309,9 +338,9 @@ do_storage_driver_zfs() {
     incus storage volume create incustest-"$(basename "${INCUS_DIR}")" vol3 zfs.block_mode=false
     [ "$(zfs get -H -o value type incustest-"$(basename "${INCUS_DIR}")/custom/default_vol3")" = "filesystem" ]
 
-    incus storage volume attach incustest-"$(basename "${INCUS_DIR}")" vol1 c1 /mnt
-    incus storage volume attach incustest-"$(basename "${INCUS_DIR}")" vol1 c3 /mnt
-    incus storage volume attach incustest-"$(basename "${INCUS_DIR}")" vol1 c21 /mnt
+    incus storage volume attach incustest-"$(basename "${INCUS_DIR}")" vol1 c1 vol1 /mnt
+    incus storage volume attach incustest-"$(basename "${INCUS_DIR}")" vol1 c3 vol1 /mnt
+    incus storage volume attach incustest-"$(basename "${INCUS_DIR}")" vol1 c21 vol1 /mnt
 
     incus start c1
     incus start c3
@@ -357,6 +386,10 @@ do_storage_driver_zfs() {
     incus launch testimage c5
     incus storage unset incustest-"$(basename "${INCUS_DIR}")" volume.size
 
+    # Functional test: verify that block.create_options are applied to the volume's filesystem.
+    storage_check_create_options_applied "incustest-$(basename "${INCUS_DIR}")" "${filesystem}" c5 volume
+    storage_check_create_options_applied "incustest-$(basename "${INCUS_DIR}")" "${filesystem}" c5 pool
+
     # Clean up
     incus rm -f c1 c3 c11 c21 c4 c5 c6 c7
     incus storage volume rm incustest-"$(basename "${INCUS_DIR}")" vol1
@@ -374,4 +407,72 @@ do_storage_driver_zfs() {
 
     # shellcheck disable=SC2031
     kill_incus "${INCUS_STORAGE_DIR}"
+}
+
+do_zfs_export_with_dependent_volumes() {
+    # shellcheck disable=2039,3043
+    local storage_pool storage_volume incus_backend
+
+    incus_backend=$(storage_backend "$INCUS_DIR")
+    if [ "$incus_backend" != "zfs" ]; then
+        return
+    fi
+
+    storage_pool="incustest-$(basename "${INCUS_DIR}")"
+    storage_volume="${storage_pool}-vol1"
+
+    ensure_import_testimage
+
+    incus init testimage c1
+    incus storage volume create "${storage_pool}" "${storage_volume}"
+    incus config device add c1 "${storage_volume}" disk pool="${storage_pool}" source="${storage_volume}" dependent=true path=/extra
+
+    # Export the instance and dependent volume.
+    incus export c1 "${INCUS_DIR}/c1.tar.gz" --optimized-storage
+    incus delete -f c1
+
+    # Import the instance from tarball.
+    incus import "${INCUS_DIR}/c1.tar.gz"
+
+    incus storage ls
+
+    # Cleanup
+    incus storage volume detach "${storage_pool}" "${storage_volume}" c1
+    incus storage volume delete "${storage_pool}" "${storage_volume}"
+    incus delete --force c1
+}
+
+do_zfs_resize_limits() {
+    # shellcheck disable=2039,3043
+    local incus_backend storage_pool dataset
+
+    incus_backend=$(storage_backend "$INCUS_DIR")
+    if [ "$incus_backend" != "zfs" ]; then
+        return
+    fi
+
+    storage_pool="incustest-$(basename "${INCUS_DIR}")"
+    dataset="${storage_pool}/custom/default_vol1"
+
+    incus launch testimage c1
+    incus storage volume create "${storage_pool}" vol1 size=100MiB zfs.reserve_space=true zfs.use_refquota=true
+    incus storage volume attach "${storage_pool}" vol1 c1 vol1 /mnt
+    incus exec c1 -- dd if=/dev/urandom of=/mnt/data bs=1M count=30 conv=fsync
+    zpool sync "${storage_pool}"
+
+    # Resize failures must be leaving limits in place (quota, refquota, reservation, refreservation).
+    ! incus storage volume set "${storage_pool}" vol1 size=10MiB || false
+    ! incus storage volume set "${storage_pool}" vol1 size=100TiB || false
+    [ "$(zfs get -H -p -o value quota,refquota,reservation,refreservation "${dataset}" | paste -sd,)" = "0,104857600,0,104857600" ]
+    [ "$(incus storage volume get "${storage_pool}" vol1 size)" = "100MiB" ]
+
+    # Switching to refquotas must still work even if now snapshot is accounted.
+    incus storage volume snapshot create "${storage_pool}" vol1
+    incus exec c1 -- dd if=/dev/urandom of=/mnt/data bs=1M count=30 conv=fsync,notrunc
+    zpool sync "${storage_pool}"
+    incus storage volume set "${storage_pool}" vol1 zfs.use_refquota=false
+    [ "$(zfs get -H -p -o value quota,refquota,reservation,refreservation "${dataset}" | paste -sd,)" = "104857600,0,104857600,0" ]
+
+    incus delete -f c1
+    incus storage volume delete "${storage_pool}" vol1
 }

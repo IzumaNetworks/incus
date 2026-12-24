@@ -8,17 +8,18 @@ import (
 	"strings"
 	"sync"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 func coalesceErrors(local bool, errors map[string]error) error {
@@ -26,20 +27,20 @@ func coalesceErrors(local bool, errors map[string]error) error {
 		return nil
 	}
 
-	var errorMsg string
+	var errorMsg strings.Builder
 	if local {
-		errorMsg += "The following instances failed to update state:\n"
+		errorMsg.WriteString("The following instances failed to update state:\n")
 	}
 
 	for instName, err := range errors {
 		if local {
-			errorMsg += fmt.Sprintf(" - Instance: %s: %v\n", instName, err)
+			fmt.Fprintf(&errorMsg, " - Instance: %s: %v\n", instName, err)
 		} else {
-			errorMsg += strings.TrimSpace(fmt.Sprintf("%v\n", err))
+			errorMsg.WriteString(strings.TrimSpace(fmt.Sprintf("%v\n", err)))
 		}
 	}
 
-	return fmt.Errorf("%s", errorMsg)
+	return fmt.Errorf("%s", errorMsg.String())
 }
 
 // swagger:operation PUT /1.0/instances instances instances_put
@@ -58,7 +59,7 @@ func coalesceErrors(local bool, errors map[string]error) error {
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: state
 //	    description: State
@@ -72,6 +73,10 @@ func coalesceErrors(local bool, errors map[string]error) error {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instancesPut(d *Daemon, r *http.Request) response.Response {
@@ -81,6 +86,16 @@ func instancesPut(d *Daemon, r *http.Request) response.Response {
 	<-d.waitReady.Done()
 
 	s := d.State()
+
+	// Ensure the project exists.
+	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := dbCluster.GetProject(ctx, tx.Tx(), projectName)
+
+		return err
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
 
 	c, err := instance.LoadNodeAll(s, instancetype.Any)
 	if err != nil {
@@ -212,7 +227,13 @@ func instancesPut(d *Daemon, r *http.Request) response.Response {
 		wgAction := sync.WaitGroup{}
 
 		networkCert := s.Endpoints.NetworkCert()
+		offlineThreshold := s.GlobalConfig.OfflineThreshold()
 		for _, member := range members {
+			// Skip cluster members that are currently offline.
+			if member.IsOffline(offlineThreshold) {
+				continue
+			}
+
 			wgAction.Add(1)
 			go func(member db.NodeInfo) {
 				defer wgAction.Done()

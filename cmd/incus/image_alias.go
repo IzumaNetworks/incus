@@ -2,51 +2,43 @@ package main
 
 import (
 	"errors"
-	"fmt"
-	"os"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
-
-type imageAliasColumns struct {
-	Name string
-	Data func(api.ImageAliasesEntry) string
-}
 
 type cmdImageAlias struct {
 	global *cmdGlobal
 	image  *cmdImage
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdImageAlias) Command() *cobra.Command {
+func (c *cmdImageAlias) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("alias")
+	cmd.Use = cli.U("alias")
 	cmd.Short = i18n.G("Manage image aliases")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Manage image aliases`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage image aliases`))
 
 	// Create
 	imageAliasCreateCmd := cmdImageAliasCreate{global: c.global, image: c.image, imageAlias: c}
-	cmd.AddCommand(imageAliasCreateCmd.Command())
+	cmd.AddCommand(imageAliasCreateCmd.command())
 
 	// Delete
 	imageAliasDeleteCmd := cmdImageAliasDelete{global: c.global, image: c.image, imageAlias: c}
-	cmd.AddCommand(imageAliasDeleteCmd.Command())
+	cmd.AddCommand(imageAliasDeleteCmd.command())
 
 	// List
-	imageAliasListCmd := cmdImageAliasList{global: c.global, image: c.image, imageAlias: c}
-	cmd.AddCommand(imageAliasListCmd.Command())
+	imageAliasListCmd := cmdImageAliasList{global: c.global, image: c.image, imageAlias: c, lister: &listable[api.ImageAliasesEntry]{global: c.global}}
+	cmd.AddCommand(imageAliasListCmd.command())
 
 	// Rename
 	imageAliasRenameCmd := cmdImageAliasRename{global: c.global, image: c.image, imageAlias: c}
-	cmd.AddCommand(imageAliasRenameCmd.Command())
+	cmd.AddCommand(imageAliasRenameCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -63,18 +55,20 @@ type cmdImageAliasCreate struct {
 	flagDescription string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdImageAliasCreate) Command() *cobra.Command {
+var cmdImageAliasCreateUsage = u.Usage{u.NewName(u.Alias).Remote(), u.Fingerprint}
+
+func (c *cmdImageAliasCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<alias> <fingerprint>"))
+	cmd.Use = cli.U("create", cmdImageAliasCreateUsage...)
 	cmd.Aliases = []string{"add"}
 	cmd.Short = i18n.G("Create aliases for existing images")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Create aliases for existing images`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Create aliases for existing images`,
+	))
 
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Image alias description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Image alias description"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 1 {
@@ -96,33 +90,23 @@ func (c *cmdImageAliasCreate) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdImageAliasCreate) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdImageAliasCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdImageAliasCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Alias name missing"))
-	}
+	d := parsed[0].RemoteServer
+	aliasName := parsed[0].RemoteObject.String
+	fingerprint := parsed[1].String
 
 	// Create the alias
 	alias := api.ImageAliasesPost{}
-	alias.Name = resource.name
-	alias.Target = args[1]
+	alias.Name = aliasName
+	alias.Target = fingerprint
 	alias.Description = c.flagDescription
 
-	return resource.server.CreateImageAlias(alias)
+	return d.CreateImageAlias(alias)
 }
 
 // Delete.
@@ -132,50 +116,48 @@ type cmdImageAliasDelete struct {
 	imageAlias *cmdImageAlias
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdImageAliasDelete) Command() *cobra.Command {
+var cmdImageAliasDeleteUsage = u.Usage{u.Alias.Remote().List(1)}
+
+func (c *cmdImageAliasDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<alias>"))
+	cmd.Use = cli.U("delete", cmdImageAliasDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete image aliases")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Delete image aliases`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Delete image aliases`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
-	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) > 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-
+	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpImages(toComplete)
 	}
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdImageAliasDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdImageAliasDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdImageAliasDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	var errs []error
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Alias name missing"))
+	for _, p := range parsed[0].List {
+		d := p.RemoteServer
+		aliasName := p.RemoteObject.String
+
+		// Delete the alias
+		err = d.DeleteImageAlias(aliasName)
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	// Delete the alias
-	return resource.server.DeleteImageAlias(resource.name)
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	return nil
 }
 
 // List.
@@ -183,46 +165,29 @@ type cmdImageAliasList struct {
 	global     *cmdGlobal
 	image      *cmdImage
 	imageAlias *cmdImageAlias
-
-	flagFormat  string
-	flagColumns string
+	lister     *listable[api.ImageAliasesEntry]
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdImageAliasList) Command() *cobra.Command {
+var cmdImageAliasListUsage = u.Usage{u.Colon(u.Remote).Optional(), u.Filter.List(0)}
+
+func (c *cmdImageAliasList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:] [<filters>...]"))
+	cmd.Use = cli.U("list", cmdImageAliasListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List image aliases")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List image aliases
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`List image aliases
 
-Filters may be part of the image hash or part of the image alias name.
-Default column layout: aftd
+Filters may be part of the image hash or part of the image alias name.`))
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or csv
-format.
+	c.lister.init(cmd, "aftd", map[rune]listColumn[api.ImageAliasesEntry]{
+		'a': {i18n.G("ALIAS"), i18n.G("Alias"), c.imageAliasNameColumnData},
+		'f': {i18n.G("FINGERPRINT"), i18n.G("Fingerprint (short)"), c.targetColumnData},
+		'F': {i18n.G("FINGERPRINT"), i18n.G("Fingerprint (long)"), c.targetFullColumnData},
+		't': {i18n.G("TYPE"), i18n.G("Type"), c.typeColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumntData},
+	})
 
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  a - Alias
-  f - Fingerprint
-  t - Type
-  d - Description`))
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultImageAliasColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 0 {
@@ -234,8 +199,6 @@ Pre-defined column shorthand chars:
 
 	return cmd
 }
-
-const defaultImageAliasColumns = "aftd"
 
 func (c *cmdImageAliasList) aliasShouldShow(filters []string, state *api.ImageAliasesEntry) bool {
 	if len(filters) == 0 {
@@ -251,42 +214,16 @@ func (c *cmdImageAliasList) aliasShouldShow(filters []string, state *api.ImageAl
 	return false
 }
 
-func (c *cmdImageAliasList) parseColumns() ([]imageAliasColumns, error) {
-	columnsShorthandMap := map[rune]imageAliasColumns{
-		'a': {i18n.G("ALIAS"), c.imageAliasNameColumnData},
-		'f': {i18n.G("FINGERPRINT"), c.targetColumnData},
-		't': {i18n.G("TYPE"), c.typeColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumntData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-
-	columns := []imageAliasColumns{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
-}
-
 func (c *cmdImageAliasList) imageAliasNameColumnData(imageAlias api.ImageAliasesEntry) string {
 	return imageAlias.Name
 }
 
 func (c *cmdImageAliasList) targetColumnData(imageAlias api.ImageAliasesEntry) string {
 	return imageAlias.Target[0:12]
+}
+
+func (c *cmdImageAliasList) targetFullColumnData(imageAlias api.ImageAliasesEntry) string {
+	return imageAlias.Target
 }
 
 func (c *cmdImageAliasList) typeColumnData(imageAlias api.ImageAliasesEntry) string {
@@ -297,54 +234,32 @@ func (c *cmdImageAliasList) descriptionColumntData(imageAlias api.ImageAliasesEn
 	return imageAlias.Description
 }
 
-// Run runs the actual command logic.
-func (c *cmdImageAliasList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 0, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	remote := ""
-	if len(args) > 0 {
-		remote = args[0]
-	}
-
-	remoteName, name, err := c.global.conf.ParseRemote(remote)
+func (c *cmdImageAliasList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdImageAliasListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
+
+	remoteName := c.global.conf.DefaultRemote
+	if !parsed[0].Skipped {
+		remoteName = parsed[0].List[0].String
+	}
+
+	filters := parsed[1].StringList
 
 	remoteServer, err := c.global.conf.GetImageServer(remoteName)
 	if err != nil {
 		return err
 	}
 
-	// Process the filters
-	filters := []string{}
-	if name != "" {
-		filters = append(filters, name)
-	}
-
-	if len(args) > 1 {
-		filters = append(filters, args[1:]...)
-	}
-
 	// List the aliases
-	aliases, err := remoteServer.GetImageAliases()
+	allAliases, err := remoteServer.GetImageAliases()
 	if err != nil {
 		return err
 	}
 
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
-	}
-
-	// Render the table
-	data := [][]string{}
-	for _, alias := range aliases {
+	aliases := []api.ImageAliasesEntry{}
+	for _, alias := range allAliases {
 		if !c.aliasShouldShow(filters, &alias) {
 			continue
 		}
@@ -353,22 +268,14 @@ func (c *cmdImageAliasList) Run(cmd *cobra.Command, args []string) error {
 			alias.Type = "container"
 		}
 
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(alias))
-		}
-
-		data = append(data, line)
+		aliases = append(aliases, alias)
 	}
 
-	sort.Sort(cli.StringList(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
+	if len(aliases) == 0 {
+		u.HintMissingSpace(args, i18n.G("No matching alias found"))
 	}
 
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, aliases)
+	return c.lister.run(aliases)
 }
 
 // Rename.
@@ -378,16 +285,16 @@ type cmdImageAliasRename struct {
 	imageAlias *cmdImageAlias
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdImageAliasRename) Command() *cobra.Command {
+var cmdImageAliasRenameUsage = u.Usage{u.Alias.Remote(), u.NewName(u.Alias)}
+
+func (c *cmdImageAliasRename) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("rename", i18n.G("[<remote>:]<alias> <new-name>"))
+	cmd.Use = cli.U("rename", cmdImageAliasRenameUsage...)
 	cmd.Aliases = []string{"mv"}
 	cmd.Short = i18n.G("Rename aliases")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Rename aliases`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Rename aliases`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 0 {
@@ -400,26 +307,16 @@ func (c *cmdImageAliasRename) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdImageAliasRename) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdImageAliasRename) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdImageAliasRenameUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Alias name missing"))
-	}
+	d := parsed[0].RemoteServer
+	aliasName := parsed[0].RemoteObject.String
+	newAliasName := parsed[1].String
 
 	// Rename the alias
-	return resource.server.RenameImageAlias(resource.name, api.ImageAliasesEntryPost{Name: args[1]})
+	return d.RenameImageAlias(aliasName, api.ImageAliasesEntryPost{Name: newAliasName})
 }

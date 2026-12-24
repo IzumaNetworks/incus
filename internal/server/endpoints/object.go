@@ -6,11 +6,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/ports"
-	"github.com/lxc/incus/v6/internal/server/endpoints/listeners"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/logger"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	"github.com/lxc/incus/v7/internal/ports"
+	"github.com/lxc/incus/v7/internal/server/endpoints/listeners"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/logger"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 func storageBucketsCreateListener(address string, cert *localtls.CertInfo) (net.Listener, error) {
@@ -52,6 +52,8 @@ func (e *Endpoints) StorageBucketsUpdateAddress(address string, cert *localtls.C
 	if address != "" {
 		address = internalUtil.CanonicalNetworkAddress(address, ports.HTTPSStorageBucketsDefaultPort)
 	}
+
+	e.cancelRetry(storageBuckets)
 
 	oldAddress := e.StorageBucketsAddress()
 	if address == oldAddress {
@@ -97,10 +99,12 @@ func (e *Endpoints) StorageBucketsUpdateAddress(address string, cert *localtls.C
 		listener, err := getListener(address)
 		if err != nil {
 			// Attempt to revert to the previous address
-			listener, err1 := getListener(oldAddress)
-			if err1 == nil {
-				e.listeners[storageBuckets] = *listener
-				e.serve(storageBuckets)
+			if oldAddress != "" {
+				listener, err1 := getListener(oldAddress)
+				if err1 == nil {
+					e.listeners[storageBuckets] = *listener
+					e.serve(storageBuckets)
+				}
 			}
 
 			return err

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 func TestK7dClearBootKeys(t *testing.T) {
@@ -99,7 +99,7 @@ func TestK7dStatefulRefused(t *testing.T) {
 		t.Fatalf("stateful snapshot: %v", err)
 	}
 
-	err = d.Restore(nil, true)
+	err = d.Restore(nil, true, false)
 	if !isK7dUnsupported(err) {
 		t.Fatalf("stateful restore: %v", err)
 	}

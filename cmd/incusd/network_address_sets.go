@@ -6,25 +6,22 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 
-	"github.com/gorilla/mux"
-
-	"github.com/lxc/incus/v6/internal/filter"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	addressset "github.com/lxc/incus/v6/internal/server/network/address-set"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/filter"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	addressset "github.com/lxc/incus/v7/internal/server/network/address-set"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var networkAddressSetsCmd = APIEndpoint{
@@ -60,17 +57,17 @@ var networkAddressSetCmd = APIEndpoint{
 //     name: project
 //     description: Project name
 //     type: string
-//     example: default
+//     x-example: default
 //   - in: query
 //     name: all-projects
 //     description: Retrieve network address sets from all projects
 //     type: boolean
-//     example: true
+//     x-example: true
 //   - in: query
 //     name: filter
 //     description: Collection filter
 //     type: string
-//     example: default
+//     x-example: default
 // responses:
 //   "200":
 //     description: API endpoints
@@ -95,13 +92,17 @@ var networkAddressSetCmd = APIEndpoint{
 //           description: List of endpoints
 //           items:
 //             type: string
-//           example: |-
-//             [
-//               "/1.0/network-address-sets/foo",
-//               "/1.0/network-address-sets/bar"
-//             ]
+//           example:
+//             - /1.0/network-address-sets/foo
+//             - /1.0/network-address-sets/bar
+//   "400":
+//     $ref: "#/responses/BadRequest"
 //   "403":
 //     $ref: "#/responses/Forbidden"
+//   "404":
+//     $ref: "#/responses/NotFound"
+//   "409":
+//     $ref: "#/responses/Conflict"
 //   "500":
 //     $ref: "#/responses/InternalServerError"
 
@@ -120,20 +121,19 @@ var networkAddressSetCmd = APIEndpoint{
 //     name: project
 //     description: Project name
 //     type: string
-//     example: default
+//     x-example: default
 //   - in: query
 //     name: all-projects
 //     description: Retrieve network address sets from all projects
 //     type: boolean
-//     example: true
+//     x-example: true
 //   - in: query
 //     name: filter
 //     description: Collection filter
 //     type: string
-//     example: default
+//     x-example: default
 //
 // responses:
-//
 //  "200":
 //    description: API endpoints
 //    schema:
@@ -157,8 +157,14 @@ var networkAddressSetCmd = APIEndpoint{
 //          description: List of network address sets
 //          items:
 //            $ref: "#/definitions/NetworkAddressSet"
+//  "400":
+//    $ref: "#/responses/BadRequest"
 //  "403":
 //    $ref: "#/responses/Forbidden"
+//  "404":
+//    $ref: "#/responses/NotFound"
+//  "409":
+//    $ref: "#/responses/Conflict"
 //  "500":
 //    $ref: "#/responses/InternalServerError"
 
@@ -264,7 +270,7 @@ func networkAddressSetsGet(d *Daemon, r *http.Request) response.Response {
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: body
 //      name: address set
 //      description: address set
@@ -272,12 +278,16 @@ func networkAddressSetsGet(d *Daemon, r *http.Request) response.Response {
 //      schema:
 //        $ref: "#/definitions/NetworkAddressSetsPost"
 //  responses:
-//    "200":
+//    "201":
 //      $ref: "#/responses/EmptySyncResponse"
 //    "400":
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -333,11 +343,16 @@ func networkAddressSetsPost(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: name
+//      description: Address set name
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      $ref: "#/responses/EmptySyncResponse"
@@ -345,6 +360,10 @@ func networkAddressSetsPost(d *Daemon, r *http.Request) response.Response {
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -356,7 +375,7 @@ func networkAddressSetDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	addrSetName, err := url.PathUnescape(mux.Vars(r)["name"])
+	addrSetName, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -391,11 +410,16 @@ func networkAddressSetDelete(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: name
+//      description: Address set name
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: address set
@@ -417,8 +441,14 @@ func networkAddressSetDelete(d *Daemon, r *http.Request) response.Response {
 //            example: 200
 //          metadata:
 //            $ref: "#/definitions/NetworkAddressSet"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -430,7 +460,7 @@ func networkAddressSetGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	addrSetName, err := url.PathUnescape(mux.Vars(r)["name"])
+	addrSetName, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -461,11 +491,16 @@ func networkAddressSetGet(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: name
+//      description: Address set name
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: body
 //      name: address set
 //      description: Address set configuration
@@ -479,6 +514,10 @@ func networkAddressSetGet(d *Daemon, r *http.Request) response.Response {
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "412":
 //      $ref: "#/responses/PreconditionFailed"
 //    "500":
@@ -496,11 +535,16 @@ func networkAddressSetGet(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: name
+//      description: Address set name
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: body
 //      name: address set
 //      description: Address set configuration
@@ -514,6 +558,10 @@ func networkAddressSetGet(d *Daemon, r *http.Request) response.Response {
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "412":
 //      $ref: "#/responses/PreconditionFailed"
 //    "500":
@@ -527,7 +575,7 @@ func networkAddressSetPut(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	addrSetName, err := url.PathUnescape(mux.Vars(r)["name"])
+	addrSetName, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -585,11 +633,16 @@ func networkAddressSetPut(d *Daemon, r *http.Request) response.Response {
 //  produces:
 //    - application/json
 //  parameters:
+//    - in: path
+//      name: name
+//      description: Address set name
+//      type: string
+//      required: true
 //    - in: query
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: body
 //      name: address set
 //      description: Address set rename request
@@ -597,12 +650,16 @@ func networkAddressSetPut(d *Daemon, r *http.Request) response.Response {
 //      schema:
 //        $ref: "#/definitions/NetworkAddressSetPost"
 //  responses:
-//    "200":
+//    "201":
 //      $ref: "#/responses/EmptySyncResponse"
 //    "400":
 //      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -614,7 +671,7 @@ func networkAddressSetPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	addrSetName, err := url.PathUnescape(mux.Vars(r)["name"])
+	addrSetName, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}

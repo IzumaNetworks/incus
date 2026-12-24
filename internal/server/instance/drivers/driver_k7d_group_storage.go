@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
+	"github.com/lxc/incus/v7/internal/linux"
 )
 
 // groupStorage pins the identity of the native checkpoint directory created for this group.

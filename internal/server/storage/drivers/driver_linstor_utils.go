@@ -10,19 +10,25 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	linstorapi "github.com/LINBIT/golinstor"
 	linstorClient "github.com/LINBIT/golinstor/client"
 	"github.com/LINBIT/golinstor/clonestatus"
 	"github.com/google/uuid"
 
-	"github.com/lxc/incus/v6/internal/migration"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // LinstorSatellitePaths lists the possible FS paths for the Satellite script.
@@ -30,6 +36,9 @@ var LinstorSatellitePaths = []string{"/usr/share/linstor-server/bin"}
 
 // LinstorDefaultResourceGroupPlaceCount represents the default Linstor resource group place count.
 const LinstorDefaultResourceGroupPlaceCount = "2"
+
+// LinstorDefaultResyncDiscardGranularity represents the default Linstor resync granularity.
+const LinstorDefaultResyncDiscardGranularity = "1048576"
 
 // LinstorDefaultVolumePrefix represents the default Linstor volume prefix.
 const LinstorDefaultVolumePrefix = "incus-volume-"
@@ -39,6 +48,9 @@ const LinstorResourceGroupNameConfigKey = "linstor.resource_group.name"
 
 // LinstorResourceGroupPlaceCountConfigKey represents the config key that describes the resource group place count.
 const LinstorResourceGroupPlaceCountConfigKey = "linstor.resource_group.place_count"
+
+// LinstorRawConfigKeyPrefix represents the config key namespace that describes additional LINSTOR properties.
+const LinstorRawConfigKeyPrefix = "linstor.raw"
 
 // LinstorResourceGroupStoragePoolConfigKey represents the config key that describes the resource group storage pool.
 const LinstorResourceGroupStoragePoolConfigKey = "linstor.resource_group.storage_pool"
@@ -70,18 +82,72 @@ const LinstorAuxType = "Aux/Incus/type"
 // LinstorAuxContentType represents the AuxProp storing the Incus volume content type.
 const LinstorAuxContentType = "Aux/Incus/content-type"
 
+// LinstorAuxUnpacking represents the AuxProp marking an image volume whose content is still being unpacked.
+const LinstorAuxUnpacking = "Aux/Incus/unpacking"
+
 // errResourceDefinitionNotFound indicates that a resource definition could not be found in Linstor.
 var errResourceDefinitionNotFound = errors.New("Resource definition not found")
 
 // errSnapshotNotFound indicates that a snapshot could not be found in Linstor.
 var errSnapshotNotFound = errors.New("Resource definition not found")
 
+// errNotDRBDKey indicates that a configuration key is not a DRBD property.
+var errNotDRBDKey = errors.New("not found")
+
 // drbdPropsMap maps incus config keys to DRBD options.
-var drbdPropsMap = map[string]string{
-	DrbdOnNoQuorumConfigKey:              "DrbdOptions/Resource/on-no-quorum",
-	DrbdAutoDiskfulConfigKey:             "DrbdOptions/auto-diskful",
-	DrbdAutoAddQuorumTiebreakerConfigKey: "DrbdOptions/auto-add-quorum-tiebreaker",
+func drbdPropsMap(key string) (string, error) {
+	rawKey, found := strings.CutPrefix(key, LinstorRawConfigKeyPrefix+".")
+	if found {
+		if strings.HasPrefix(rawKey, "Aux/Incus/") {
+			return "", errors.New("Incus metadata cannot be manually set")
+		}
+
+		incusKey, found := map[string]string{
+			"DrbdOptions/Resource/on-no-quorum":      DrbdOnNoQuorumConfigKey,
+			"DrbdOptions/auto-diskful":               DrbdAutoDiskfulConfigKey,
+			"DrbdOptions/auto-add-quorum-tiebreaker": DrbdAutoAddQuorumTiebreakerConfigKey,
+		}[rawKey]
+		if found {
+			return "", fmt.Errorf("DRBD property %q must be set with the %q configuration key", rawKey, incusKey)
+		}
+
+		if slices.Contains([]string{
+			"DrbdOptions/Net/allow-two-primaries",
+			"DrbdOptions/Resource/quorum",
+			"DrbdOptions/auto-verify-alg",
+		}, rawKey) {
+			return "", fmt.Errorf("DRBD property %q cannot be manually set", rawKey)
+		}
+
+		return rawKey, nil
+	}
+
+	rawKey, found = map[string]string{
+		DrbdOnNoQuorumConfigKey:              "DrbdOptions/Resource/on-no-quorum",
+		DrbdAutoDiskfulConfigKey:             "DrbdOptions/auto-diskful",
+		DrbdAutoAddQuorumTiebreakerConfigKey: "DrbdOptions/auto-add-quorum-tiebreaker",
+	}[key]
+	if found {
+		return rawKey, nil
+	}
+
+	return "", errNotDRBDKey
 }
+
+// linstorDetachDelay is how long an unused diskless resource is kept on the node.
+const linstorDetachDelay = 10 * time.Second
+
+// linstorDetach is a delayed detach of a volume's diskless resource.
+type linstorDetach struct {
+	driver *linstor
+	vol    Volume
+	timer  *time.Timer
+}
+
+var (
+	linstorDetachMu      sync.Mutex
+	linstorDetachPending = map[string]*linstorDetach{}
+)
 
 // drbdVersion returns the DRBD version of the currently loaded kernel module.
 func (d *linstor) drbdVersion() (string, error) {
@@ -120,7 +186,7 @@ func (d *linstor) controllerVersion() (string, error) {
 		return "", err
 	}
 
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(line, "Version:") {
 			fields := strings.Fields(line)
 			if len(fields) < 2 {
@@ -233,13 +299,27 @@ func (d *linstor) createResourceGroup() error {
 		return fmt.Errorf("Could not create Linstor resource group : %w", err)
 	}
 
-	// Set additional properties based on the config.
-	props, err := d.drbdPropsFromConfig(d.config)
+	return d.setResourceGroupProperties()
+}
+
+// setResourceGroupProperties applies the DRBD properties from the pool config to the resource group.
+func (d *linstor) setResourceGroupProperties() error {
+	linstor, err := d.state.Linstor()
 	if err != nil {
-		return fmt.Errorf("Could parse config into DRBD props: %w", err)
+		return err
 	}
 
-	err = linstor.Client.ResourceGroups.Modify(context.TODO(), resourceGroup.Name, linstorClient.ResourceGroupModify{
+	props, err := d.drbdPropsFromConfig(d.config)
+	if err != nil {
+		return fmt.Errorf("Could not parse configuration into DRBD properties: %w", err)
+	}
+
+	// Some tuning to speed up resync.
+	if props["DrbdOptions/Disk/rs-discard-granularity"] == "" {
+		props["DrbdOptions/Disk/rs-discard-granularity"] = LinstorDefaultResyncDiscardGranularity
+	}
+
+	err = linstor.Client.ResourceGroups.Modify(context.TODO(), d.config[LinstorResourceGroupNameConfigKey], linstorClient.ResourceGroupModify{
 		OverrideProps: props,
 	})
 	if err != nil {
@@ -277,27 +357,25 @@ func (d *linstor) updateResourceGroup(changedConfig map[string]string) error {
 	}
 
 	// Parse and set properties to be overwritten.
-	overrideProps, err := d.drbdPropsFromConfig(changedConfig)
+	changedProps, err := d.drbdPropsFromConfig(changedConfig)
 	if err != nil {
-		return fmt.Errorf("Could parse config into DRBD props: %w", err)
+		return fmt.Errorf("Could not parse configuration into DRBD properties: %w", err)
 	}
 
-	resourceGroupModify.OverrideProps = overrideProps
+	resourceGroupModify.OverrideProps = make(map[string]string)
 
-	// Parse and set properties to be deleted.
-	deleteProps := []string{}
-	for key, value := range changedConfig {
-		if value != "" {
-			continue
-		}
-
-		prop, ok := drbdPropsMap[key]
-		if ok {
-			deleteProps = append(deleteProps, prop)
+	// Discriminate properties changed and properties deleted.
+	for key, value := range changedProps {
+		if value == "" {
+			if key == "DrbdOptions/Disk/rs-discard-granularity" {
+				resourceGroupModify.OverrideProps[key] = LinstorDefaultResyncDiscardGranularity
+			} else {
+				resourceGroupModify.DeleteProps = append(resourceGroupModify.DeleteProps, key)
+			}
+		} else {
+			resourceGroupModify.OverrideProps[key] = value
 		}
 	}
-
-	resourceGroupModify.DeleteProps = deleteProps
 
 	resourceGroupName := d.config[LinstorResourceGroupNameConfigKey]
 
@@ -325,17 +403,24 @@ func (d *linstor) deleteResourceGroup() error {
 	return nil
 }
 
-// getResourceDefinition returns the Linstor resource definition for a given volume.
-func (d *linstor) getResourceDefinition(vol Volume, fetchVolumeDefinitions bool) (linstorClient.ResourceDefinitionWithVolumeDefinition, error) {
+// queryContext returns a context bounding a LINSTOR query so lookups fail rather than hang on a stalled controller.
+func (d *linstor) queryContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), time.Minute)
+}
+
+// getVolumeResourceDefinitions returns all Linstor resource definitions matching a given volume.
+func (d *linstor) getVolumeResourceDefinitions(vol Volume, fetchVolumeDefinitions bool) ([]linstorClient.ResourceDefinitionWithVolumeDefinition, error) {
 	l := logger.AddContext(logger.Ctx{"vol": vol.name, "volType": vol.volType, "contentType": vol.contentType})
-	l.Debug("Getting resource definition for volume")
 	linstor, err := d.state.Linstor()
 	if err != nil {
-		return linstorClient.ResourceDefinitionWithVolumeDefinition{}, err
+		return nil, err
 	}
 
+	ctx, cancel := d.queryContext()
+	defer cancel()
+
 	// Query resource definitions that match the desired volume by its name.
-	resourceDefinitions, err := linstor.Client.ResourceDefinitions.GetAll(context.TODO(), linstorClient.RDGetAllRequest{
+	resourceDefinitions, err := linstor.Client.ResourceDefinitions.GetAll(ctx, linstorClient.RDGetAllRequest{
 		Props: []string{
 			LinstorAuxName + "=" + d.config[LinstorVolumePrefixConfigKey] + vol.name,
 			LinstorAuxType + "=" + string(vol.volType),
@@ -343,7 +428,7 @@ func (d *linstor) getResourceDefinition(vol Volume, fetchVolumeDefinitions bool)
 		WithVolumeDefinitions: fetchVolumeDefinitions,
 	})
 	if err != nil {
-		return linstorClient.ResourceDefinitionWithVolumeDefinition{}, err
+		return nil, err
 	}
 
 	l.Debug("Queried resource definitions", logger.Ctx{"query": LinstorAuxName + "=" + d.config[LinstorVolumePrefixConfigKey] + vol.name, "result": resourceDefinitions})
@@ -356,6 +441,19 @@ func (d *linstor) getResourceDefinition(vol Volume, fetchVolumeDefinitions bool)
 		}
 	}
 
+	return filteredResourceDefinitions, nil
+}
+
+// getResourceDefinition returns the Linstor resource definition for a given volume.
+func (d *linstor) getResourceDefinition(vol Volume, fetchVolumeDefinitions bool) (linstorClient.ResourceDefinitionWithVolumeDefinition, error) {
+	l := logger.AddContext(logger.Ctx{"vol": vol.name, "volType": vol.volType, "contentType": vol.contentType})
+	l.Debug("Getting resource definition for volume")
+
+	filteredResourceDefinitions, err := d.getVolumeResourceDefinitions(vol, fetchVolumeDefinitions)
+	if err != nil {
+		return linstorClient.ResourceDefinitionWithVolumeDefinition{}, err
+	}
+
 	if len(filteredResourceDefinitions) == 0 {
 		return linstorClient.ResourceDefinitionWithVolumeDefinition{}, errResourceDefinitionNotFound
 	} else if len(filteredResourceDefinitions) > 1 {
@@ -363,6 +461,20 @@ func (d *linstor) getResourceDefinition(vol Volume, fetchVolumeDefinitions bool)
 	}
 
 	return filteredResourceDefinitions[0], nil
+}
+
+// checkVolumeAbsent fails when a resource definition already exists for the volume.
+func (d *linstor) checkVolumeAbsent(vol Volume) error {
+	exists, err := d.HasVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	if exists {
+		return fmt.Errorf("A resource definition already exists for volume %q", vol.name)
+	}
+
+	return nil
 }
 
 // getLinstorDevPath return the device path for a given `vol` in the current node.
@@ -383,12 +495,9 @@ func (d *linstor) getLinstorDevPath(vol Volume) (string, error) {
 	}
 
 	// When retrieving the device path, always make sure that the resource is available on the current node.
-	err = linstor.Client.Resources.MakeAvailable(context.TODO(), resourceDefinition.Name, d.getSatelliteName(), linstorClient.ResourceMakeAvailable{
-		Diskful: false,
-	})
+	err = d.attachResource(vol, resourceDefinition.Name)
 	if err != nil {
-		l.Debug("Could not make resource available on node", logger.Ctx{"resourceDefinitionName": resourceDefinition.Name, "nodeName": d.getSatelliteName(), "error": err})
-		return "", fmt.Errorf("Could not make resource available on node: %w", err)
+		return "", err
 	}
 
 	volumes, err := linstor.Client.Resources.GetVolumes(context.TODO(), resourceDefinition.Name, d.getSatelliteName())
@@ -396,15 +505,30 @@ func (d *linstor) getLinstorDevPath(vol Volume) (string, error) {
 		return "", fmt.Errorf("Unable to get Linstor volumes: %w", err)
 	}
 
-	volumeIndex := 0
-	if len(volumes) == 2 {
-		// For VM volumes, the associated filesystem volume is a second volume on the same LINSTOR resource.
-		if (vol.volType == VolumeTypeVM || vol.volType == VolumeTypeImage) && vol.contentType == ContentTypeFS {
-			volumeIndex = 1
-		}
+	devPath := volumes[d.getVolumeIndex(vol, len(volumes))].DevicePath
+
+	// The controller knows the path before the satellite has created the device, such as right after boot.
+	err = d.waitDevPath(devPath)
+	if err != nil {
+		return "", err
 	}
 
-	return volumes[volumeIndex].DevicePath, nil
+	return devPath, nil
+}
+
+// waitDevPath waits for the satellite to create the given device.
+func (d *linstor) waitDevPath(devPath string) error {
+	deadline := time.Now().Add(time.Minute)
+
+	for !util.PathExists(devPath) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("Timed out waiting for device %q", devPath)
+		}
+
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	return nil
 }
 
 // deleteDisklessResource deletes the diskless resource for the given volume in the current node if one exists.
@@ -422,8 +546,11 @@ func (d *linstor) deleteDisklessResource(vol Volume) error {
 		return err
 	}
 
+	ctx, cancel := d.queryContext()
+	defer cancel()
+
 	// Fetch all resources for the given volume in the current node.
-	resources, err := linstor.Client.Resources.GetResourceView(context.TODO(), &linstorClient.ListOpts{
+	resources, err := linstor.Client.Resources.GetResourceView(ctx, &linstorClient.ListOpts{
 		Resource: []string{resourceDefinition.Name},
 		Node:     []string{d.getSatelliteName()},
 	})
@@ -437,7 +564,7 @@ func (d *linstor) deleteDisklessResource(vol Volume) error {
 	for _, r := range resources {
 		if slices.Contains(r.Flags, "DISKLESS") {
 			l.Debug("Deleting diskless resource")
-			err := linstor.Client.Resources.Delete(context.TODO(), r.Name, r.NodeName)
+			err := linstor.Client.Resources.Delete(ctx, r.Name, r.NodeName)
 			if err != nil {
 				return err
 			}
@@ -454,51 +581,34 @@ func (d *linstor) getVolumeUsage(vol Volume) (int64, error) {
 	l := d.logger.AddContext(logger.Ctx{"volume": vol.Name()})
 	l.Debug("Getting volume usage")
 
-	linstor, err := d.state.Linstor()
-	if err != nil {
-		return 0, err
-	}
-
-	resourceDefinition, err := d.getResourceDefinition(vol, false)
-	if err != nil {
-		return 0, err
-	}
-
-	// Fetch all resources for the given volume.
-	resources, err := linstor.Client.Resources.GetResourceView(context.TODO(), &linstorClient.ListOpts{
-		Resource: []string{resourceDefinition.Name},
-	})
-	if err != nil {
-		return 0, fmt.Errorf("Unable to get the resources for the resource definition: %w", err)
-	}
-
-	var resource *linstorClient.ResourceWithVolumes
-
-	// Find the first non DISKLESS resource.
-	for _, r := range resources {
-		l.Debug("Volume flags", logger.Ctx{"node": r.NodeName, "flags": r.Flags})
-		if !slices.Contains(r.Flags, "DISKLESS") {
-			resource = &r
+	// Ambiguous resource definitions need a direct lookup.
+	resourceDefinitionName, ok := d.getCachedResourceDefinitionName(vol)
+	if !ok {
+		resourceDefinition, err := d.getResourceDefinition(vol, false)
+		if err != nil {
+			return 0, err
 		}
+
+		resourceDefinitionName = resourceDefinition.Name
 	}
 
-	// If no diskful resource is found, usage cannot be determined.
-	if resource == nil {
-		l.Warn("No diskful resource found for volume")
-		return 0, nil
+	// Only go through the cache, a miss means the controller couldn't be queried or there is no diskful resource.
+	usage, ok := d.getCachedVolumeUsage(resourceDefinitionName, vol)
+	if !ok {
+		return 0, errors.New("Volume usage unavailable")
 	}
 
-	volumes := resource.Volumes
+	return usage, nil
+}
 
-	volumeIndex := 0
-	if len(volumes) == 2 {
-		// For VM volumes, the associated filesystem volume is a second volume on the same LINSTOR resource.
-		if (vol.volType == VolumeTypeVM || vol.volType == VolumeTypeImage) && vol.contentType == ContentTypeFS {
-			volumeIndex = 1
-		}
+// getVolumeIndex returns the index of the volume within its LINSTOR resource.
+func (d *linstor) getVolumeIndex(vol Volume, volumeCount int) int {
+	// For VM volumes, the associated filesystem volume is a second volume on the same LINSTOR resource.
+	if volumeCount == 2 && (vol.volType == VolumeTypeVM || vol.volType == VolumeTypeImage) && vol.contentType == ContentTypeFS {
+		return 1
 	}
 
-	return volumes[volumeIndex].AllocatedSizeKib, nil
+	return 0
 }
 
 // getSatelliteName returns the local LINSTOR satellite name.
@@ -524,22 +634,151 @@ func (d *linstor) getSatelliteName() string {
 func (d *linstor) makeVolumeAvailable(vol Volume) error {
 	l := d.logger.AddContext(logger.Ctx{"volume": vol.Name()})
 	l.Debug("Making volume available on node")
-	linstor, err := d.state.Linstor()
-	if err != nil {
-		return err
-	}
 
 	resourceDefinition, err := d.getResourceDefinition(vol, false)
 	if err != nil {
 		return err
 	}
 
-	err = linstor.Client.Resources.MakeAvailable(context.TODO(), resourceDefinition.Name, d.getSatelliteName(), linstorClient.ResourceMakeAvailable{
+	return d.attachResource(vol, resourceDefinition.Name)
+}
+
+// detachKey returns the key tracking the delayed detach of the volume's resource.
+func (d *linstor) detachKey(vol Volume) string {
+	return fmt.Sprintf("linstor-detach/%s/%s/%s", d.name, vol.volType, vol.name)
+}
+
+// attachResource makes the resource available on the current node, cancelling any delayed detach.
+func (d *linstor) attachResource(vol Volume, resourceDefinitionName string) error {
+	// Serialize with a delayed detach that already fired.
+	unlock, err := locking.Lock(context.TODO(), d.detachKey(vol))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	d.cancelDetach(vol)
+
+	return d.makeResourceAvailable(resourceDefinitionName)
+}
+
+// cancelDetach drops any delayed detach of the volume's resource.
+func (d *linstor) cancelDetach(vol Volume) {
+	key := d.detachKey(vol)
+
+	linstorDetachMu.Lock()
+	defer linstorDetachMu.Unlock()
+
+	pending, ok := linstorDetachPending[key]
+	if ok {
+		pending.timer.Stop()
+		delete(linstorDetachPending, key)
+	}
+}
+
+// scheduleDetach deletes the volume's diskless resource once it has been unused for linstorDetachDelay.
+// Consecutive operations on a stopped instance would otherwise each pay for an attach and a detach.
+func (d *linstor) scheduleDetach(vol Volume) {
+	key := d.detachKey(vol)
+
+	linstorDetachMu.Lock()
+	defer linstorDetachMu.Unlock()
+
+	pending, ok := linstorDetachPending[key]
+	if ok {
+		pending.timer.Stop()
+	}
+
+	pending = &linstorDetach{driver: d, vol: vol}
+	pending.timer = time.AfterFunc(linstorDetachDelay, func() { d.runDetach(key, pending) })
+	linstorDetachPending[key] = pending
+}
+
+// runDetach performs a delayed detach unless it was cancelled or replaced, a nil pending runs whichever is current.
+func (d *linstor) runDetach(key string, pending *linstorDetach) {
+	unlock, err := locking.Lock(context.TODO(), key)
+	if err != nil {
+		return
+	}
+
+	defer unlock()
+
+	linstorDetachMu.Lock()
+	current, ok := linstorDetachPending[key]
+	if !ok || (pending != nil && current != pending) {
+		linstorDetachMu.Unlock()
+		return
+	}
+
+	current.timer.Stop()
+	delete(linstorDetachPending, key)
+	linstorDetachMu.Unlock()
+
+	// Skip if the volume got used again without going through an attach.
+	vol := current.vol
+	if vol.MountInUse() || (vol.contentType == ContentTypeFS && linux.IsMountPoint(vol.MountPath())) {
+		return
+	}
+
+	err = d.deleteDisklessResource(vol)
+	if err != nil {
+		d.logger.Warn("Failed deleting diskless resource", logger.Ctx{"volume": vol.Name(), "err": err})
+	}
+}
+
+// LinstorFlushDetaches immediately performs all the pending delayed detaches.
+func LinstorFlushDetaches() {
+	linstorDetachMu.Lock()
+	pending := maps.Clone(linstorDetachPending)
+	linstorDetachMu.Unlock()
+
+	for key, entry := range pending {
+		entry.driver.runDetach(key, entry)
+	}
+}
+
+// makeResourceAvailable deploys the resource on the current node if it isn't already.
+// The auto-placer skips nodes with AutoplaceTarget=false, in which case a diskless replica is attached directly.
+func (d *linstor) makeResourceAvailable(resourceDefinitionName string) error {
+	l := d.logger.AddContext(logger.Ctx{"resourceDefinitionName": resourceDefinitionName, "nodeName": d.getSatelliteName()})
+
+	linstor, err := d.state.Linstor()
+	if err != nil {
+		return err
+	}
+
+	nodeName := d.getSatelliteName()
+
+	err = linstor.Client.Resources.MakeAvailable(context.TODO(), resourceDefinitionName, nodeName, linstorClient.ResourceMakeAvailable{
 		Diskful: false,
 	})
+	if err == nil {
+		return nil
+	}
+
+	if !errors.Is(err, linstorClient.NotFoundError) {
+		l.Debug("Could not make resource available on node", logger.Ctx{"error": err})
+		return fmt.Errorf("Could not make resource %q available on node %q: %w", resourceDefinitionName, nodeName, err)
+	}
+
+	// Nothing to do if the resource is already deployed on the node.
+	_, err = linstor.Client.Resources.Get(context.TODO(), resourceDefinitionName, nodeName)
+	if err == nil {
+		return nil
+	}
+
+	l.Debug("Resource can't be auto-placed on node, attaching a diskless replica")
+
+	err = linstor.Client.Resources.Create(context.TODO(), linstorClient.ResourceCreate{
+		Resource: linstorClient.Resource{
+			Name:     resourceDefinitionName,
+			NodeName: nodeName,
+			Flags:    []string{linstorapi.FlagDrbdDiskless},
+		},
+	})
 	if err != nil {
-		l.Debug("Could not make resource available on node", logger.Ctx{"resourceDefinitionName": resourceDefinition.Name, "nodeName": d.getSatelliteName(), "error": err})
-		return fmt.Errorf("Could not make resource available on node: %w", err)
+		return fmt.Errorf("Could not attach diskless resource %q on node %q: %w", resourceDefinitionName, nodeName, err)
 	}
 
 	return nil
@@ -782,6 +1021,11 @@ func (d *linstor) createResourceDefinitionFromSnapshot(snapVol Volume, vol Volum
 
 	rev.Add(func() { _ = linstor.Client.ResourceDefinitions.Delete(context.TODO(), resourceDefinitionName) })
 
+	err = d.setResourceDefinitionExactSize(resourceDefinitionName)
+	if err != nil {
+		return err
+	}
+
 	err = linstor.Client.Resources.RestoreVolumeDefinitionSnapshot(context.TODO(), parentResourceDefinition.Name, linstorSnapshotName, linstorClient.SnapshotRestore{
 		ToResource: resourceDefinitionName,
 	})
@@ -806,28 +1050,47 @@ func (d *linstor) createResourceDefinitionFromSnapshot(snapVol Volume, vol Volum
 	return nil
 }
 
-// deleteResourceDefinitionFromSnapshot deletes the resource definition created from a snapshot.
-func (d *linstor) deleteResourceDefinitionFromSnapshot(vol Volume) error {
-	l := d.logger.AddContext(logger.Ctx{"vol": vol.Name()})
-	l.Debug("Deleting resource definition for snapshot")
-
+// deleteResourceDefinition deletes a resource definition, retrying on transient errors.
+func (d *linstor) deleteResourceDefinition(resourceDefinitionName string) error {
 	linstor, err := d.state.Linstor()
 	if err != nil {
 		return err
 	}
 
-	resourceDefinition, err := d.getResourceDefinition(vol, false)
-	if err != nil {
-		if errors.Is(err, errResourceDefinitionNotFound) {
-			return nil
+	// DRBD demotes the resource asynchronously after the last close and the backing
+	// device can also be briefly held open (udev), so retry transient failures.
+	for range 20 {
+		err = linstor.Client.ResourceDefinitions.Delete(context.TODO(), resourceDefinitionName)
+		if err == nil {
+			break
 		}
 
+		if !linstorClient.IsApiCallError(err, linstorapi.FailInUse) && !linstorClient.IsApiCallError(err, linstorapi.FailUnknownError) {
+			break
+		}
+
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	return err
+}
+
+// deleteResourceDefinitionFromSnapshot deletes the resource definition created from a snapshot.
+func (d *linstor) deleteResourceDefinitionFromSnapshot(vol Volume) error {
+	l := d.logger.AddContext(logger.Ctx{"vol": vol.Name()})
+	l.Debug("Deleting resource definition for snapshot")
+
+	// Delete every matching resource definition, as an interrupted past deletion can leave more than one behind.
+	resourceDefinitions, err := d.getVolumeResourceDefinitions(vol, false)
+	if err != nil {
 		return err
 	}
 
-	err = linstor.Client.ResourceDefinitions.Delete(context.TODO(), resourceDefinition.Name)
-	if err != nil {
-		return err
+	for _, resourceDefinition := range resourceDefinitions {
+		err = d.deleteResourceDefinition(resourceDefinition.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	d.logger.Debug("Resource definition for snapshot deleted")
@@ -854,6 +1117,21 @@ func (d *linstor) resizeVolume(vol Volume, sizeBytes int64) error {
 		volumeIndex = 1
 	}
 
+	// LINSTOR cannot resize volume definitions with an exact size, so clear the
+	// property (it cannot be re-enabled while resources are deployed).
+	err = linstor.Client.ResourceDefinitions.Modify(context.TODO(), resourceDefinition.Name, linstorClient.GenericPropsModify{
+		DeleteProps: []string{"DrbdOptions/ExactSize"},
+	})
+	if err != nil {
+		return fmt.Errorf("Unable to remove the exact size property: %w", err)
+	}
+
+	// LINSTOR refuses to resize while a replica is still syncing, which is the case right after a clone.
+	err = d.waitResourceDefinitionSynced(resourceDefinition.Name)
+	if err != nil {
+		return err
+	}
+
 	// Resize the volume definition.
 	err = linstor.Client.ResourceDefinitions.ModifyVolumeDefinition(context.TODO(), resourceDefinition.Name, volumeIndex, linstorClient.VolumeDefinitionModify{
 		SizeKib: uint64(sizeBytes) / 1024,
@@ -863,6 +1141,39 @@ func (d *linstor) resizeVolume(vol Volume, sizeBytes int64) error {
 	}
 
 	return nil
+}
+
+// waitResourceDefinitionSynced waits for every replica of the resource definition to be in sync.
+func (d *linstor) waitResourceDefinitionSynced(resourceDefinitionName string) error {
+	linstor, err := d.state.Linstor()
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Minute)
+	defer cancel()
+
+	for attempt := 0; ; attempt++ {
+		status, err := linstor.Client.ResourceDefinitions.SyncStatus(ctx, resourceDefinitionName)
+		if err != nil {
+			return fmt.Errorf("Unable to get sync status of resource definition %q: %w", resourceDefinitionName, err)
+		}
+
+		if status.SyncedOnAll {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("Timed out waiting for resource definition %q to sync", resourceDefinitionName)
+		case <-time.After(linstorPollDelay(attempt)):
+		}
+	}
+}
+
+// linstorPollDelay returns the delay before the next poll, backing off from 100ms to a second.
+func linstorPollDelay(attempt int) time.Duration {
+	return min(100*time.Millisecond<<min(attempt, 4), time.Second)
 }
 
 func (d *linstor) copyVolume(vol Volume, srcVol Volume) error {
@@ -879,15 +1190,45 @@ func (d *linstor) copyVolume(vol Volume, srcVol Volume) error {
 
 	targetResourceDefinitionName := d.generateUUIDWithPrefix()
 
-	srcResourceDefinition, err := d.getResourceDefinition(srcVol, false)
+	srcResourceDefinition, err := d.getResourceDefinition(srcVol, true)
 	if err != nil {
 		return err
 	}
 
-	_, err = linstor.Client.ResourceDefinitions.Clone(context.TODO(), srcResourceDefinition.Name, linstorClient.ResourceDefinitionCloneRequest{
-		Name:          targetResourceDefinitionName,
-		ResourceGroup: d.config[LinstorResourceGroupNameConfigKey],
-	})
+	// Compute the target's properties so its identity can be set atomically at clone time. The
+	// clone inherits the source's properties, so without an immediate override the target would
+	// be indistinguishable from the source volume until the (potentially slow) clone completes.
+	overrideProps, err := d.resourceDefinitionProperties(vol)
+	if err != nil {
+		return err
+	}
+
+	cloneRequest := linstorClient.ResourceDefinitionCloneRequest{
+		Name:               targetResourceDefinitionName,
+		ResourceGroup:      d.config[LinstorResourceGroupNameConfigKey],
+		GenericPropsModify: linstorClient.GenericPropsModify{OverrideProps: overrideProps},
+	}
+
+	// Grow the volume as part of the clone when the controller supports it, as a later
+	// resize has to wait for the clone to finish syncing.
+	growBytes, err := d.cloneGrowSize(vol, srcVol)
+	if err != nil {
+		return err
+	}
+
+	if growBytes > 0 {
+		// LINSTOR expects one entry per volume definition, 0 keeps the source size.
+		cloneRequest.VolumeSizes = make([]int64, len(srcResourceDefinition.VolumeDefinitions))
+		cloneRequest.VolumeSizes[d.volumeDefinitionIndex(srcVol, srcResourceDefinition)] = growBytes / 1024
+
+		// The exact size property prevents resizing and is dropped by any resize anyway.
+		cloneRequest.DeleteProps = []string{"DrbdOptions/ExactSize"}
+	}
+
+	// The controller may have created the target even when the request fails, so clean up on any error from here.
+	rev.Add(func() { _ = linstor.Client.ResourceDefinitions.Delete(context.TODO(), targetResourceDefinitionName) })
+
+	_, err = linstor.Client.ResourceDefinitions.Clone(context.TODO(), srcResourceDefinition.Name, cloneRequest)
 	if err != nil {
 		return fmt.Errorf("Unable to start cloning resource definition: %w", err)
 	}
@@ -898,7 +1239,7 @@ func (d *linstor) copyVolume(vol Volume, srcVol Volume) error {
 	// underlying storage backend being used. For LVM-thin and ZFS the cloning is optimized and should
 	// be considerably faster than for LVM, which uses `dd`.
 loop:
-	for {
+	for attempt := 0; ; attempt++ {
 		cloneStatus, err := linstor.Client.ResourceDefinitions.CloneStatus(context.TODO(), srcResourceDefinition.Name, targetResourceDefinitionName)
 		if err != nil {
 			return fmt.Errorf("Unable to get clone operation status: %w", err)
@@ -910,23 +1251,105 @@ loop:
 		case clonestatus.Complete:
 			break loop
 		case clonestatus.Cloning:
-			time.Sleep(1 * time.Second)
+			time.Sleep(linstorPollDelay(attempt))
 		case clonestatus.Failed:
 			return errors.New("Clone operation failed")
 		}
 	}
 
-	rev.Add(func() { _ = linstor.Client.ResourceDefinitions.Delete(context.TODO(), targetResourceDefinitionName) })
-
-	// Set the aux properties on the new resource definition.
+	// Re-apply the aux properties in case the controller ignored the ones in the clone request.
 	err = d.setResourceDefinitionProperties(vol, targetResourceDefinitionName)
 	if err != nil {
 		return err
 	}
 
+	// The clone inherits every member of the source, drop the diskless ones as the new
+	// volume gets its own when mounted and stale image attachments shouldn't spread.
+	resources, err := linstor.Client.Resources.GetAll(context.TODO(), targetResourceDefinitionName)
+	if err != nil {
+		return fmt.Errorf("Unable to get the resources for the resource definition: %w", err)
+	}
+
+	for _, r := range resources {
+		if !slices.Contains(r.Flags, linstorapi.FlagDiskless) || slices.Contains(r.Flags, linstorapi.FlagTieBreaker) {
+			continue
+		}
+
+		err = linstor.Client.Resources.Delete(context.TODO(), r.Name, r.NodeName)
+		if err != nil {
+			return fmt.Errorf("Unable to delete diskless resource on node %q: %w", r.NodeName, err)
+		}
+	}
+
+	// A grown VM disk needs its GPT alt header moved to the new end of the disk.
+	if growBytes > 0 && vol.IsVMBlock() {
+		devPath, err := d.getLinstorDevPath(vol)
+		if err != nil {
+			return err
+		}
+
+		err = d.moveGPTAltHeader(devPath)
+		if err != nil {
+			return err
+		}
+	}
+
 	rev.Success()
 
 	return nil
+}
+
+// cloneGrowSize returns the size in bytes to grow a clone of srcVol to during the clone, or 0 to keep the source size.
+func (d *linstor) cloneGrowSize(vol Volume, srcVol Volume) (int64, error) {
+	if vol.config["size"] == "" || vol.config["size"] == "0" {
+		return 0, nil
+	}
+
+	sizeBytes, err := units.ParseByteSizeString(vol.config["size"])
+	if err != nil {
+		return 0, err
+	}
+
+	if sizeBytes <= 0 {
+		return 0, nil
+	}
+
+	sizeBytes, err = d.roundVolumeBlockSizeBytes(vol, sizeBytes)
+	if err != nil {
+		return 0, err
+	}
+
+	srcSizeBytes, err := d.getVolumeSize(srcVol)
+	if err != nil {
+		return 0, err
+	}
+
+	// Shrinking is left to the regular resize so it reports the usual error.
+	if sizeBytes <= srcSizeBytes {
+		return 0, nil
+	}
+
+	// Resizing during the clone needs LINSTOR 1.35.0.
+	linstor, err := d.state.Linstor()
+	if err != nil {
+		return 0, err
+	}
+
+	controller, err := linstor.Client.Controller.GetVersion(context.TODO())
+	if err != nil {
+		return 0, fmt.Errorf("Unable to get the controller version: %w", err)
+	}
+
+	ver, err := version.Parse(controller.Version)
+	if err != nil {
+		return 0, nil
+	}
+
+	if ver.Major < 1 || (ver.Major == 1 && ver.Minor < 35) {
+		return 0, nil
+	}
+
+	return sizeBytes, nil
 }
 
 func (d *linstor) getVolumeSize(vol Volume) (int64, error) {
@@ -935,15 +1358,17 @@ func (d *linstor) getVolumeSize(vol Volume) (int64, error) {
 		return 0, err
 	}
 
-	volumeIndex := 0
-	if len(resourceDefinition.VolumeDefinitions) == 2 {
-		// For VM volumes, the associated filesystem volume is a second volume on the same LINSTOR resource.
-		if (vol.volType == VolumeTypeVM || vol.volType == VolumeTypeImage) && vol.contentType == ContentTypeFS {
-			volumeIndex = 1
-		}
+	return int64(resourceDefinition.VolumeDefinitions[d.volumeDefinitionIndex(vol, resourceDefinition)].SizeKib * 1024), nil
+}
+
+// volumeDefinitionIndex returns the index of the volume's volume definition in its resource definition.
+func (d *linstor) volumeDefinitionIndex(vol Volume, resourceDefinition linstorClient.ResourceDefinitionWithVolumeDefinition) int {
+	// For VM volumes, the associated filesystem volume is a second volume on the same LINSTOR resource.
+	if len(resourceDefinition.VolumeDefinitions) == 2 && (vol.volType == VolumeTypeVM || vol.volType == VolumeTypeImage) && vol.contentType == ContentTypeFS {
+		return 1
 	}
 
-	return int64(resourceDefinition.VolumeDefinitions[volumeIndex].SizeKib * 1024), nil
+	return 0
 }
 
 // getResourceDefinitions returns all available resource definitions.
@@ -964,6 +1389,46 @@ func (d *linstor) getResourceDefinitions() ([]linstorClient.ResourceDefinitionWi
 	return resourceDefinitions, nil
 }
 
+// setResourceDefinitionExactSize enables the DRBD exact size on a resource definition.
+// This can only be done before any resource is deployed and is inherited when cloning.
+func (d *linstor) setResourceDefinitionExactSize(resourceDefinitionName string) error {
+	linstor, err := d.state.Linstor()
+	if err != nil {
+		return err
+	}
+
+	// Expose exactly the requested size rather than what the backing storage rounded up to.
+	err = linstor.Client.ResourceDefinitions.Modify(context.TODO(), resourceDefinitionName, linstorClient.GenericPropsModify{
+		OverrideProps: map[string]string{"DrbdOptions/ExactSize": "true"},
+	})
+	if err != nil {
+		return fmt.Errorf("Could not set exact size on resource definition: %w", err)
+	}
+
+	return nil
+}
+
+// resourceDefinitionProperties computes the properties to set on a volume's resource definition.
+func (d *linstor) resourceDefinitionProperties(vol Volume) (map[string]string, error) {
+	// Set the base properties.
+	props := map[string]string{
+		LinstorAuxName:                        d.config[LinstorVolumePrefixConfigKey] + vol.name,
+		LinstorAuxType:                        string(vol.volType),
+		LinstorAuxContentType:                 string(vol.contentType),
+		"DrbdOptions/Net/allow-two-primaries": "yes", // Required for mounting volumes simultaneously on two nodes when live migrating
+	}
+
+	// Parse and set properties derived from config.
+	drbdProps, err := d.drbdPropsFromConfig(vol.config)
+	if err != nil {
+		return nil, fmt.Errorf("Could parse config into DRBD options: %w", err)
+	}
+
+	maps.Copy(props, drbdProps)
+
+	return props, nil
+}
+
 // setResourceDefinitionProperties sets properties on the resource definition based on the volume config.
 func (d *linstor) setResourceDefinitionProperties(vol Volume, resourceDefinitionName string) error {
 	l := logger.AddContext(logger.Ctx{"volume": vol.Name(), "resourceDefinition": resourceDefinitionName})
@@ -974,21 +1439,10 @@ func (d *linstor) setResourceDefinitionProperties(vol Volume, resourceDefinition
 		return err
 	}
 
-	// Set the base properties.
-	overrideProps := map[string]string{
-		LinstorAuxName:                        d.config[LinstorVolumePrefixConfigKey] + vol.name,
-		LinstorAuxType:                        string(vol.volType),
-		LinstorAuxContentType:                 string(vol.contentType),
-		"DrbdOptions/Net/allow-two-primaries": "yes", // Required for mounting volumes simultaneously on two nodes when live migrating
-	}
-
-	// Parse and set properties derived from config.
-	drbdProps, err := d.drbdPropsFromConfig(vol.config)
+	overrideProps, err := d.resourceDefinitionProperties(vol)
 	if err != nil {
-		return fmt.Errorf("Could parse config into DRBD options: %w", err)
+		return err
 	}
-
-	maps.Copy(overrideProps, drbdProps)
 
 	err = linstor.Client.ResourceDefinitions.Modify(context.TODO(), resourceDefinitionName, linstorClient.GenericPropsModify{
 		OverrideProps: overrideProps,
@@ -1016,21 +1470,20 @@ func (d *linstor) updateResourceDefinition(vol Volume, changedConfig map[string]
 	}
 
 	// Parse and set properties to be overwritten.
-	overrideProps, err := d.drbdPropsFromConfig(changedConfig)
+	changedProps, err := d.drbdPropsFromConfig(changedConfig)
 	if err != nil {
-		return fmt.Errorf("Could parse config into DRBD props: %w", err)
+		return fmt.Errorf("Could not parse configuration into DRBD properties: %w", err)
 	}
 
-	// Parse and set properties to be deleted.
+	overrideProps := make(map[string]string)
 	deleteProps := []string{}
-	for key, value := range changedConfig {
-		if value != "" {
-			continue
-		}
 
-		prop, ok := drbdPropsMap[key]
-		if ok {
-			deleteProps = append(deleteProps, prop)
+	// Discriminate properties changed and properties deleted.
+	for key, value := range changedProps {
+		if value == "" {
+			deleteProps = append(deleteProps, key)
+		} else {
+			overrideProps[key] = value
 		}
 	}
 
@@ -1049,10 +1502,14 @@ func (d *linstor) updateResourceDefinition(vol Volume, changedConfig map[string]
 func (d *linstor) drbdPropsFromConfig(config map[string]string) (map[string]string, error) {
 	props := map[string]string{}
 
-	for key, prop := range drbdPropsMap {
-		value, changed := config[key]
-		if !changed {
-			continue
+	for key, value := range config {
+		prop, err := drbdPropsMap(key)
+		if err != nil {
+			if errors.Is(err, errNotDRBDKey) {
+				continue
+			} else {
+				return nil, err
+			}
 		}
 
 		switch key {
@@ -1096,15 +1553,6 @@ func (d *linstor) getSnapshots(resourceDefinitionName string) ([]linstorClient.S
 // rsyncMigrationType returns the migration types to use for a given content type.
 func (d *linstor) rsyncMigrationType(contentType ContentType) localMigration.Type {
 	var rsyncTransportType migration.MigrationFSType
-	var rsyncFeatures []string
-
-	// Do not pass compression argument to rsync if the associated
-	// config key, that is rsync.compression, is set to false.
-	if util.IsFalse(d.Config()["rsync.compression"]) {
-		rsyncFeatures = []string{"xattrs", "delete", "bidirectional"}
-	} else {
-		rsyncFeatures = []string{"xattrs", "delete", "compress", "bidirectional"}
-	}
 
 	if IsContentBlock(contentType) {
 		rsyncTransportType = migration.MigrationFSType_BLOCK_AND_RSYNC
@@ -1114,7 +1562,7 @@ func (d *linstor) rsyncMigrationType(contentType ContentType) localMigration.Typ
 
 	return localMigration.Type{
 		FSType:   rsyncTransportType,
-		Features: rsyncFeatures,
+		Features: genericVFSMigrationFeatures(d.Config(), rsyncTransportType),
 	}
 }
 

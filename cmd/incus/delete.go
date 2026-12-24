@@ -10,11 +10,13 @@ import (
 
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdDelete struct {
@@ -25,18 +27,18 @@ type cmdDelete struct {
 	flagInteractive    bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdDelete) Command() *cobra.Command {
+var cmdDeleteUsage = u.Usage{u.Instance.Remote().List(1)}
+
+func (c *cmdDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<instance> [[<remote>:]<instance>...]"))
+	cmd.Use = cli.U("delete", cmdDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Delete instances`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Delete instances`))
 
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVarP(&c.flagForce, "force", "f", false, i18n.G("Force the removal of running instances"))
-	cmd.Flags().BoolVarP(&c.flagInteractive, "interactive", "i", false, i18n.G("Require user confirmation"))
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("Force the removal of running instances"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagInteractive, "interactive|i", i18n.G("Require user confirmation"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpInstances(toComplete)
@@ -45,9 +47,9 @@ func (c *cmdDelete) Command() *cobra.Command {
 	return cmd
 }
 
-func (c *cmdDelete) promptDelete(name string) error {
+func (c *cmdDelete) promptDelete(p *u.Parsed) error {
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Printf(i18n.G("Remove %s (yes/no): "), name)
+	fmt.Printf(i18n.G("Remove %s (yes/no): "), formatRemote(c.global.conf, p))
 	input, _ := reader.ReadString('\n')
 	input = strings.TrimSuffix(input, "\n")
 
@@ -68,94 +70,102 @@ func (c *cmdDelete) doDelete(d incus.InstanceServer, name string) error {
 	return op.Wait()
 }
 
-// Run runs the actual command logic.
-func (c *cmdDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, -1)
-	if exit {
-		return err
-	}
+func (c *cmdDelete) deleteOne(p *u.Parsed) error {
+	conf := c.global.conf
+	d := p.RemoteServer
+	instanceName := p.RemoteObject.String
 
-	// Parse remote
-	resources, err := c.global.parseServers(args...)
+	connInfo, err := d.GetConnectionInfo()
 	if err != nil {
 		return err
 	}
 
-	// Check that everything exists.
-	err = instancesExist(resources)
+	if c.flagInteractive {
+		err := c.promptDelete(p)
+		if err != nil {
+			return err
+		}
+	}
+
+	ct, _, err := d.GetInstance(instanceName)
+	if err != nil {
+		if api.StatusErrorCheck(err) {
+			return err
+		}
+
+		return fmt.Errorf(i18n.G("Failed checking instance %s exists: %w"), formatRemote(conf, p), err)
+	}
+
+	if ct.StatusCode != 0 && ct.StatusCode != api.Stopped {
+		if !c.flagForce {
+			return fmt.Errorf(i18n.G("The instance %s is currently running, stop it first or pass --force"), formatRemote(conf, p))
+		}
+
+		req := api.InstanceStatePut{
+			Action:  "stop",
+			Timeout: -1,
+			Force:   true,
+		}
+
+		op, err := d.UpdateInstanceState(instanceName, req, "")
+		if err != nil {
+			return err
+		}
+
+		err = op.Wait()
+		if err != nil {
+			return fmt.Errorf(i18n.G("Stopping the instance %s failed: %s"), formatRemote(conf, p), err)
+		}
+
+		if ct.Ephemeral {
+			return nil
+		}
+	}
+
+	if c.flagForceProtected && util.IsTrue(ct.ExpandedConfig["security.protection.delete"]) {
+		// Refresh in case we had to stop it above.
+		ct, etag, err := d.GetInstance(instanceName)
+		if err != nil {
+			return err
+		}
+
+		ct.Config["security.protection.delete"] = "false"
+		op, err := d.UpdateInstance(instanceName, ct.Writable(), etag)
+		if err != nil {
+			return err
+		}
+
+		err = op.Wait()
+		if err != nil {
+			return err
+		}
+	}
+
+	err = c.doDelete(d, instanceName)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed deleting instance %s in project %q: %w"), formatRemote(conf, p), connInfo.Project, err)
+	}
+
+	return nil
+}
+
+func (c *cmdDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	// Process with deletion.
-	for _, resource := range resources {
-		connInfo, err := resource.server.GetConnectionInfo()
+	var errs []error
+	for _, p := range parsed[0].List {
+		err := c.deleteOne(p)
 		if err != nil {
-			return err
-		}
-
-		if c.flagInteractive {
-			err := c.promptDelete(resource.name)
-			if err != nil {
-				return err
-			}
-		}
-
-		ct, _, err := resource.server.GetInstance(resource.name)
-		if err != nil {
-			return err
-		}
-
-		if ct.StatusCode != 0 && ct.StatusCode != api.Stopped {
-			if !c.flagForce {
-				return errors.New(i18n.G("The instance is currently running, stop it first or pass --force"))
-			}
-
-			req := api.InstanceStatePut{
-				Action:  "stop",
-				Timeout: -1,
-				Force:   true,
-			}
-
-			op, err := resource.server.UpdateInstanceState(resource.name, req, "")
-			if err != nil {
-				return err
-			}
-
-			err = op.Wait()
-			if err != nil {
-				return fmt.Errorf(i18n.G("Stopping the instance failed: %s"), err)
-			}
-
-			if ct.Ephemeral {
-				continue
-			}
-		}
-
-		if c.flagForceProtected && util.IsTrue(ct.ExpandedConfig["security.protection.delete"]) {
-			// Refresh in case we had to stop it above.
-			ct, etag, err := resource.server.GetInstance(resource.name)
-			if err != nil {
-				return err
-			}
-
-			ct.Config["security.protection.delete"] = "false"
-			op, err := resource.server.UpdateInstance(resource.name, ct.Writable(), etag)
-			if err != nil {
-				return err
-			}
-
-			err = op.Wait()
-			if err != nil {
-				return err
-			}
-		}
-
-		err = c.doDelete(resource.server, resource.name)
-		if err != nil {
-			return fmt.Errorf(i18n.G("Failed deleting instance %q in project %q: %w"), resource.name, connInfo.Project, err)
+			errs = append(errs, err)
 		}
 	}
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
 	return nil
 }

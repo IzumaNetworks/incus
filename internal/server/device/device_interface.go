@@ -1,10 +1,10 @@
 package device
 
 import (
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // VolatileSetter is a function that accepts one or more key/value strings to save into the
@@ -64,7 +64,7 @@ type Device interface {
 	Stop() (*deviceConfig.RunConfig, error)
 
 	// Remove performs any host-side cleanup when a device is removed from an instance.
-	Remove() error
+	Remove(cleanupDependencies bool) error
 }
 
 // device represents a sealed interface that implements Device, but also contains some internal
@@ -79,7 +79,15 @@ type device interface {
 	init(instance.Instance, *state.State, string, deviceConfig.Device, VolatileGetter, VolatileSetter) error
 
 	// validateConfig checks Config stored by init() is valid for the instance type.
-	validateConfig(instance.ConfigReader) error
+	validateConfig(instance.ConfigReader, bool) error
+}
+
+// MigrationHandOver provides the ability for a device to release host resources that attract the
+// instance's traffic once a live migration has handed the instance over to its target, and to restore
+// them when the target then fails to take the instance over.
+type MigrationHandOver interface {
+	MigrationHandedOver() error
+	MigrationHandOverReverted() error
 }
 
 // NICState provides the ability to access NIC state.

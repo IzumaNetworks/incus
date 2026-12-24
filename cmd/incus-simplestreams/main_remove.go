@@ -9,8 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/shared/simplestreams"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/simplestreams"
 )
 
 type cmdRemove struct {
@@ -19,18 +19,17 @@ type cmdRemove struct {
 	flagVerbose bool
 }
 
-// Command generates the command definition.
-func (c *cmdRemove) Command() *cobra.Command {
+func (c *cmdRemove) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "remove <fingerprint>"
 	cmd.Aliases = []string{"rm", "delete"}
 	cmd.Short = "Remove an image"
-	cmd.Long = cli.FormatSection("Description",
+	cmd.Long = cli.FormatSection("Description:",
 		`Remove an image from the server
 
 This command locates the image from its fingerprint and removes it from the index.
 `)
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 	cmd.Flags().BoolVarP(&c.flagVerbose, "verbose", "v", false, "Show all information messages")
 
 	return cmd
@@ -49,10 +48,9 @@ func (c *cmdRemove) remove(path string) error {
 	return nil
 }
 
-// Run runs the actual command logic.
-func (c *cmdRemove) Run(cmd *cobra.Command, args []string) error {
+func (c *cmdRemove) run(cmd *cobra.Command, args []string) error {
 	// Quick checks.
-	exit, err := c.global.CheckArgs(cmd, args, 1, 1)
+	exit, err := cli.CheckArgs(cmd, args, 1, 1)
 	if exit {
 		return err
 	}
@@ -79,15 +77,15 @@ func (c *cmdRemove) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Delete the image entry.
+	// Walk every product: --product-name allows several products to share
+	// the same os/release/variant/architecture, so the metadata fields
+	// cannot be used to pick one.
 	for kProduct, product := range products.Products {
-		if product.OperatingSystem != image.Properties["os"] || product.Release != image.Properties["release"] || product.Variant != image.Properties["variant"] || product.Architecture != image.Properties["architecture"] {
-			continue
-		}
-
 		for kVersion, version := range product.Versions {
 			// Get the metadata entry.
 			metaEntry, ok := version.Items["incus.tar.xz"]
 			if ok {
+				matched := false
 				if metaEntry.CombinedSha256DiskKvmImg == image.Fingerprint {
 					// Deleting a VM image.
 					err = c.remove(version.Items["disk-kvm.img"].Path)
@@ -97,8 +95,9 @@ func (c *cmdRemove) Run(cmd *cobra.Command, args []string) error {
 
 					delete(version.Items, "disk-kvm.img")
 					metaEntry.CombinedSha256DiskKvmImg = ""
+					matched = true
 				} else if metaEntry.CombinedSha256SquashFs == image.Fingerprint {
-					// Deleting a container image.
+					// Deleting a squashfs container image.
 					err = c.remove(version.Items["squashfs"].Path)
 					if err != nil && !errors.Is(err, fs.ErrNotExist) {
 						return err
@@ -106,21 +105,34 @@ func (c *cmdRemove) Run(cmd *cobra.Command, args []string) error {
 
 					delete(version.Items, "squashfs")
 					metaEntry.CombinedSha256SquashFs = ""
-				} else {
-					continue
-				}
-
-				// Update the metadata entry.
-				version.Items["incus.tar.xz"] = metaEntry
-
-				// Delete the version if it's now empty.
-				if len(version.Items) == 1 {
-					err = c.remove(metaEntry.Path)
-					if err != nil {
+					matched = true
+				} else if metaEntry.CombinedSha256RootXz == image.Fingerprint {
+					// Deleting a tarball container image.
+					err = c.remove(version.Items["root.tar.xz"].Path)
+					if err != nil && !errors.Is(err, fs.ErrNotExist) {
 						return err
 					}
 
-					delete(product.Versions, kVersion)
+					delete(version.Items, "root.tar.xz")
+					metaEntry.CombinedSha256RootXz = ""
+					matched = true
+				}
+
+				if matched {
+					// Update the metadata entry.
+					version.Items["incus.tar.xz"] = metaEntry
+
+					// Delete the version if it's now empty.
+					if len(version.Items) == 1 {
+						err = c.remove(metaEntry.Path)
+						if err != nil {
+							return err
+						}
+
+						delete(product.Versions, kVersion)
+					}
+
+					continue
 				}
 			}
 
@@ -145,8 +157,6 @@ func (c *cmdRemove) Run(cmd *cobra.Command, args []string) error {
 		if len(product.Versions) == 0 {
 			delete(products.Products, kProduct)
 		}
-
-		break
 	}
 
 	// Write back the images file.

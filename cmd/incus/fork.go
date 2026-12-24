@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 type cmdFork struct {
@@ -19,9 +21,9 @@ type cmdFork struct {
 // Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
 func (c *cmdFork) Command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("fork", i18n.G("[<remote>:]<instance> <new-instance>"))
+	cmd.Use = cli.U("fork", u.Instance.Remote(), u.NewName(u.Instance))
 	cmd.Short = i18n.G("Live-fork a running virtual machine")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Live-fork a running virtual machine
 
 The new instance runs on the same server and in the same project. It keeps the
@@ -30,6 +32,7 @@ Only instance drivers that support live fork accept the request.`))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus fork v1 v1-copy
     Create the running instance v1-copy from the running instance v1.`))
+	cmd.Args = cobra.ExactArgs(2)
 	cmd.RunE = c.Run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -46,12 +49,6 @@ Only instance drivers that support live fork accept the request.`))
 // Run runs the actual command logic.
 func (c *cmdFork) Run(cmd *cobra.Command, args []string) error {
 	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
 
 	remote, name, err := conf.ParseRemote(args[0])
 	if err != nil {

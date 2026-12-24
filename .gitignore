@@ -1,7 +1,9 @@
 *.swp
 po/*.mo
+po/catalogs/*.po.gz
 po/*.po~
 incus-*.tar.xz
+installers
 .vagrant
 *~
 tags
@@ -10,7 +12,6 @@ tags
 cmd/fuidshift/fuidshift
 cmd/incus/incus
 cmd/lxc-to-incus/lxc-to-incus
-cmd/lxd-to-incus/lxd-to-incus
 cmd/incus-agent/incus-agent
 cmd/incus-benchmark/incus-benchmark
 cmd/incus-migrate/incus-migrate
@@ -19,7 +20,9 @@ test/dev_incus-client/dev_incus-client
 test/syscall/sysinfo/sysinfo
 test/mini-oidc/mini-oidc
 test/mini-oidc/user.data
+test/operation-wait/operation-wait
 test/tls2jwt/tls2jwt
+test/secreg-cert/secreg-cert
 
 # Sphinx
 doc/html/

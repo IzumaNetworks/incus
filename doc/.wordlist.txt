@@ -21,6 +21,7 @@ backends
 backported
 Backports
 balancer
+BARs
 balancers
 benchmarking
 BFD
@@ -69,6 +70,7 @@ diskful
 diskless
 Diskless
 Distrobuilder
+DMA
 DNAT
 DNS
 dnsmasq
@@ -80,6 +82,7 @@ EB
 Ebit
 eBPF
 ECDHE
+EAB
 ECDSA
 ECMP
 EDK
@@ -93,6 +96,7 @@ ETag
 failover
 formatters
 FQDNs
+FreeBSD
 frontend
 Furo
 gapped
@@ -108,12 +112,16 @@ GIDs
 Github
 Golang
 goroutines
+GPG
+GPUDirect
 GPUs
 Grafana
+GUID
 HAProxy
 hardcoded
 HDDs
 Hellman
+HMAC
 Homebrew
 hostname
 hotplug
@@ -125,6 +133,7 @@ ICMP
 idmap
 idmapped
 idmaps
+Incant
 incrementing
 Incus
 Incus'
@@ -144,6 +153,7 @@ iSCSI
 JIT
 jq
 JSON
+JWT
 kB
 kbit
 KiB
@@ -162,6 +172,7 @@ LRU
 LTS
 LV
 LVM
+LVM's
 LXC
 LXCFS
 LXC's
@@ -177,11 +188,15 @@ MiB
 Mibit
 MicroCeph
 MicroCloud
+migratable
+misconfigured
+MCS
 MII
 MITM
 MTU
 Mullvad
 multicast
+multiport
 MyST
 namespace
 namespaced
@@ -189,11 +204,14 @@ namespaces
 NATed
 natively
 NDP
+NetBSD
 netmask
 NFS
 NIC
+NIC's
 NICs
 NixOS
+NTP
 NUMA
 NVMe
 NVRAM
@@ -217,6 +235,7 @@ OVS
 PackageHub
 passthrough
 Pbit
+PEM
 PCI
 PCIe
 PDU
@@ -233,10 +252,14 @@ Pongo
 POSIX
 PPA
 pre
+preselects
 preseed
 proxied
+Proxmox
 proxying
 PTS
+PVID
+PXE
 qdisc
 QEMU
 qgroup
@@ -248,7 +271,9 @@ RBD
 RDNSS
 README
 reconfiguring
+representor
 requestor
+resizable
 resolvers
 RESTful
 RHEL
@@ -261,7 +286,9 @@ SATA
 scalable
 scriptlet
 SDN
+SeaBIOS
 Seccomp
+SELinux
 SEV
 SFTP
 SHA
@@ -274,6 +301,7 @@ SMTP
 Snapcraft
 snapshotted
 SNAT
+SOA
 Solaris
 SPAs
 SPL
@@ -328,6 +356,7 @@ UFW
 UI
 UID
 UIDs
+UKI
 uncomment
 unconfigured
 unevictable
@@ -335,6 +364,8 @@ unixgram
 unmanaged
 unmount
 unmounting
+untagged
+untrusted
 uplink
 uptime
 URI
@@ -343,7 +374,9 @@ userspace
 UUID
 vCPU
 vCPUs
+VE
 VDPA
+VFIO
 VFs
 VFS
 VirtIO
@@ -372,3 +405,4 @@ Zettabyte
 ZFS
 zpool
 zpools
+Fibre

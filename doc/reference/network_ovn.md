@@ -45,6 +45,46 @@ The following configuration options are available for the `ovn` network type:
     :end-before: <!-- config group network_ovn-common end -->
 ```
 
+```{note}
+The `bridge.external_interfaces` option supports an extended format allowing the creation of missing VLAN interfaces.
+The extended format is `<interfaceName>/<parentInterfaceName>/<vlanId>`.
+When the external interface is added to the list with the extended format, the system will automatically create the interface upon the network's creation and subsequently delete it when the network is terminated. The system verifies that the `<interfaceName>` does not already exist. If the interface name is in use with a different parent or VLAN ID, or if the creation of the interface is unsuccessful, the system will revert with an error message.
+```
+
+(network-ovn-child)=
+## Child networks
+
+An OVN network can be created with a `parent` pointing at another OVN network in the same project, or at an OVN network of the default project that is shared into the project through {config:option}`project-restricted:restricted.networks.access`.
+Instead of creating a logical router of its own, the child attaches its own logical switch and subnet to the logical router of its parent:
+
+    incus network create net1 --type=ovn network=UPLINK ipv4.address=192.0.2.1/24
+    incus network create net2 --type=ovn parent=net1 ipv4.address=198.51.100.1/24
+    incus launch images:debian/13 c1 --network net2
+
+This allows several internal subnets to be routed by a single logical router and to share its uplink.
+
+A child network keeps its own switch, subnet, DHCP, DNS records, ACLs and instance ports.
+It has no uplink of its own, reaching the outside through the external port of its parent's router, and it can enable NAT independently of its parent so that one subnet can be translated while another is routed natively on the same router.
+A child can also set `ipv4.nat.address` and `ipv6.nat.address` to translate to an address of its own rather than to the external address of the shared router.
+
+With `ovn.ingress_mode` set to `l2proxy` (the default) on the uplink network, a NAT address is advertised on that network with proxy ARP/NDP.
+With `routed`, the uplink network must instead route the NAT address to the external address of the logical router, for example through {ref}`network-bgp`.
+
+The following applies to child networks:
+
+- Instances on networks sharing a logical router can reach each other by default, as they are all routed by it.
+  Use {ref}`network-acls` to restrict this.
+- In ACL rules, the traffic of another network on the same router matches `@external` rather than `@internal`, because `@internal` only ever covers the addresses of the network the rule is applied to.
+- The uplink, the external port, the chassis group and any network peers belong to the parent.
+  A child cannot set `network`, `parent` (networks can only be nested one level deep), `bridge.hwaddr`, `bridge.external_interfaces`, `bridge.multicast_relay` or any `tunnel.*` option, and cannot take part in a peering.
+  A peering of the parent routes the subnets of its children as well, and ACL rules referring to that peering match their traffic.
+- The subnets of a child must not overlap those of its parent or of the other children of that parent.
+- A network's `parent` can be changed, detaching it from its current parent's logical router and attaching it to the new one, but only while the network has no peerings, or a running instance with `ipv4.routes`/`ipv6.routes` (or their `.external` variants), or any running instance when `ipv4.l3only`/`ipv6.l3only` is set (such routes would be orphaned on the old logical router).
+  Address forwards, load balancers and the SNAT rules of NICs with `ipv4.address.external`/`ipv6.address.external` are moved to the new logical router, so their listen addresses must be valid for the new parent's uplink and not used by its other networks.
+  They stop working briefly while being moved.
+  Removing the `parent` turns the network into a standalone network, which then needs a `network` to be set if external access is required.
+- A parent network cannot be renamed, deleted or given a `parent` of its own while it still has children.
+
 (network-ovn-features)=
 ## Supported features
 

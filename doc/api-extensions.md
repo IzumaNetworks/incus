@@ -2237,7 +2237,6 @@ This parameter allows bypassing the project name filter.
 
 ## `metadata_configuration`
 Adds the `GET /1.0/metadata/configuration` API endpoint to retrieve the generated metadata configuration in a JSON format. The JSON structure adopts the structure ```"configs" > `ENTITY` > `ENTITY_SECTION` > "keys" > [<CONFIG_OPTION_0>, <CONFIG_OPTION_1>, ...]```.
-Check the list of {doc}`configuration options </config-options>` to see which configuration options are included.
 
 ## `syslog_socket`
 
@@ -2898,6 +2897,768 @@ This allows to backup ISO custom volumes by simply copying them. It enables expo
 
 This adds two categories of configuration options, `systemd.credential.*` and `systemd.credential-binary.*`, which allow passing systemd credentials through a bind-mounted directory for containers and `SMBIOS Type 11` for virtual machines.
 
+## `cluster_group_usedby`
+
+A `used_by` field was added to the `GET /1.0/cluster/groups/{name}` endpoint.
+`used_by` holds the URLs of all instances and projects using the cluster group.
+
+## `bpf_token_delegation`
+
+This adds support for [eBPF token delegation](https://docs.ebpf.io/linux/concepts/token/).
+
+## `file_storage_volume`
+
+This adds file transfer API on the custom volumes.
+Implements `DELETE`, `GET`, `HEAD`, `POST` operations on the `/1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/files` endpoint.
+
+## `network_hwaddr_pattern`
+
+This adds `network.hwaddr_pattern` global and per-project configuration keys to customize MAC address allocation.
+
+## `storage_volume_full`
+
+This adds `?recursion=1` support to `/1.0/storage-pools/POOL/volumes/VOLUME` and `?recursion=2` support to `/1.0/storage-pools/POOL/volumes`.
+
+As well as a matching `StorageVolumeFull` struct.
+
+## `storage_bucket_full`
+
+This adds `?recursion=1` support to `/1.0/storage-pools/POOL/buckets/VOLUME` and `?recursion=2` support to `/1.0/storage-pools/POOL/buckets`.
+
+As well as a matching `StorageBucketFull` struct.
+
+## `device_pci_firmware`
+
+This extension introduces a new boolean `firmware` option for PCI devices.
+When set to `false`, Incus tells QEMU to disable the ROM-BAR (`rombar=0`) for the device.
+
+## `resources_serial`
+
+This adds serial device tracking to the resources API.
+
+## `ovn_nic_limits`
+
+This adds support for `limits.egress`, `limits.ingress`, `limits.max` and `limits.priority` on `ovn` type network devices.
+
+## `storage_lvmcluster_qcow2`
+
+This adds support for running virtual machines from `QCOW2` images. Support is currently limited to `lvmcluster` storage driver.
+
+## `oidc_allowed_subnets`
+
+This indicates support by Incus for the custom `incus.allowed_subnets` OIDC claim.
+
+## `file_delete_force`
+
+This adds a new `X-Incus-force` HTTP header that when set to `true` allows for recursive deletion of instance or custom volume files.
+
+## `nic_sriov_select_ext`
+
+Adds support for selecting an SR-IOV network interface by vendor ID, product ID, or PCI address.
+
+## `network_zones_dns_contact`
+
+Adds a `dns.contact` configuration key to network zones.
+
+## `nic_attached_connected`
+
+This introduces two new properties for NICs:
+
+* `attached`, behaving like the `attached` key for disk and USB devices;
+* `connected`, setting the up/down link state for the NIC (when supported).
+
+## `nic_sriov_security_trusted`
+
+This introduces a new property for SR-IOV NICs:
+
+* `security.trusted` allows setting the `trusted` flag for the virtual function if the parent NIC supports it.
+
+## `direct_backup`
+
+This allows to perform backups of instances, custom storage volumes and storage buckets without disk buffering when the `Accept` header is set to `application/octet-stream` in the respective POST API endpoints. Doing so, said POST endpoints return the data stream instead of creating a backup entry in the database.
+
+## `instance_snapshot_disk_only_restore`
+
+This adds support for only restoring the disk of a snapshotted instance.
+
+## `unix_hotplug_pci`
+
+Adds a `pci` configuration key on the `unix-hotplug` device to allow filtering based on the USB controller PCI address.
+
+## `cluster_evacuating_restoring`
+
+Introduces new `Evacuating` and `Restoring` cluster member states.
+
+## `projects_restricted_image_servers`
+
+Introduces a new `restricted.images.servers` project configuration option.
+This allows specifying a comma separate list of image server domains from which the user may download images.
+
+## `storage_lvmcluster_size`
+
+Adds support for specifying the `size` parameter when updating `lvmcluster` storage pool.
+
+## `authorization_scriptlet_cert`
+
+This adds two fields, `Chain` and `Certificate`, to the `details`
+argument of the authorization scriptlet, to give more information about
+the client to authorize.
+
+## `lvmcluster_remove_snapshots`
+
+It is a Boolean that defaults to `false`. When set to `true`, it instructs Incus
+to remove any required snapshots when attempting to restore another snapshot.
+
+This is necessary because `lvmcluster` only allows restoring the latest snapshot.
+
+## `daemon_storage_logs`
+
+This adds `storage.logs_volume` alongside the existing `storage.backups_volume` and `storage.images_volume`.
+
+## `instances_debug_repair`
+
+This adds a new API at `POST /1.0/instances/NAME/debug/repair` to trigger low-level repair actions.
+
+## `network_io_bus_ovn`
+
+This ports the `io.bus` property available on most NIC devices to non-accelerated OVN NICs.
+
+## `dependent`
+
+This introduces a new `dependent` configuration key for disk devices and custom volumes.
+Volumes marked as `dependent` are tied to the `lifecycle` of the instance they are attached to.
+Snapshot operations on the instance are automatically propagated to the dependent volume.
+Creating an instance snapshot creates a corresponding snapshot on the dependent volume,
+and deleting the instance snapshot removes it as well.
+Direct snapshot creation or deletion on a dependent volume is not allowed.
+Exporting and importing an instance also includes dependent volumes.
+
+## `metrics_project_resources`
+
+This adds project-level metrics to the `/1.0/metrics` endpoint including resource counts, configured limits, and current usage per project.
+
+## `storage_volume_nbd`
+
+This adds a few new APIs for storage volumes and instances:
+
+* `POST /1.0/storage-pools/POOL/volumes/TYPE/VOLUME/nbd`
+* `GET /1.0/storage-pools/POOL/volumes/TYPE/VOLUME/bitmaps`
+* `POST /1.0/storage-pools/POOL/volumes/TYPE/VOLUME/bitmaps`
+* `GET /1.0/storage-pools/POOL/volumes/TYPE/VOLUME/bitmaps/NAME`
+* `DELETE /1.0/storage-pools/POOL/volumes/TYPE/VOLUME/bitmaps/NAME`
+* `POST /1.0/instances/NAME/bitmaps`
+
+This introduces the ability to get a raw `NBD` connection to an Incus block storage volume.
+It also allows interacting with dirty bitmaps on those volumes which can then be used as the basis for incremental backups.
+The instance level endpoint allows for consistent bitmap creation across the VM and its dependent volumes.
+
+## `projects_restricted_storage_pool_access`
+
+Adds the `restricted.storage-pools.access` project configuration key to
+indicate (as a comma-delimited list) which storage pools can be accessed
+inside the project. If not specified, all storage pools are accessible.
+
+Storage pools that are not in the list are treated as equivalent to
+having a pool size limit of 0 (`limits.disk.pool.POOLNAME=0`), making
+them inaccessible and hidden from the project.
+
+## `server_shutdown_action`
+
+This adds a new `core.shutdown_action` server configuration option.
+
+Its default value of `shutdown` keeps the current behavior but
+`evacuate` can be set to have a clustered server attempt an evacuation
+on shutdown with any instance left after it getting shutdown.
+
+## `instances_placement_scriptlet_rebalance`
+
+Add a new placement scriptlet trigger for cluster re-balancing.
+
+## `network_bridge_multicast_snooping`
+
+This adds a new `bridge.multicast_snooping` configuration option for
+managed bridge networks. When set to `false`, multicast snooping is
+disabled on the bridge, which can help with IPv6 protocols that rely
+on multicast such as NDP.
+
+## `storage_create_options`
+
+This introduces a new `block.create_options` configuration option to
+allow controlling the `mkfs` arguments when creating volumes on block
+devices.
+
+`btrfs.create_options` is also introduced to similarly control
+`mkfs.btrfs` options when creating a new storage pool.
+
+## `instances_tpm_platform_cert`
+
+This introduces a couple of new configuration options:
+
+* `instances.tpm.platform_cert`
+* `instances.tpm.platform_key`
+
+Those can be used to provide a TPM platform CA certificate.
+
+When set, new TPM devices will be getting an Endorsement Key that's
+signed by that CA. This can be used to validate that the VM is in fact
+running in the expected Incus environment, providing a root of trust for
+those TPM devices.
+
+## `linstor_raw`
+
+This introduces `linstor.raw.*` configuration keys for both LINSTOR
+storage pools and storage volumes, allowing to set low-level
+properties to resource groups and resource definitions.
+
+## `network_address_set_ip_ranges`
+
+This adds support for IP ranges (e.g. `10.0.0.120-10.0.0.130`) in network
+address sets, matching what's already allowed in network ACL rules.
+
+A single range may expand to at most 256 addresses. Larger sets of
+addresses should be expressed using CIDR notation instead.
+
+## `storage_volumes_rebuild`
+
+This extension adds the ability to rebuild a custom storage volume.
+The underlying volume is deleted and a new empty one is created with
+the same configuration. The rebuild is only allowed when the volume
+has no snapshots.
+
+## `api_fragments`
+
+URL fragments in API paths are to be treated by clients as references
+to configuration keys for the objects said paths point to.
+
+For example, `/1.0?target=foo#storage.logs_volume` refers to the
+`storage.logs_volume` configuration key for the cluster member `foo`.
+
+## `instance_limits_cpu_topology`
+
+This extends the `limits.cpu` configuration key for virtual machines to
+allow specifying an explicit CPU topology of the form
+`sockets=2,cores=4,threads=2`.
+
+## `instance_nbd`
+
+This adds a new `GET /1.0/instances/{name}/nbd` endpoint which acts
+similarly to the equivalent storage volume endpoint but allows concurrent
+access to all disks attached to the VM.
+
+## `network_bridge_bgp_instances`
+
+This adds the `bgp.ipv4.instances` and `bgp.ipv6.instances` configuration
+keys to managed bridge networks.
+
+When enabled, Incus advertises a `/32` (IPv4) or `/128` (IPv6) route over
+BGP for each running instance connected to the network, withdrawing it
+again when the instance stops.
+
+## `core_https_allowed_websocket_origin`
+
+This adds a new `core.https_allowed_websocket_origin` server
+configuration key. It can be set to a comma-separate list of allowed
+origins or to the `*` wildcard.
+
+## `storage_btrfs_compression`
+
+This adds a new `btrfs.compression` storage volume configuration key for
+the `btrfs` driver. It maps to the Btrfs `compression` property and takes
+the same values (for example `zstd`, `lzo`, `zlib` or `none`).
+
+## `oci_network_config`
+
+This allows for static network configuration of OCI application containers.
+
+The NIC `ipv4.address` and `ipv6.address` keys can now be set to a CIDR
+value to statically configure the address inside the container and the new
+`ipv4.gateway` and `ipv6.gateway` keys can be used to set the default
+gateway. Setting either address to `none` prevents any configuration for
+that address family and stops the built-in DHCP client from running on it.
+
+For DNS, the `oci.dns.nameservers`, `oci.dns.domain` and `oci.dns.search`
+instance configuration keys can be used to set the initial content of the
+container's `resolv.conf`, which is then extended with any value received
+over DHCP.
+
+All of those keys are only valid for OCI containers.
+
+## `infiniband_sriov_guid`
+
+This adds two new configuration keys, `node_guid` and `port_guid`, to
+`infiniband` devices using the `sriov` `nictype`.
+
+When set, the matching GUID of the allocated virtual function is changed
+to the provided value when the instance starts and restored to its
+original value when the instance stops.
+
+## `instance_selinux`
+
+This adds per-instance SELinux integration for containers and virtual
+machines, with automatic MCS level allocation for isolation between
+instances on the same host.
+
+The following instance configuration keys are added:
+
+* `security.selinux.domain`: Override the SELinux process domain.
+* `security.selinux.type`: Override the SELinux file type used for the
+  instance storage.
+* `security.selinux.level`: Override the SELinux MCS level.
+* `security.selinux.label_rootfs`: Control rootfs labeling behavior
+  (`auto`, `always` or `never`).
+
+The computed context is persisted in the `volatile.selinux.context` key so
+that MCS ranges stay stable across restarts.
+
+## `network_bgp_peer_interface`
+
+This adds a new `bgp.peers.NAME.interface` configuration key to `bridge`
+and `physical` networks as an alternative to `bgp.peers.NAME.address`.
+
+When set, the BGP session is established over the given interface using
+BGP unnumbered (the peer's IPv6 link-local address is discovered
+automatically and IPv4 routes are exchanged using extended next-hop).
+
+## `projects_restricted_virtual_machines_nesting`
+
+This adds a new `restricted.virtual-machines.nesting` project configuration key.
+
+When set to `block`, all virtual machines in the project must have
+`security.nesting` set to `false`, turning off nested virtualization.
+
+## `authorization_config`
+
+This moves the authorization configuration keys under a general
+`authorization.*` namespace.
+
+The following server configuration keys replace the former `openfga.*` keys:
+
+* `authorization.openfga.api.url`: URL of the OpenFGA server
+* `authorization.openfga.api.token`: API token of the OpenFGA server
+* `authorization.openfga.store.id`: ID of the OpenFGA permission store
+
+Existing `openfga.*` values are automatically migrated to the new keys on
+upgrade.
+
+## `network_allocations_network`
+Adds the `network` field to the network allocations API response.
+
+## `gpu_native_context`
+
+This adds a new `native-context` `gputype` for `gpu` devices on virtual machines.
+Instead of passing through a PCI device, it gives the VM an accelerated `virtio-gpu`
+that uses DRM native context, so the guest's own driver drives the host GPU
+directly, with graphics and video acceleration. One host GPU can be shared by several
+VMs and the host keeps using it. The `blob.size` device option sets the
+host-visible blob window (default 2GiB). Requires QEMU 11.0.0 or newer.
+
+## `instance_port_forward`
+
+This adds a new `POST /1.0/instances/NAME/port-forward` API endpoint which
+upgrades the connection to a raw TCP connection to the specified address
+and port inside of the instance.
+
+For containers, the connection is established directly by the server from
+within the container's network namespace. For virtual machines, the request
+is forwarded to the `incus-agent` which then handles the connection, this
+is controlled by the new `port-forward` agent feature.
+
+A matching `incus port-forward` command is added to the client, providing
+a local TCP listener which forwards every connection to the instance.
+
+## `unix_block_limits`
+
+This adds the `limits.read` and `limits.write` configuration keys to
+`unix-block` devices. These behave similarly to their `disk` device
+equivalents, accepting either a byte/s value or an IOPS value.
+
+## `authorization_client_routing`
+
+This allows loading multiple authorization drivers at once and routing each
+request to one of them based on the authentication class of the client.
+
+The following server configuration keys are added:
+
+* `authorization.client.default`: driver for clients without a more specific class route
+* `authorization.client.unix`: driver for local (`unix` socket) clients
+* `authorization.client.tls`: driver for unrestricted TLS clients
+* `authorization.client.tls-restricted`: driver for restricted (project-scoped) TLS clients
+* `authorization.client.oidc`: driver for OIDC-authenticated clients
+
+Each key accepts one of `allow`, `deny`, `openfga` or `scriptlet`. A per-class
+key falls back to `authorization.client.default` when unset.
+
+`authorization.client.tls-restricted` additionally accepts `tls`, as the TLS
+authorization method exists to enforce the per-certificate project restrictions
+that only apply to restricted certificates.
+
+The following server configuration key is also added:
+
+* `authorization.openfga.tls.identifier`: certificate attribute (`fingerprint`
+  or `name`) used as the OpenFGA user when a TLS client is authorized by
+  OpenFGA (defaults to `name`).
+
+## `instance_nvram`
+
+This adds new endpoints to manage virtual machines’ UEFI variables:
+
+* `GET /1.0/instances/{name}/nvram`, to get all UEFI variables
+* `GET /1.0/instances/{name}/nvram/{guid}`, to get UEFI variables under the given GUID
+* `GET /1.0/instances/{name}/nvram/{guid}/{var}`, to get specific UEFI variables
+* `DELETE /1.0/instances/{name}/nvram/{guid}/{var}`, to delete specific UEFI variables
+* `PUT /1.0/instances/{name}/nvram/{guid}/{var}`, to set/update specific UEFI variables
+
+It also adds `rebuild-nvram` as an instance debug action.
+
+## `disk_io_limits_combined`
+
+This makes it possible to set both a byte/s limit and an IOPS limit at the
+same time in the I/O limit keys of `disk` and `unix-block` devices by using
+a comma separated list of values (for example, `limits.read=30MiB,1000iops`).
+
+## `resources_cpu_cluster`
+
+Adds a `cluster` field to CPU core entries in the resources API, telling
+apart cores with identical identifiers on systems where core identifiers
+are only unique within a CPU cluster (ARM big.LITTLE).
+
+## `acme_eab`
+
+Adds support for ACME External Account Binding (EAB) through two new
+server configuration keys:
+
+* `acme.eab.kid`
+* `acme.eab.hmac`
+
+## `instance_protection_start`
+
+Adds a new `security.protection.start` instance configuration key which
+when set to `true` prevents the instance from being started.
+
+## `instance_nvram_bulk_update`
+
+This adds a new `PATCH /1.0/instances/{name}/nvram` endpoint to update NVRAM in bulk.
+
+## `instance_refresh_migration`
+
+Adds support for refresh migration, where a running container is moved to another
+cluster member through a series of incremental transfers, only being stopped for
+the last one.
+
+This adds a `refresh` field to `POST /1.0/instances/{name}`. When set to `true` on
+a stateless migration (`migration` set to `true` and `live` set to `false`), a
+running container is migrated this way.
+
+It also adds `refresh-migrate` as a configuration option to `cluster.evacuate`
+and as an evacuation mode, which forces refresh migration of instances during
+cluster evacuation.
+
+## `image_locations`
+
+Adds a new `locations` field to the image API, listing the names of the
+cluster members which have a local copy of the image.
+
+## `network_ovn_multicast`
+
+Adds multicast configuration to OVN networks through two new
+configuration keys:
+
+* `bridge.multicast_snooping`
+* `bridge.multicast_relay`
+
+## `device_burst_limits`
+
+This adds burst support to the I/O limits of `disk` and `nic` devices.
+
+For `disk` devices (virtual machines only), the new `limits.read.burst`,
+`limits.write.burst` and `limits.max.burst` keys take the same syntax as their
+sustained counterparts and define the rate the device may reach while bursting.
+
+The new `limits.read.burst.length`, `limits.write.burst.length` and
+`limits.max.burst.length` keys define how long the burst rate may be
+sustained for, defaulting to one second.
+
+For `nic` devices (`bridged`, `p2p`, `routed` and `ovn`), the new
+`limits.ingress.bucket`, `limits.egress.bucket` and `limits.max.bucket` keys
+define the amount of data, in bit, that may be sent in excess of the sustained
+limit.
+
+The `bridged`, `p2p` and `routed` types also take `limits.ingress.burst`,
+`limits.egress.burst` and `limits.max.burst`, defining the bit/s rate at which
+that bucket may be spent. A direction needs both keys to burst.
+
+The `ovn` type only takes the bucket keys, as OVN has no separate burst rate.
+
+## `network_ipv6_ra`
+
+Adds a new `ipv6.ra` configuration key to both `bridge` and `ovn` networks,
+controlling whether IPv6 router advertisements are sent on the network.
+
+## `qemu_scriptlet_nvram`
+
+This extends the QEMU scriptlet feature by adding functions to explore and edit
+the NVRAM:
+
+* `get_nvram_var`
+* `has_nvram_var`
+* `set_nvram_var`
+* `unset_nvram_var`
+* `get_raw_nvram_var`
+* `set_raw_nvram_var`
+* `list_nvram_vars`
+
+## `storage_ceph_rbd_backend`
+
+Adds a new `ceph.rbd.backend` configuration key to the Ceph RBD storage driver.
+
+When set to `librbd`, volumes are accessed through `librbd` rather than the
+RBD kernel driver, with `qemu-nbd` being used whenever a block device is
+needed on the host.
+
+## `instance_nvram_config`
+
+This adds three categories of initial configuration options, `initial.nvram.*`,
+`initial.nvram-binary.*` and `initial.secureboot`, which allow defining default
+NVRAM variables and Secure Boot certificates and keys when rebuilding the NVRAM.
+
+## `storage_cephobject_endpoint_cert`
+
+Adds a new `cephobject.radosgw.endpoint_cert` configuration key to the Ceph
+Object storage driver, holding the TLS certificate (PEM bundle) to trust when
+communicating with the `radosgw` endpoint.
+
+This replaces `cephobject.radosgw.endpoint_cert_file`, existing values are
+converted automatically.
+
+## `device_queue_disc`
+
+Adds new `queue.discipline` and `queue.discipline.attach` configuration keys
+to `nic` devices of type `bridged`, `p2p` and `routed`, controlling the queuing
+discipline used on the host side of the NIC and where it gets attached.
+
+## `network_bridge_dns_include_hosts`
+
+Adds a new `dns.include_hosts` configuration key to `bridge` networks,
+controlling whether the network's `dnsmasq` serves records from the host's
+`/etc/hosts` file. Setting it to `false` avoids exposing host-only entries
+to instances while keeping AppArmor confinement.
+
+## `gpu_physical_clique`
+
+Adds a new `nvidia.clique` configuration key to `gpu` devices of type `physical`
+when used with virtual machines. It sets the NVIDIA GPUDirect P2P clique ID
+(0 to 15) advertised to the guest driver, allowing peer-to-peer DMA between
+GPUs passed through to the same virtual machine when they share a clique ID.
+
+## `authorization_scriptlet_claims`
+
+This adds a `Claims` field to the `details` argument of the authorization
+scriptlet, holding the validated OIDC token claims of the client as a
+dictionary. This allows writing rules based on claims such as `groups`.
+
+## `instance_project_move_live`
+
+This allows a running instance to change project as part of a live migration
+to another cluster member. It also lets instances with `dependent` disks
+attached change project.
+
+## `metrics_cluster_members`
+
+This adds cluster member metrics to the `/1.0/metrics` endpoint:
+
+* `incus_cluster_member` with the member's architecture and failure domain
+* `incus_cluster_member_status` with one sample per possible status
+* `incus_cluster_member_role` with one sample per role held
+* `incus_cluster_member_group` with one sample per group the member belongs to
+
+## `instance_security_tags`
+
+Adds a new `security.tags` configuration key to instances, holding a
+comma-separated list of tags. The tags are exposed to the authorization
+backend, with OpenFGA maintaining a `security_tag` object for each tag
+along with a `tag` relation to every instance carrying it.
+
+## `network_ovn_parent`
+
+Adds a new `parent` configuration key to `ovn` networks, referencing another
+`ovn` network in the same project.
+
+## `disk_initial_copy`
+
+This adds the `initial.copy` property to `disk` devices backed by a custom storage volume.
+
+When set to `true` on a container, the content already present at the device `path` inside
+the container is copied into the volume the first time the volume is used, if it's empty.
+
+## `internal_debug_pprof`
+
+This adds `/internal/debug/pprof/` to the API, serving the same `pprof`
+profiles as the `core.debug_address` listener but over the regular
+listeners, restricted to trusted clients with server administration rights.
+
+## `instance_state_disk_counters`
+
+Adds a `counters` field to each entry of the `disk` section of an instance's
+state, holding `bytes_read`, `bytes_written`, `reads_completed` and
+`writes_completed`.
+
+These are only populated for virtual machines, using the block I/O
+statistics reported by QEMU. Containers do not report them because cgroup
+I/O accounting is keyed by host block device rather than by Incus device
+name, and a container's root file system and custom volumes routinely share
+a single host block device, making per-device attribution impossible.
+
+## `instances_state_tpm`
+
+Adds a `tpm` section to the instance state, listing every `tpm` device along
+with its endorsement keys, each with a type, size, SHA-256 fingerprint and
+PEM encoded public key.
+
+The endorsement keys are only known for TPM devices provisioned by Incus, that is
+when `instances.tpm.platform_cert` was set at the time the device was first started.
+
+## `ovn_nic_security_filtering`
+
+This adds the `security.mac_filtering`, `security.ipv4_filtering` and `security.ipv6_filtering` options to OVN NICs.
+
+They are implemented through OVN port security on the instance's logical switch port,
+restricting the source MAC address and, when IP filtering is enabled, the IP addresses
+(including any static routes) the instance may use.
+
+## `authorization_scriptlet_request`
+
+This adds the following fields to the `details` argument of the authorization scriptlet:
+
+* `URL`, holding the raw client request URL (`<path>?<query>`)
+* `Path`, holding the API path requested by the client
+* `Query`, holding the dictionary of query parameters (note: the values are lists of strings and not single strings)
+* `Method`, holding the HTTP method used in the request
+
+## `vm_boot_priority_skip`
+
+This adds the ability to define `boot.priority` to `skip` on NIC and disk devices, to skip them from the boot sequence. The new default for NICs is to be skipped.
+This additionally adds a `boot.pxe` VM configuration key, defaulting to `false`, to enable PXE on all the NICs included in the boot sequence. This doesn’t affect HTTP boot, which is always enabled for those NICs.
+
+## `network_ovn_nat_address_l2proxy`
+
+Allows `ipv4.nat.address` and `ipv6.nat.address` on an `ovn` network whose uplink uses
+`ovn.ingress_mode=l2proxy`, previously only supported with `ovn.ingress_mode=routed`.
+
+## `oidc_id_token`
+
+This adds support for OIDC providers that issue opaque (non-JWT) access tokens.
+
+When the access token isn't a JWT, Incus verifies the ID token instead, checking that it was issued by the configured issuer for the configured client ID.
+Clients send the ID token alongside the opaque access token through the `X-Incus-OIDC-idtoken` header.
+
+## `certificate_ca_trust`
+
+A CA certificate added to the trust store now also trusts the client certificates it issued.
+Those clients are identified by the CA entry's fingerprint and inherit its type, restrictions and projects.
+
+## `network_bgp_communities`
+This adds a `bgp.communities` network configuration key for `bridge` and `ovn` networks.
+It takes a comma-separated list of standard BGP communities (`ASN:value`)
+which are attached to all prefixes advertised by the network.
+
+## `instances_migration_bwlimit`
+This adds the `instances.migration.bwlimit` server configuration key which limits
+the bandwidth used by the memory and state transfer of each virtual machine live migration.
+
+## `backup_s3_region`
+This adds a `region` field to the S3 backup target used when uploading
+instance or volume backups, for S3 compatible stores whose region can't
+be derived from their URL.
+
+## `nic_sriov_migration`
+
+This adds a new `failover` configuration key to both `sriov` networks and NICs, accepting a bridge network name (managed or not), which controls the creation of a so-called failover `virtio-net` NIC on said bridge. This failover NIC is used to live-migrate an SR-IOV NIC through the `virtio-net` failover mechanism on guests supporting the feature.
+
+## `auth_tls_jwt_cookie`
+
+This adds the `/tls/login` and `/tls/logout` endpoints for browser based clients.
+
+A `POST` to `/tls/login` with a valid TLS `JWT` in the `Authorization` header
+stores that token in a `tls_jwt` cookie which is then accepted by all API
+endpoints and WebSocket connections. The cookie is `Secure`, `HttpOnly` and
+`SameSite=Strict` and expires with the token. `/tls/logout` clears the cookie.
+
+## `cluster_healing_delay`
+
+This adds the `cluster.healing_delay` server configuration key and the `cluster-member-offline` event.
+
+When cluster healing detects an offline member, the event is sent immediately and the evacuation only starts once the delay has elapsed, giving external tooling time to power the member off.
+
+## `storage_volume_migration_follow_instance`
+
+This adds a `migration.follow_instance` configuration key for custom storage volumes.
+
+When set on a volume in a local storage pool that's attached to a single virtual machine, the volume
+is moved along with the virtual machine when it moves to another cluster member.
+
+## `nic_sriov_migration_native`
+
+This adds a new `variant` configuration key to both `sriov` networks and NICs, allowing to set the VFIO driver to use (either no value to keep the generic `vfio-pci` driver, or `mlx5` for `mlx5_vfio_pci`). This allows native VFIO live-migration of SR-IOV NICs.
+
+## `pci_rebar`
+
+This adds support for PCIe resizable BARs to the `pci` and `gpu` (physical) devices of virtual machines.
+
+The new `rebar.<N>.size` configuration keys set the size of BAR `N` on the host before the device is passed to the VM, with the original size restored when the instance stops.
+
+## `image_volume_size_hint`
+
+This adds a new image property, `volume.size_hint`, which sets the size of the cached image volume of a container image on block backed storage pools when it's smaller than the pool's `volume.size`.
+
+## `network_allocations_project`
+
+Adds the `project` field to the network allocations API response, holding the project of the network.
+
+## `storage_lvm_snapshot_chunk_size`
+
+Adds the `lvm.snapshots.chunk_size` volume configuration key (and its `volume.lvm.snapshots.chunk_size` pool default) to set the copy-on-write chunk size of snapshots on LVM pools that don't use a thin pool.
+
+## `nic_bridged_vlan_ingress`
+
+This adds a new `vlan.ingress` option to `bridged` NICs, to `physical` NICs and to `physical` networks whose parent is a bridge, used for private VLANs where the return traffic for the untagged VLAN comes in on a separate ingress VLAN.
+
+## `network_dns_domain_none`
+
+Adds support for the `none` value on the `dns.domain` and `dns.search` options of `bridge` and `ovn` networks, which stops the domain or search list from being advertised to the instances.
+
+## `events_target`
+
+Adds the `target` query parameter to `GET /1.0/events` to get the event stream of a specific cluster member.
+
+## `network_ovn_parent_shared`
+
+The `parent` of an OVN network can now be a network of the default project shared into the network's project through `restricted.networks.access`.
+
+## `instance_migration_keep_paused`
+
+Adds a `keep_paused` field to `POST /1.0/instances/{name}` for live migrations to another server.
+When set, the instance is left paused on the source once the target runs it, rather than resumed.
+It can then be deleted, as `incus move` does, or resumed like any paused instance.
+## `nic_routed_acls`
+
+This adds support for network ACLs on `routed` NICs, through the `security.acls`, `security.acls.default.ingress.action`,
+`security.acls.default.egress.action`, `security.acls.default.ingress.logged` and `security.acls.default.egress.logged`
+configuration keys. The ACLs are taken from the instance's effective network project, and applied by `nftables` on the
+host side of the NIC.
+
+## `kernel_boot`
+
+When a `kernel.uki` or a `kernel.img` file is present at the root of the configuration volume of a VM, the instance boots it through the Direct Linux Boot feature of QEMU.
+With `kernel.uki`, the UKI is booted by the UEFI firmware, so it must be signed with a key trusted by the firmware unless `security.secureboot` is disabled.
+With `kernel.img`, UEFI is disabled. An `initrd.img` file next to it is used as the `initrd` and the content of a `kernel.cmdline` file as the kernel command line.
+For both, the new `boot.kernel.cmdline` configuration key overrides the kernel command line.
+## `storage_volume_backup_import`
+
+Adds a `backup` source type to `POST /1.0/storage-pools/{poolName}/volumes/custom`, which has the server download a custom volume backup and import it.
+The backup source is described by `source.backup`, with `type` set to `url` and the HTTP or HTTPS URL to fetch in `url`.
+This is exposed as `incus storage volume import-url`.
+
+This also adds the `restricted.backups.servers` project option, the list of servers a restricted project may import backups from.
 ## `instance_vm_driver`
 
 This adds the `vm.driver` configuration key, which selects the virtual machine driver of an instance at creation: `qemu` (the default) or `k7d`.

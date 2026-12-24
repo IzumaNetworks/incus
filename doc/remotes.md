@@ -34,6 +34,37 @@ See {ref}`server-expose` for more information.
    :end-before: <!-- Include end add remotes -->
 ```
 
+(remote-client-certificate)=
+## Generate a client certificate
+
+To choose output files for a client certificate and key, supply both `--tls-cert` and `--tls-key`:
+
+```sh
+incus remote generate-certificate --tls-cert ./my-client.crt --tls-key ./my-client.key
+```
+
+Add `--encrypt` to protect the newly generated private key with a passphrase:
+
+```sh
+incus remote generate-certificate --tls-cert ./my-client.crt --tls-key ./my-client.key --encrypt
+```
+
+The command writes `./my-client.crt` and `./my-client.key`.
+Generation fails if either output file already exists, to prevent replacing credentials that a server may already trust.
+You can use the certificate to preseed a server before adding it as a remote.
+
+To add a remote with the generated credentials, supply them along with its trust token:
+
+```sh
+incus remote add my-remote <token> --tls-cert ./my-client.crt --tls-key ./my-client.key
+```
+
+The credentials are copied into the Incus configuration directory for that remote.
+Encrypted keys remain encrypted on disk, and Incus prompts for their passphrase when needed.
+
+Without these options, `generate-certificate` generates the shared `client.crt` and `client.key` in the Incus configuration directory.
+See {ref}`authentication-trusted-clients` for other ways to register a client certificate.
+
 ## Select a default remote
 
 The Incus command-line client is pre-configured with the `local` remote, which is the local Incus daemon.
@@ -51,7 +82,7 @@ To see which server is configured as the default remote, enter the following com
 You can configure remotes on a global, per-system basis.
 These remotes are available for every user of the Incus server for which you add the configuration.
 
-Users can override these system remotes (for example, by running [`incus remote rename`](incus_remote_rename.md) or [`incus remote set-url`](incus_remote_set-url.md)), which results in the remote and its associated certificates being copied to the user configuration.
+Users can override these system remotes (for example, by running [`incus remote rename`](incus_remote_rename.md) or [`incus remote set-urls`](incus_remote_set-urls.md)), which results in the remote and its associated certificates being copied to the user configuration.
 
 To configure a global remote, create or edit a `config.yml` file that is located in `/etc/incus/`.
 
@@ -87,16 +118,16 @@ For those frequently interacting with a particular remote, it's possible to enab
 When enabled, Incus will maintain a connection with the target server for up to the configured timeout.
 This can significantly reduce the latency when running many `incus` commands.
 
-To enable, edit your `config.yml` (typically in `~/.config/incus`) and change your remote to look like:
+To enable, use the `incus remote set-keepalive` command providing the timeout for the remote.
 
-```
-  my-remote:
-    addr: https://192.0.2.5:8443
-    auth_type: tls
-    project: default
-    protocol: incus
-    public: false
-    keepalive: 30
-```
+    incus remote set-keepalive my-remote 30
 
-In this example, a timeout of 30 seconds will be used.
+In this example, a timeout of 30 seconds was used.
+
+Alternatively, you can add the remote with the feature enabled with the flag `--keepalive`.
+
+    incus remote add my-remote 192.0.2.10 --keepalive 30
+
+To disable the `keepalive`, run `incus remote set-keepalive` with timeout value 0.
+
+    incus remote set-keepalive my-remote 0

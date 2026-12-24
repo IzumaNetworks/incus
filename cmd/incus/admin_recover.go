@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -11,45 +9,42 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/internal/recover"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/internal/recover"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 type cmdAdminRecover struct {
 	global *cmdGlobal
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdAdminRecover) Command() *cobra.Command {
+var cmdAdminRecoverUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdAdminRecover) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("recover")
+	cmd.Use = cli.U("recover", cmdAdminRecoverUsage...)
 	cmd.Short = i18n.G("Recover missing instances and volumes from existing and unknown storage pools")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(`Recover missing instances and volumes from existing and unknown storage pools
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Recover missing instances and volumes from existing and unknown storage pools
 
   This command is mostly used for disaster recovery. It will ask you about unknown storage pools and attempt to
   access them, along with existing storage pools, and identify any missing instances and volumes that exist on the
   pools but are not in the database. It will then offer to recreate these database records.`))
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdAdminRecover) Run(_ *cobra.Command, args []string) error {
-	// Quick checks.
-	if len(args) > 0 {
-		return errors.New(i18n.G("Invalid arguments"))
-	}
-
-	d, err := incus.ConnectIncusUnix("", nil)
+func (c *cmdAdminRecover) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdAdminRecoverUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
+	d := parsed[0].RemoteServer
 	server, _, err := d.GetServer()
 	if err != nil {
 		return err
@@ -71,11 +66,18 @@ func (c *cmdAdminRecover) Run(_ *cobra.Command, args []string) error {
 	unknownPools := make([]api.StoragePoolsPost, 0, len(existingPools))
 
 	// Build up a list of unknown pools to scan.
-	// We don't offer this option if the server is clustered because we don't allow creating storage pools on
-	// an individual server when clustered.
-	if !isClustered {
-		var supportedDriverNames []string
+	// When clustered, we only offer shared storage pools because we don't allow creating
+	// storage pools on an individual server when clustered.
+	var supportedDriverNames []string
+	for _, supportedDriver := range server.Environment.StorageSupportedDrivers {
+		if isClustered && !supportedDriver.Remote {
+			continue
+		}
 
+		supportedDriverNames = append(supportedDriverNames, supportedDriver.Name)
+	}
+
+	if len(supportedDriverNames) > 0 {
 		for {
 			addUnknownPool, err := c.global.asker.AskBool(i18n.G("Would you like to recover another storage pool?")+" (yes/no) [default=no]: ", "no")
 			if err != nil {
@@ -84,13 +86,6 @@ func (c *cmdAdminRecover) Run(_ *cobra.Command, args []string) error {
 
 			if !addUnknownPool {
 				break
-			}
-
-			// Get available storage drivers if not done already.
-			if supportedDriverNames == nil {
-				for _, supportedDriver := range server.Environment.StorageSupportedDrivers {
-					supportedDriverNames = append(supportedDriverNames, supportedDriver.Name)
-				}
 			}
 
 			unknownPool := api.StoragePoolsPost{

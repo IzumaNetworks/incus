@@ -6,15 +6,15 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/migration"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/migration"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var (
@@ -28,22 +28,15 @@ type linstor struct {
 }
 
 func (d *linstor) load() error {
-	// Register the patches.
-	d.patches = map[string]func() error{
-		"storage_lvm_skipactivation":                         nil,
-		"storage_missing_snapshot_records":                   nil,
-		"storage_delete_old_snapshot_records":                nil,
-		"storage_zfs_drop_block_volume_filesystem_extension": nil,
-		"storage_prefix_bucket_names_with_project":           nil,
-	}
-
 	// Done if previously loaded.
 	if linstorLoaded {
 		return nil
 	}
 
-	// Validate the DRBD minimum version. The module should be already loaded by the
-	// Linstor satellite service.
+	// Validate the DRBD minimum version. The module should be already loaded by the Linstor satellite service.
+	//
+	// There are two major versions of DRBD, the one from the Linux kernel and the out of tree one used by Linstor.
+	// We need to ensure that the system is using the out of tree version (>= 9.0) as both are available even on modern systems.
 	drbdVer, err := d.drbdVersion()
 	if err != nil {
 		return err
@@ -149,9 +142,25 @@ func (d *linstor) Validate(config map[string]string) error {
 		//  default: `true`
 		//  shortdesc: Whether to allow LINSTOR to automatically create diskless resources to act as quorum tiebreakers if needed (applied to the resource group)
 		DrbdAutoAddQuorumTiebreakerConfigKey: validate.Optional(validate.IsBool),
+
+		// gendoc:generate(entity=storage_linstor, group=common, key=source)
+		//
+		// ---
+		//  type: string
+		//  scope: global
+		//  default: `incus`
+		//  shortdesc: LINSTOR storage pool name. Alias for `linstor.resource_group.name`. Use either either one or the other or make sure they have the same value.
+		"source": validate.IsAny,
 	}
 
-	return d.validatePool(config, rules, d.commonVolumeRules())
+	// gendoc:generate(entity=storage_linstor, group=common, key=linstor.raw.*)
+	//
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Extra LINSTOR properties to set. For example, `BCache/PoolName` is encoded as `linstor.raw.BCache/PoolName`.
+
+	return d.validatePool(config, rules, d.commonVolumeRules(), LinstorRawConfigKeyPrefix)
 }
 
 // FillConfig populates the storage pool's configuration file with the default values.
@@ -229,6 +238,12 @@ func (d *linstor) Create() error {
 
 		d.config[LinstorResourceGroupPlaceCountConfigKey] = strconv.Itoa(int(resourceGroup.SelectFilter.PlaceCount))
 		d.config[LinstorResourceGroupStoragePoolConfigKey] = resourceGroup.SelectFilter.StoragePool
+
+		// The pool config is what the user sees, so make the existing group match it.
+		err = d.setResourceGroupProperties()
+		if err != nil {
+			return fmt.Errorf("Could not create Linstor storage pool: %w", err)
+		}
 	}
 
 	rev.Success()
@@ -285,6 +300,7 @@ func (d *linstor) Info() Info {
 		DefaultVMBlockFilesystemSize: deviceConfig.DefaultVMBlockFilesystemSize,
 		Buckets:                      false,
 		Remote:                       d.isRemote(),
+		NearLiveMigration:            false,
 		VolumeMultiNode:              false, // DRBD uses an active-passive replication paradigm, so we cannot use the same volume concurrently in multiple nodes.
 		OptimizedImages:              true,
 		OptimizedBackups:             false,
@@ -371,4 +387,17 @@ func (d *linstor) MigrationTypes(contentType ContentType, refresh bool, copySnap
 		},
 		d.rsyncMigrationType(contentType),
 	}
+}
+
+// roundVolumeBlockSizeBytes returns sizeBytes rounded up to the next multiple of MinBlockBoundary
+// and no smaller than the minimum size supported by DRBD.
+func (d *linstor) roundVolumeBlockSizeBytes(vol Volume, sizeBytes int64) (int64, error) {
+	// Smallest volume size supported by DRBD (space is needed for its metadata and activity log).
+	const drbdMinVolumeSizeBytes = int64(4 * 1024 * 1024)
+
+	if sizeBytes < drbdMinVolumeSizeBytes {
+		sizeBytes = drbdMinVolumeSizeBytes
+	}
+
+	return RoundAbove(MinBlockBoundary, sizeBytes), nil
 }

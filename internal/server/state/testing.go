@@ -6,10 +6,10 @@ import (
 	"context"
 	"testing"
 
-	clusterConfig "github.com/lxc/incus/v6/internal/server/cluster/config"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/firewall"
-	"github.com/lxc/incus/v6/internal/server/sys"
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/firewall"
+	"github.com/lxc/incus/v7/internal/server/sys"
 )
 
 // NewTestState returns a State object initialized with testable instances of
@@ -30,6 +30,7 @@ func NewTestState(t *testing.T) (*State, func()) {
 
 	state := &State{
 		ShutdownCtx:            context.TODO(),
+		HostShutdownCtx:        context.TODO(),
 		DB:                     &db.DB{Node: node, Cluster: cluster},
 		OS:                     os,
 		Firewall:               firewall.New(),

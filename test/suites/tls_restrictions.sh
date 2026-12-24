@@ -15,7 +15,7 @@ test_tls_restrictions() {
     METRICS_FINGERPRINT="$(incus config trust list --format csv --columns cf | grep -F metrics.local | cut -d, -f2)"
     incus config trust remove "${METRICS_FINGERPRINT}"
 
-    FINGERPRINT="$(incus config trust list --format csv --columns f)"
+    FINGERPRINT="$(incus config trust list --format csv --columns nf | grep -F foo | cut -d, -f2)"
 
     # Validate admin rights with no restrictions
     incus_remote project create localhost:blah
@@ -38,6 +38,47 @@ test_tls_restrictions() {
     incus_remote project list localhost: | grep -q blah
 
     ! incus_remote project create localhost:blah1 || false
+
+    # Confirm inability to change certificate type
+    ! incus query "/1.0/certificates/${FINGERPRINT}" -X PATCH -d '{"type": "server"}' || false
+
+    # Certificates issued by a trusted CA certificate are trusted as the CA's entry.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 -keyout "${INCUS_CONF}/ca.key" -nodes -out "${INCUS_CONF}/ca.crt" -days 1 -subj "/CN=ca.local"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -keyout "${INCUS_CONF}/leaf.key" -out "${INCUS_CONF}/leaf.csr" -subj "/CN=leaf.local"
+    openssl x509 -req -in "${INCUS_CONF}/leaf.csr" -CA "${INCUS_CONF}/ca.crt" -CAkey "${INCUS_CONF}/ca.key" -CAcreateserial -sha384 -days 1 -out "${INCUS_CONF}/leaf.crt"
+    CA_FINGERPRINT="$(cert_fingerprint "${INCUS_CONF}/ca.crt")"
+
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" "https://${INCUS_ADDR}/1.0/projects" | grep -F '"error_code":403'
+    incus config trust add-certificate "${INCUS_CONF}/ca.crt" --name ca.local --restricted --projects blah
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" "https://${INCUS_ADDR}/1.0" | grep -F "\"auth_user_name\":\"${CA_FINGERPRINT}\""
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" "https://${INCUS_ADDR}/1.0/projects" | grep -F '"/1.0/projects/blah"'
+    ! curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" "https://${INCUS_ADDR}/1.0/projects" | grep -F '"/1.0/projects/default"' || false
+
+    # The issued certificate cannot alter or renew the CA entry.
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" -X PATCH -d '{"restricted": false}' "https://${INCUS_ADDR}/1.0/certificates/${CA_FINGERPRINT}" | grep -F '"error_code":403'
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" -X PATCH -d "{\"certificate\":\"$(sed ':a;N;$!ba;s/\n/\\n/g' "${INCUS_CONF}/leaf.crt")\"}" "https://${INCUS_ADDR}/1.0/certificates/${CA_FINGERPRINT}" | grep -F '"error_code":403'
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" -X DELETE "https://${INCUS_ADDR}/1.0/certificates/${CA_FINGERPRINT}" | grep -F '"error_code":403'
+
+    incus config trust remove "${CA_FINGERPRINT}"
+    curl -k -s --cert "${INCUS_CONF}/leaf.crt" --key "${INCUS_CONF}/leaf.key" "https://${INCUS_ADDR}/1.0/projects" | grep -F '"error_code":403'
+    rm -f "${INCUS_CONF}/ca.key" "${INCUS_CONF}/ca.crt" "${INCUS_CONF}/ca.srl" "${INCUS_CONF}/leaf.key" "${INCUS_CONF}/leaf.csr" "${INCUS_CONF}/leaf.crt"
+
+    # Long-running sessions end once the client loses access.
+    incus project set blah features.images=false features.profiles=false
+    incus launch testimage c1 --project blah
+    (INC_LOCAL="" incus_remote exec localhost:c1 --project blah -- sleep 300) &
+    EXEC_PID=$!
+    sleep 5
+    kill -0 "${EXEC_PID}"
+
+    incus config trust show "${FINGERPRINT}" | sed -e ':a;N;$!ba;s/projects:\n *- blah/projects: []/' | incus config trust edit "${FINGERPRINT}"
+    for _ in $(seq 40); do
+        kill -0 "${EXEC_PID}" 2> /dev/null || break
+        sleep 1
+    done
+    ! kill -0 "${EXEC_PID}" 2> /dev/null || false
+    ! incus exec c1 --project blah -- ps | grep -q "sleep 300" || false
+    incus delete c1 --project blah --force
 
     # Cleanup
     incus config trust show "${FINGERPRINT}" | sed -e "s/restricted: true/restricted: false/" | incus config trust edit "${FINGERPRINT}"
@@ -95,14 +136,14 @@ test_certificate_edit() {
 
     curl -k -s --cert "${INCUS_CONF}/client.crt" --key "${INCUS_CONF}/client.key" -X PATCH -d "{\"name\": \"bar\"}" "https://${INCUS_ADDR}/1.0/certificates/${FINGERPRINT}" | grep -F '"error_code":403'
 
-    ! incus_remote config trust show "${FINGERPRINT}" | sed -e ':a;N;$!ba;s/projects:\n- blah/projects: \[\]/' | incus_remote config trust edit localhost:"${FINGERPRINT}" || false
+    ! incus_remote config trust show "${FINGERPRINT}" | sed -e ':a;N;$!ba;s/projects:\n  - blah/projects: \[\]/' | incus_remote config trust edit localhost:"${FINGERPRINT}" || false
 
     curl -k -s --cert "${INCUS_CONF}/client.crt" --key "${INCUS_CONF}/client.key" -X PATCH -d "{\"projects\": []}" "https://${INCUS_ADDR}/1.0/certificates/${FINGERPRINT}" | grep -F '"error_code":403'
 
     # Cleanup
     incus config trust show "${FINGERPRINT}" | sed -e "s/restricted: true/restricted: false/" | incus config trust edit "${FINGERPRINT}"
 
-    incus config trust show "${FINGERPRINT}" | sed -e ':a;N;$!ba;s/projects:\n- blah/projects: \[\]/' | incus config trust edit "${FINGERPRINT}"
+    incus config trust show "${FINGERPRINT}" | sed -e ':a;N;$!ba;s/projects:\n  - blah/projects: \[\]/' | incus config trust edit "${FINGERPRINT}"
 
     incus project delete blah
 }

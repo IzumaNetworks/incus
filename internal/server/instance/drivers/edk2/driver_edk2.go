@@ -5,14 +5,21 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // FirmwarePair represents a combination of firmware code (Code) and storage (Vars).
+// A unified firmware image (e.g. AMD SEV) carries its own variable store and has an empty Vars.
 type FirmwarePair struct {
 	Code string
 	Vars string
+}
+
+// HasNVRAM returns whether the firmware uses a separate EDK2 variable store.
+// Legacy BIOS images (SeaBIOS) reuse their code image as a placeholder Vars.
+func (f FirmwarePair) HasNVRAM() bool {
+	return f.Vars != "" && f.Vars != f.Code
 }
 
 // Installation represents a set of available firmware at a given location on the system.
@@ -33,6 +40,9 @@ const (
 
 	// CSM is a firmware with the UEFI Compatibility Support Module enabled to boot BIOS-only operating systems.
 	CSM
+
+	// SEV is a firmware build compatible with AMD SEV memory encryption.
+	SEV
 )
 
 var architectureInstallations = map[int][]Installation{
@@ -67,6 +77,9 @@ var architectureInstallations = map[int][]Installation{
 				{Code: "OVMF_CODE.CSM.fd", Vars: "OVMF_VARS.CSM.fd"},
 				{Code: "OVMF_CODE.csm.fd", Vars: "OVMF_VARS.fd"},
 			},
+			SEV: {
+				{Code: "OVMF.amdsev.fd"},
+			},
 		},
 	}, {
 		Path: "/usr/share/qemu",
@@ -91,6 +104,7 @@ var architectureInstallations = map[int][]Installation{
 		Usage: map[FirmwareUsage][]FirmwarePair{
 			CSM: {
 				{Code: "bios.bin", Vars: "bios.bin"},
+				{Code: "bios-256k.bin", Vars: "bios-256k.bin"},
 			},
 		},
 	}, {
@@ -148,6 +162,23 @@ var architectureInstallations = map[int][]Installation{
 			},
 		},
 	}},
+	osarch.ARCH_64BIT_LOONGARCH: {{
+		Path: "/usr/share/qemu-efi-loongarch64",
+		Usage: map[FirmwareUsage][]FirmwarePair{
+			GENERIC: {
+				{Code: "QEMU_EFI.fd", Vars: "QEMU_VARS.fd"},
+				{Code: "QEMU_EFI.fd", Vars: "qemu.nvram"},
+			},
+		},
+	}, {
+		Path: "/usr/share/edk2/loongarch64",
+		Usage: map[FirmwareUsage][]FirmwarePair{
+			GENERIC: {
+				{Code: "QEMU_EFI.fd", Vars: "QEMU_VARS.fd"},
+				{Code: "QEMU_EFI.fd", Vars: "qemu.nvram"},
+			},
+		},
+	}},
 }
 
 // GetArchitectureInstallations returns an array of installations for a specific host architecture.
@@ -202,9 +233,17 @@ func GetArchitectureFirmwarePairsForUsage(hostArch int, usage FirmwareUsage) ([]
 
 				for _, firmwarePair := range usage {
 					codePath := filepath.Join(searchPath, firmwarePair.Code)
-					varsPath := filepath.Join(searchPath, firmwarePair.Vars)
-					if !util.PathExists(codePath) || !util.PathExists(varsPath) {
+					if !util.PathExists(codePath) {
 						continue
+					}
+
+					// Unified firmware images have no separate vars store.
+					var varsPath string
+					if firmwarePair.Vars != "" {
+						varsPath = filepath.Join(searchPath, firmwarePair.Vars)
+						if !util.PathExists(varsPath) {
+							continue
+						}
 					}
 
 					firmwares = append(firmwares, FirmwarePair{

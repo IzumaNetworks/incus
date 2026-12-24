@@ -1,4 +1,7 @@
 test_snapshots() {
+    # shellcheck disable=2153
+    [ "${INCUS_BACKEND}" = "linstor" ] && echo "==> SKIP: Linstor can't currently handle copies with snapshots" && return
+
     snapshots
 
     if [ "$(storage_backend "$INCUS_DIR")" = "lvm" ]; then
@@ -97,6 +100,7 @@ snapshots() {
 }
 
 test_snap_restore() {
+    [ "${INCUS_BACKEND}" = "linstor" ] && echo "==> SKIP: Linstor can't currently handle copies with snapshots" && return
     snap_restore
 
     if [ "$(storage_backend "$INCUS_DIR")" = "lvm" ]; then
@@ -230,6 +234,7 @@ snap_restore() {
     else
         initialUUID=$(incus config get bar volatile.uuid)
         initialGenerationID=$(incus config get bar volatile.uuid.generation)
+        incus config set bar migration.stateful=true
         incus start bar
         incus snapshot create bar snap2 --stateful
         restore_and_compare_fs snap2
@@ -299,6 +304,25 @@ snap_restore() {
     incus snapshot create a-b c-d
     incus snapshot restore a-b c-d
     incus delete -f a-b
+
+    # Isolated containers in restricted projects, snapshots keep the instance's idmap.
+    incus project create restricted-snap -c features.images=false
+    incus project set restricted-snap restricted=true restricted.containers.lowlevel=block restricted.snapshots=allow
+    incus profile device add default root disk path="/" pool="incustest-$(basename "${INCUS_DIR}")" --project restricted-snap
+    incus launch testimage c1 --project restricted-snap -c security.idmap.isolated=true
+    incus snapshot create c1 snap0 --project restricted-snap
+    incus snapshot create c1 snap1 --project restricted-snap
+    base="$(incus config get c1 volatile.idmap.base --project restricted-snap)"
+    [ -n "${base}" ]
+    [ "$(incus query "/1.0/instances/c1/snapshots/snap0?project=restricted-snap" | jq -r '.config["volatile.idmap.base"]')" = "${base}" ]
+    [ "$(incus query "/1.0/instances/c1/snapshots/snap1?project=restricted-snap" | jq -r '.config["volatile.idmap.base"]')" = "${base}" ]
+    incus stop -f c1 --project restricted-snap
+    incus snapshot restore c1 snap1 --diskonly --project restricted-snap
+    incus snapshot restore c1 snap1 --project restricted-snap
+    [ "$(incus config get c1 volatile.idmap.base --project restricted-snap)" = "${base}" ]
+    incus start c1 --project restricted-snap
+    incus delete -f c1 --project restricted-snap
+    incus project delete restricted-snap
 }
 
 restore_and_compare_fs() {
@@ -315,6 +339,9 @@ restore_and_compare_fs() {
 }
 
 test_snap_expiry() {
+    # shellcheck disable=2153
+    [ "${INCUS_BACKEND}" = "linstor" ] && echo "==> SKIP: Linstor can't currently handle copies with snapshots" && return
+
     # shellcheck disable=2039,3043
     local incus_backend
     incus_backend=$(storage_backend "$INCUS_DIR")
@@ -341,6 +368,9 @@ test_snap_expiry() {
 }
 
 test_snap_schedule() {
+    # shellcheck disable=2153
+    [ "${INCUS_BACKEND}" = "linstor" ] && echo "==> SKIP: Linstor can't currently handle copies with snapshots" && return
+
     # shellcheck disable=2039,3043
     local incus_backend
     incus_backend=$(storage_backend "$INCUS_DIR")
@@ -389,8 +419,8 @@ test_snap_volume_db_recovery() {
     ! incus start c1 || false                                                                            # Shouldn't be able to start as backup.yaml generation checks for DB consistency.
     incus admin shutdown
     respawn_incus "${INCUS_DIR}" true
-    incus storage volume snapshot show "${poolName}" container/c1/snap0 | grep "Auto repaired"
-    incus storage volume snapshot show "${poolName}" container/c1/snap1 | grep "Auto repaired"
+    incus storage volume snapshot show "${poolName}" container/c1 snap0 | grep "Auto repaired"
+    incus storage volume snapshot show "${poolName}" container/c1 snap1 | grep "Auto repaired"
     incus start c1
     incus delete -f c1
 }

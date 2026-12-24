@@ -10,17 +10,11 @@ Otherwise, some network functionality (DHCP, DNS and external network access) mi
 You might also see conflicts between the rules defined by your firewall (or another application) and the firewall rules that Incus adds.
 For example, your firewall might erase Incus rules if it is started after the Incus daemon, which might interrupt network connectivity to the instance.
 
-## `xtables` vs. `nftables`
+## `nftables`
 
-There are different userspace commands to add rules to `netfilter`: `xtables` (`iptables` for IPv4 and `ip6tables` for IPv6) and `nftables`.
-
-`xtables` provides an ordered list of rules, which might cause issues if multiple systems add and remove entries from the list.
-`nftables` adds the ability to separate rules into namespaces, which helps to separate rules from different applications.
+Incus uses `nftables` to manage its `netfilter` rules. It places its rules in their own `nftables` namespace to keep them separated from rules added by other applications.
 However, if a packet is blocked in one namespace, it is not possible for another namespace to allow it.
 Therefore, rules in one namespace can still affect rules in another namespace, and firewall applications can still impact Incus network functionality.
-
-If your system supports and uses `nftables`, Incus detects this and switches to `nftables` mode.
-In this mode, Incus adds its rules into the `nftables`, using its own `nftables` namespace.
 
 ## Use Incus' firewall
 
@@ -41,8 +35,8 @@ See the following sections for instructions on how to disable Incus' firewall ru
 
 Run the following commands to prevent Incus from setting firewall rules for a specific network bridge (for example, `incusbr0`):
 
-    incus network set <network_bridge> ipv6.firewall false
-    incus network set <network_bridge> ipv4.firewall false
+    incus network set <network_bridge> ipv6.firewall=false
+    incus network set <network_bridge> ipv4.firewall=false
 
 ### `firewalld`: Add the bridge to the trusted zone
 
@@ -128,12 +122,6 @@ Enable IPv4 forwarding
 : If uninstalling or reconfiguring Docker is not an option, enabling IPv4 forwarding before the Docker service starts will prevent Docker from modifying the global FORWARD policy.
   Incus bridge networks enable this setting normally.
   However, if Incus starts after Docker, then Docker will already have modified the global FORWARD policy.
-
-  ```{warning}
-  Enabling IPv4 forwarding can cause your Docker container ports to be reachable from any machine on your local network.
-  Depending on your environment, this might be undesirable.
-  See [local network container access issue](https://github.com/moby/moby/issues/14041) for more information.
-  ```
 
   To enable IPv4 forwarding before Docker starts, ensure that the following `sysctl` setting is enabled:
 

@@ -70,6 +70,24 @@ message btrfsFeatures {
 	optional bool       	header_subvolume_uuids = 3;
 }
 
+message blockFeatures {
+	optional bool		compress = 1;
+}
+
+message DependentVolume {
+	required string			name		= 1;
+	required string			pool		= 2;
+	required string			contentType	= 3;
+	required MigrationFSType	fs		= 4;
+	optional rsyncFeatures		rsyncFeatures	= 5;
+	optional zfsFeatures		zfsFeatures	= 6;
+	optional btrfsFeatures		btrfsFeatures	= 7;
+	optional int64			volumeSize	= 8;
+	repeated Snapshot               snapshots	= 9;
+	optional string			deviceName	= 10;
+	optional blockFeatures		blockFeatures	= 11;
+}
+
 message MigrationHeader {
 	required MigrationFSType		fs			= 1;
 	optional CRIUType			criu			= 2;
@@ -83,6 +101,11 @@ message MigrationHeader {
 	optional int64				volumeSize		= 11;
 	optional btrfsFeatures			btrfsFeatures 		= 12;
 	optional uint32				indexHeaderVersion	= 13;
+	repeated DependentVolume		dependentVolumes        = 14;
+	optional blockFeatures			blockFeatures		= 15;
+	optional uint32				multifdChannels		= 16;
+	optional bool				dirtyBitmaps		= 17;
+	optional string				uuid			= 18;
 }
 
 message MigrationControl {

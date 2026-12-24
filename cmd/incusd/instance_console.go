@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"slices"
@@ -15,32 +14,36 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	liblxc "github.com/lxc/go-lxc"
 	"golang.org/x/sys/unix"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/jmap"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/ws"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 type consoleWs struct {
 	// instance currently worked on
 	instance instance.Instance
+
+	// daemon state (used to emit lifecycle events)
+	state *state.State
 
 	// websocket connections to bridge pty fds to
 	conns map[int]*websocket.Conn
@@ -57,6 +60,9 @@ type consoleWs struct {
 	// channel to wait until the control socket is connected
 	controlConnected chan bool
 
+	// channel closed when the operation is canceled
+	canceled chan struct{}
+
 	// map file descriptors to secret
 	fds map[int]string
 
@@ -69,6 +75,9 @@ type consoleWs struct {
 	// channel type (either console or vga)
 	protocol string
 }
+
+// consoleConnectTimeout is how long to wait for the client to connect its websockets.
+const consoleConnectTimeout = 10 * time.Second
 
 func (s *consoleWs) metadata() any {
 	fds := jmap.Map{}
@@ -117,7 +126,7 @@ func (s *consoleWs) connectConsole(r *http.Request, w http.ResponseWriter) error
 			s.connsLock.Unlock()
 
 			if fd == -1 {
-				s.controlConnected <- true
+				s.notify(s.controlConnected)
 				return nil
 			}
 
@@ -130,7 +139,7 @@ func (s *consoleWs) connectConsole(r *http.Request, w http.ResponseWriter) error
 			}
 			s.connsLock.Unlock()
 
-			s.allConnected <- true
+			s.notify(s.allConnected)
 			return nil
 		}
 	}
@@ -163,13 +172,19 @@ func (s *consoleWs) connectVGA(r *http.Request, w http.ResponseWriter) error {
 			s.conns[fd] = conn
 			s.connsLock.Unlock()
 
-			s.controlConnected <- true
+			s.notify(s.controlConnected)
+
+			// Emit a single instance-console event per session here. SPICE clients open one
+			// dynamic websocket per channel (display, cursor, inputs, ...) and emitting from the
+			// per-channel path would produce many duplicate events for one user-visible session.
+			s.state.Events.SendLifecycle(s.instance.Project().Name, lifecycle.InstanceConsole.Event(s.instance, logger.Ctx{"type": s.protocol}))
+
 			return nil
 		}
 
 		logger.Debug("VGA dynamic websocket connected")
 
-		console, _, err := s.instance.Console("vga")
+		console, consoleDisconnectCh, err := s.instance.Console("vga")
 		if err != nil {
 			_ = conn.Close()
 			return err
@@ -179,15 +194,16 @@ func (s *consoleWs) connectVGA(r *http.Request, w http.ResponseWriter) error {
 		go func() {
 			l := logger.AddContext(logger.Ctx{"address": conn.RemoteAddr().String()})
 
-			defer l.Debug("Finished mirroring websocket to console")
-
 			l.Debug("Started mirroring websocket")
 			readDone, writeDone := ws.Mirror(conn, console)
 
-			<-readDone
-			l.Debug("Finished mirroring console to websocket")
+			readErr := <-readDone
+			l.Debug("Finished mirroring console to websocket", logger.Ctx{"err": readErr})
 			_ = conn.Close()
-			<-writeDone
+
+			writeErr := <-writeDone
+			l.Debug("Finished mirroring websocket to console", logger.Ctx{"err": writeErr})
+			close(consoleDisconnectCh)
 		}()
 
 		s.connsLock.Lock()
@@ -217,7 +233,20 @@ func (s *consoleWs) do(op *operations.Operation) error {
 
 func (s *consoleWs) doConsole() error {
 	defer logger.Debug("Console websocket finished")
-	<-s.allConnected
+
+	// Once this function ends ensure that any connected websockets are closed.
+	defer s.closeConns()
+
+	// Wait for the client to connect to the console websocket.
+	select {
+	case <-s.allConnected:
+	case <-time.After(consoleConnectTimeout):
+		return errors.New("Timed out waiting for websockets to connect")
+	}
+
+	// Signal the control websocket goroutine to end once the console is done.
+	finishedCh := make(chan struct{})
+	defer close(finishedCh)
 
 	// Get console from instance.
 	console, consoleDisconnectCh, err := s.instance.Console(s.protocol)
@@ -240,8 +269,10 @@ func (s *consoleWs) doConsole() error {
 	// Wait for control socket to connect and then read messages from the remote side in a loop.
 	go func() {
 		defer logger.Debugf("Console control websocket finished")
-		res := <-s.controlConnected
-		if !res {
+
+		select {
+		case <-s.controlConnected:
+		case <-finishedCh:
 			return
 		}
 
@@ -249,6 +280,9 @@ func (s *consoleWs) doConsole() error {
 			s.connsLock.Lock()
 			conn := s.conns[-1]
 			s.connsLock.Unlock()
+
+			// Bound control message size to avoid unbounded reads.
+			conn.SetReadLimit(ws.ControlMessageMaxSize)
 
 			_, r, err := conn.NextReader()
 			if err != nil {
@@ -303,15 +337,16 @@ func (s *consoleWs) doConsole() error {
 		s.connsLock.Unlock()
 
 		l := logger.AddContext(logger.Ctx{"address": conn.RemoteAddr().String()})
-		defer l.Debug("Finished mirroring websocket to console")
 
 		l.Debug("Started mirroring websocket")
 		readDone, writeDone := ws.Mirror(conn, console)
 
-		<-readDone
-		l.Debug("Finished mirroring console to websocket")
+		readErr := <-readDone
+		l.Debug("Finished mirroring console to websocket", logger.Ctx{"err": readErr})
 		_ = conn.Close()
-		<-writeDone
+
+		writeErr := <-writeDone
+		l.Debug("Finished mirroring websocket to console", logger.Ctx{"err": writeErr})
 		close(mirrorDoneCh)
 	}()
 
@@ -321,18 +356,9 @@ func (s *consoleWs) doConsole() error {
 		close(consoleDisconnectCh)
 	case <-consoleDoneCh:
 		close(consoleDisconnectCh)
+	case <-s.canceled:
+		close(consoleDisconnectCh)
 	}
-
-	// Get the console and control websockets.
-	s.connsLock.Lock()
-	consoleConn := s.conns[0]
-	ctrlConn := s.conns[-1]
-	s.connsLock.Unlock()
-
-	defer func() {
-		_ = consoleConn.Close()
-		_ = ctrlConn.Close()
-	}()
 
 	// Write a reset escape sequence to the console to cancel any ongoing reads to the handle
 	// and then close it. This ordering is important, close the console before closing the
@@ -344,74 +370,69 @@ func (s *consoleWs) doConsole() error {
 		return err
 	}
 
-	// Indicate to the control socket go routine to end if not already.
-	close(s.controlConnected)
 	return nil
 }
 
 func (s *consoleWs) doVGA() error {
 	defer logger.Debug("VGA websocket finished")
 
-	consoleDoneCh := make(chan struct{})
+	// Once this function ends ensure that any connected websockets are closed.
+	defer s.closeConns()
 
 	// The control socket is used to terminate the operation.
-	go func() {
-		defer logger.Debugf("VGA control websocket finished")
-		res := <-s.controlConnected
-		if !res {
-			return
-		}
+	select {
+	case <-s.controlConnected:
+	case <-time.After(consoleConnectTimeout):
+		return errors.New("Timed out waiting for control websocket to connect")
+	}
 
-		for {
-			s.connsLock.Lock()
-			conn := s.conns[-1]
-			s.connsLock.Unlock()
-
-			_, _, err := conn.NextReader()
-			if err != nil {
-				logger.Debugf("Got error getting next reader: %v", err)
-				close(consoleDoneCh)
-				return
-			}
-		}
-	}()
-
-	// Wait until the control channel is done.
-	<-consoleDoneCh
 	s.connsLock.Lock()
 	control := s.conns[-1]
 	s.connsLock.Unlock()
-	err := control.Close()
 
-	// Close all dynamic connections.
+	// Wait until the control channel is done.
+	for {
+		_, _, err := control.NextReader()
+		if err != nil {
+			logger.Debugf("Got error getting next reader: %v", err)
+			break
+		}
+	}
+
+	return nil
+}
+
+// notify signals a connection channel without blocking on duplicate or late connections.
+func (s *consoleWs) notify(ch chan bool) {
+	select {
+	case ch <- true:
+	default:
+	}
+}
+
+// closeConns closes every websocket and dynamic console connection.
+func (s *consoleWs) closeConns() {
+	s.connsLock.Lock()
+	defer s.connsLock.Unlock()
+
+	for _, conn := range s.conns {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+
 	for conn, console := range s.dynamic {
 		_ = conn.Close()
 		_ = console.Close()
 	}
-
-	// Indicate to the control socket go routine to end if not already.
-	close(s.controlConnected)
-
-	return err
 }
 
 // Cancel is responsible for closing websocket connections.
 func (s *consoleWs) cancel(*operations.Operation) error {
-	s.connsLock.Lock()
-	conn := s.conns[-1]
-	s.connsLock.Unlock()
+	close(s.canceled)
 
-	if conn == nil {
-		return nil
-	}
-
-	_ = conn.Close()
-
-	// Close all dynamic connections.
-	for conn, console := range s.dynamic {
-		_ = conn.Close()
-		_ = console.Close()
-	}
+	// The control socket is optional for text consoles.
+	s.closeConns()
 
 	return nil
 }
@@ -430,11 +451,16 @@ func (s *consoleWs) cancel(*operations.Operation) error {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Instance name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: console
 //	    description: Console request
@@ -447,13 +473,17 @@ func (s *consoleWs) cancel(*operations.Operation) error {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -480,8 +510,8 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if client != nil {
-		url := api.NewURL().Path(version.APIVersion, "instances", name, "console").Project(projectName)
-		resp, _, err := client.RawQuery("POST", url.String(), post, "")
+		consoleURL := api.NewURL().Path(version.APIVersion, "instances", name, "console").Project(projectName)
+		resp, _, err := client.RawQuery("POST", consoleURL.String(), post, "")
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -491,7 +521,7 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		return operations.ForwardedOperationResponse(projectName, opAPI)
+		return operations.ForwardedOperationResponse(opAPI)
 	}
 
 	if post.Type == "" {
@@ -567,30 +597,32 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
-	ws := &consoleWs{}
-	ws.fds = map[int]string{}
-	ws.conns = map[int]*websocket.Conn{}
-	ws.conns[-1] = nil
-	ws.conns[0] = nil
-	ws.dynamic = map[*websocket.Conn]*os.File{}
-	for i := -1; i < len(ws.conns)-1; i++ {
-		ws.fds[i], err = internalUtil.RandomHexString(32)
+	consoleWS := &consoleWs{}
+	consoleWS.fds = map[int]string{}
+	consoleWS.conns = map[int]*websocket.Conn{}
+	consoleWS.conns[-1] = nil
+	consoleWS.conns[0] = nil
+	consoleWS.dynamic = map[*websocket.Conn]*os.File{}
+	for i := -1; i < len(consoleWS.conns)-1; i++ {
+		consoleWS.fds[i], err = internalUtil.RandomHexString(32)
 		if err != nil {
 			return response.InternalError(err)
 		}
 	}
 
-	ws.allConnected = make(chan bool, 1)
-	ws.controlConnected = make(chan bool, 1)
-	ws.instance = inst
-	ws.width = post.Width
-	ws.height = post.Height
-	ws.protocol = post.Type
+	consoleWS.allConnected = make(chan bool, 1)
+	consoleWS.controlConnected = make(chan bool, 1)
+	consoleWS.canceled = make(chan struct{})
+	consoleWS.instance = inst
+	consoleWS.state = s
+	consoleWS.width = post.Width
+	consoleWS.height = post.Height
+	consoleWS.protocol = post.Type
 
 	resources := map[string][]api.URL{}
-	resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", ws.instance.Name())}
+	resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", consoleWS.instance.Name())}
 
-	op, err := operations.OperationCreate(s, projectName, operations.OperationClassWebsocket, operationtype.ConsoleShow, resources, ws.metadata(), ws.do, ws.cancel, ws.connect, r)
+	op, err := operations.OperationCreate(s, projectName, operations.OperationClassWebsocket, operationtype.ConsoleShow, resources, consoleWS.metadata(), consoleWS.do, consoleWS.cancel, consoleWS.connect, r)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -609,18 +641,23 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Instance name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: type
 //	    description: Console type
 //	    type: string
 //	    enum: [log, vga]
 //	    default: log
-//	    example: vga
+//	    x-example: vga
 //	responses:
 //	  "200":
 //	     description: |
@@ -641,13 +678,15 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/Forbidden"
 //	  "404":
 //	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
 	projectName := request.ProjectParam(r)
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -698,16 +737,15 @@ func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 
 		// Query the container's console ringbuffer.
 		console := liblxc.ConsoleLogOptions{
-			ClearLog:       false,
-			ReadLog:        true,
-			ReadMax:        0,
-			WriteToLogFile: true,
+			ClearLog: false,
+			ReadLog:  true,
+			ReadMax:  0,
 		}
 
 		// Send a ringbuffer request to the container.
 		logContents, err := c.ConsoleLog(console)
 		if err != nil {
-			errno, isErrno := linux.GetErrno(err)
+			isErrno, errno := linux.GetErrno(err)
 			if !isErrno {
 				return response.SmartError(err)
 			}
@@ -732,7 +770,12 @@ func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 
 		var headers map[string]string
 		if consoleLogType == "vga" {
-			screenshotFile, err := os.CreateTemp(v.Path(), "screenshot-*.png")
+			screenShotPath := fmt.Sprintf("/tmp/incus_screenshot_%d", inst.ID())
+
+			// Delete then create the path with O_EXCL to ensure that we are the creator of the path.
+			// Any attempt at racing with us will cause in a (already exists) failure.
+			_ = os.Remove(screenShotPath)
+			screenshotFile, err := os.OpenFile(screenShotPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
 				return response.SmartError(fmt.Errorf("Couldn't create screenshot file: %w", err))
 			}
@@ -787,11 +830,16 @@ func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Instance name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -801,6 +849,8 @@ func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/Forbidden"
 //	  "404":
 //	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instanceConsoleLogDelete(d *Daemon, r *http.Request) response.Response {
@@ -808,7 +858,7 @@ func instanceConsoleLogDelete(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(errors.New("Clearing the console buffer requires liblxc >= 3.0"))
 	}
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -833,10 +883,10 @@ func instanceConsoleLogDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(errors.New("Instance is not container type"))
 	}
 
-	truncateConsoleLogFile := func(path string) error {
+	truncateConsoleLogFile := func(logPath string) error {
 		// Check that this is a regular file. We don't want to try and unlink
 		// /dev/stderr or /dev/null or something.
-		st, err := os.Stat(path)
+		st, err := os.Stat(logPath)
 		if err != nil {
 			return err
 		}
@@ -845,11 +895,11 @@ func instanceConsoleLogDelete(d *Daemon, r *http.Request) response.Response {
 			return errors.New("The console log is not a regular file")
 		}
 
-		if path == "" {
+		if logPath == "" {
 			return errors.New("Container does not keep a console logfile")
 		}
 
-		return os.Truncate(path, 0)
+		return os.Truncate(logPath, 0)
 	}
 
 	if !inst.IsRunning() {
@@ -867,7 +917,7 @@ func instanceConsoleLogDelete(d *Daemon, r *http.Request) response.Response {
 
 	_, err = c.ConsoleLog(console)
 	if err != nil {
-		errno, isErrno := linux.GetErrno(err)
+		isErrno, errno := linux.GetErrno(err)
 		if !isErrno {
 			return response.SmartError(err)
 		}

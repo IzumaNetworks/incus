@@ -7,27 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"time"
 
-	"github.com/gorilla/mux"
-
-	"github.com/lxc/incus/v6/internal/filter"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/internal/server/task"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/filter"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/internal/server/task"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 var warningsCmd = APIEndpoint{
@@ -78,7 +75,7 @@ func filterWarnings(warnings []api.Warning, clauses *filter.ClauseSet) ([]api.Wa
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: Sync response
@@ -103,11 +100,17 @@ func filterWarnings(warnings []api.Warning, clauses *filter.ClauseSet) ([]api.Wa
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/warnings/39c61a48-cc17-40ae-8248-4f7b4cadedf4",
-//                "/1.0/warnings/951779a5-2820-4d96-b01e-88fe820e5310"
-//              ]
+//            example:
+//              - /1.0/warnings/39c61a48-cc17-40ae-8248-4f7b4cadedf4
+//              - /1.0/warnings/951779a5-2820-4d96-b01e-88fe820e5310
+//    "400":
+//      $ref: "#/responses/BadRequest"
+//    "403":
+//      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -125,7 +128,7 @@ func filterWarnings(warnings []api.Warning, clauses *filter.ClauseSet) ([]api.Wa
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: API endpoints
@@ -150,6 +153,14 @@ func filterWarnings(warnings []api.Warning, clauses *filter.ClauseSet) ([]api.Wa
 //	          description: List of warnings
 //	          items:
 //	            $ref: "#/definitions/Warning"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func warningsGet(d *Daemon, r *http.Request) response.Response {
@@ -211,8 +222,8 @@ func warningsGet(d *Daemon, r *http.Request) response.Response {
 		}
 
 		for _, w := range filters {
-			url := fmt.Sprintf("/%s/warnings/%s", version.APIVersion, w.UUID)
-			resultList = append(resultList, url)
+			warningURL := fmt.Sprintf("/%s/warnings/%s", version.APIVersion, w.UUID)
+			resultList = append(resultList, warningURL)
 		}
 
 		return response.SyncResponse(true, resultList)
@@ -238,6 +249,12 @@ func warningsGet(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: uuid
+//	    description: UUID
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    description: Warning
@@ -259,12 +276,18 @@ func warningsGet(d *Daemon, r *http.Request) response.Response {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Warning"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
 //	  "404":
 //	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func warningGet(d *Daemon, r *http.Request) response.Response {
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -304,6 +327,11 @@ func warningGet(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: uuid
+//	    description: UUID
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: warning
 //	    description: Warning status
@@ -317,6 +345,10 @@ func warningGet(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func warningPatch(d *Daemon, r *http.Request) response.Response {
@@ -335,6 +367,11 @@ func warningPatch(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: uuid
+//	    description: UUID
+//	    type: string
+//	    required: true
 //	  - in: body
 //	    name: warning
 //	    description: Warning status
@@ -348,12 +385,16 @@ func warningPatch(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func warningPut(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -406,15 +447,29 @@ func warningPut(d *Daemon, r *http.Request) response.Response {
 //	---
 //	produces:
 //	  - application/json
+//	parameters:
+//	  - in: path
+//	    name: uuid
+//	    description: UUID
+//	    type: string
+//	    required: true
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func warningDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	id, err := url.PathUnescape(mux.Vars(r)["id"])
+	id, err := pathVar(r, "id")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -512,7 +567,7 @@ func getWarningEntityURL(ctx context.Context, tx *sql.Tx, warning *cluster.Warni
 		return "", errors.New("Unknown entity type")
 	}
 
-	var url string
+	var entityURL string
 	switch warning.EntityTypeCode {
 	case cluster.TypeImage:
 		entities, err := cluster.GetImages(ctx, tx, cluster.ImageFilter{ID: &warning.EntityID})
@@ -525,7 +580,7 @@ func getWarningEntityURL(ctx context.Context, tx *sql.Tx, warning *cluster.Warni
 		}
 
 		apiImage := api.Image{Fingerprint: entities[0].Fingerprint}
-		url = apiImage.URL(version.APIVersion, entities[0].Project).String()
+		entityURL = apiImage.URL(version.APIVersion, entities[0].Project).String()
 	case cluster.TypeProfile:
 		entities, err := cluster.GetProfiles(ctx, tx, cluster.ProfileFilter{ID: &warning.EntityID})
 		if err != nil {
@@ -537,7 +592,7 @@ func getWarningEntityURL(ctx context.Context, tx *sql.Tx, warning *cluster.Warni
 		}
 
 		apiProfile := api.Profile{Name: entities[0].Name}
-		url = apiProfile.URL(version.APIVersion, entities[0].Project).String()
+		entityURL = apiProfile.URL(version.APIVersion, entities[0].Project).String()
 	case cluster.TypeProject:
 		entities, err := cluster.GetProjects(ctx, tx, cluster.ProjectFilter{ID: &warning.EntityID})
 		if err != nil {
@@ -549,7 +604,7 @@ func getWarningEntityURL(ctx context.Context, tx *sql.Tx, warning *cluster.Warni
 		}
 
 		apiProject := api.Project{Name: entities[0].Name}
-		url = apiProject.URL(version.APIVersion).String()
+		entityURL = apiProject.URL(version.APIVersion).String()
 	case cluster.TypeCertificate:
 		entities, err := cluster.GetCertificates(ctx, tx, cluster.CertificateFilter{ID: &warning.EntityID})
 		if err != nil {
@@ -561,7 +616,7 @@ func getWarningEntityURL(ctx context.Context, tx *sql.Tx, warning *cluster.Warni
 		}
 
 		apiCertificate := api.Certificate{Fingerprint: entities[0].Fingerprint}
-		url = apiCertificate.URL(version.APIVersion).String()
+		entityURL = apiCertificate.URL(version.APIVersion).String()
 	case cluster.TypeContainer:
 		fallthrough
 	case cluster.TypeInstance:
@@ -575,8 +630,8 @@ func getWarningEntityURL(ctx context.Context, tx *sql.Tx, warning *cluster.Warni
 		}
 
 		apiInstance := api.Instance{Name: entities[0].Name}
-		url = apiInstance.URL(version.APIVersion, entities[0].Project).String()
+		entityURL = apiInstance.URL(version.APIVersion, entities[0].Project).String()
 	}
 
-	return url, nil
+	return entityURL, nil
 }

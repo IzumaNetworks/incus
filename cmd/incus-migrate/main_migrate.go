@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,14 +18,15 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/archive"
-	"github.com/lxc/incus/v6/shared/ask"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/ask"
+	"github.com/lxc/incus/v7/shared/logger"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Migrator defines the methods required to perform a migration.
@@ -48,50 +51,50 @@ type Migration struct {
 }
 
 func (m *Migration) runMigration(migrationHandler func(path string) error) error {
-	m.mounts = append(m.mounts, m.sourcePath)
-
-	// Get and sort the mounts
-	sort.Strings(m.mounts)
-
-	// Create the mount namespace and ensure we're not moved around
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	// Unshare a new mntns so our mounts don't leak
-	err := unix.Unshare(unix.CLONE_NEWNS)
-	if err != nil {
-		return fmt.Errorf("Failed to unshare mount namespace: %w", err)
-	}
-
-	// Prevent mount propagation back to initial namespace
-	err = unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, "")
-	if err != nil {
-		return fmt.Errorf("Failed to disable mount propagation: %w", err)
-	}
-
 	// Create the temporary directory to be used for the mounts
 	path, err := os.MkdirTemp("", "incus-migrate_mount_")
 	if err != nil {
 		return err
 	}
 
-	// Automatically clean-up the temporary path on exit
-	defer func(path string) {
-		// Unmount the path if it's a mountpoint.
-		_ = unix.Unmount(path, unix.MNT_DETACH)
-		_ = unix.Unmount(filepath.Join(path, "root.img"), unix.MNT_DETACH)
-
-		// Cleanup VM image files.
-		_ = os.Remove(filepath.Join(path, "converted-raw-image.img"))
-		_ = os.Remove(filepath.Join(path, "root.img"))
-
-		// Remove the directory itself.
-		_ = os.Remove(path)
-	}(path)
-
 	var fullPath string
 
 	if m.migrationType == MigrationTypeContainer || m.migrationType == MigrationTypeVolumeFilesystem {
+		m.mounts = append(m.mounts, m.sourcePath)
+
+		// Get and sort the mounts.
+		sort.Strings(m.mounts)
+
+		// Ensure we're not moved around.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		// Unshare a new mntns so our mounts don't leak.
+		err := unix.Unshare(unix.CLONE_NEWNS)
+		if err != nil {
+			return fmt.Errorf("Failed to unshare mount namespace: %w", err)
+		}
+
+		// Prevent mount propagation back to initial namespace
+		err = unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, "")
+		if err != nil {
+			return fmt.Errorf("Failed to disable mount propagation: %w", err)
+		}
+
+		// Automatically clean-up the temporary path on exit
+		defer func(path string) {
+			// Unmount the path if it's a mountpoint.
+			_ = unix.Unmount(path, unix.MNT_DETACH)
+			_ = unix.Unmount(filepath.Join(path, "root.img"), unix.MNT_DETACH)
+
+			// Cleanup VM image files.
+			_ = os.Remove(filepath.Join(path, "converted-raw-image.img"))
+			_ = os.Remove(filepath.Join(path, "root.img"))
+
+			// Remove the directory itself.
+			_ = os.Remove(path)
+		}(path)
+
 		// Create the rootfs directory
 		fullPath = fmt.Sprintf("%s/rootfs", path)
 
@@ -149,25 +152,12 @@ func (m *Migration) runMigration(migrationHandler func(path string) error) error
 			m.sourcePath = destImg
 		}
 
+		err = os.Symlink(m.sourcePath, filepath.Join(path, "root.img"))
+		if err != nil {
+			return err
+		}
+
 		fullPath = path
-		target := filepath.Join(path, "root.img")
-
-		err = os.WriteFile(target, nil, 0o644)
-		if err != nil {
-			return fmt.Errorf("Failed to create %q: %w", target, err)
-		}
-
-		// Mount the path
-		err = unix.Mount(m.sourcePath, target, "none", unix.MS_BIND, "")
-		if err != nil {
-			return fmt.Errorf("Failed to mount %s: %w", m.sourcePath, err)
-		}
-
-		// Make it read-only
-		err = unix.Mount("", target, "none", unix.MS_BIND|unix.MS_RDONLY|unix.MS_REMOUNT, "")
-		if err != nil {
-			return fmt.Errorf("Failed to make %s read-only: %w", m.sourcePath, err)
-		}
 	}
 
 	return migrationHandler(fullPath)
@@ -224,15 +214,22 @@ func (m *Migration) askTarget() error {
 	return nil
 }
 
-func (m *Migration) askSourcePath(question string) error {
-	var err error
+func (m *Migration) askPath(question string) (string, error) {
+	isURL := false
+	path, err := m.asker.AskString(question, "", func(s string) error {
+		// Allow URLs.
+		u, err := url.Parse(s)
+		if err == nil && u.Scheme != "" && u.Host != "" {
+			isURL = true
+			return nil
+		}
 
-	m.sourcePath, err = m.asker.AskString(question, "", func(s string) error {
+		// Check if a valid path.
 		if !util.PathExists(s) {
 			return errors.New("Path does not exist")
 		}
 
-		_, err := os.Stat(s)
+		_, err = os.Stat(s)
 		if err != nil {
 			return err
 		}
@@ -240,10 +237,40 @@ func (m *Migration) askSourcePath(question string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	return nil
+	// If a URL, download it.
+	if isURL {
+		// Create a temporary file.
+		f, err := os.CreateTemp("", "")
+		if err != nil {
+			return "", err
+		}
+
+		defer logger.WarnOnError(f.Close, "Failed to close file")
+
+		// Download the target.
+		resp, err := http.Get(path)
+		if err != nil {
+			return "", err
+		}
+
+		defer logger.WarnOnError(resp.Body.Close, "Failed to close response body")
+
+		fmt.Printf("Downloading %q\n", path)
+
+		_, err = util.SafeCopy(f, resp.Body)
+		if err != nil {
+			_ = os.Remove(f.Name())
+
+			return "", err
+		}
+
+		path = f.Name()
+	}
+
+	return path, nil
 }
 
 func (m *Migration) askProject(question string) error {
@@ -275,18 +302,21 @@ type cmdMigrate struct {
 func (c *cmdMigrate) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "incus-migrate"
-	cmd.Short = "Physical to instance migration tool"
+	cmd.Short = "Instance and volume import tool"
 	cmd.Long = `Description:
-  Physical to instance migration tool
+  Instance and volume import tool
 
-  This tool lets you turn any Linux filesystem (including your current one)
-  into an instance on a remote host.
+  This tool lets you create a container, a virtual machine or a custom
+  storage volume on a local or remote Incus server from existing data.
 
-  It will setup a clean mount tree made of the root filesystem and any
-  additional mount you list, then transfer this through the migration
-  API to create a new instance from it.
+  Containers are created from a Linux root filesystem (including your
+  current one) and any additional mount you list. Virtual machines are
+  created from a disk, a partition, a disk image or an OVA file. Custom
+  volumes are created from a disk or a filesystem.
 
-  The same set of options as ` + "`incus launch`" + ` are also supported.
+  The tool is interactive. It asks for the target server, what to create
+  and how to configure it, then transfers the data through the migration
+  API.
 `
 	cmd.RunE = c.run
 	cmd.Flags().StringVar(&c.flagRsyncArgs, "rsync-args", "", "Extra arguments to pass to rsync (for file transfers)"+"``")
@@ -451,16 +481,6 @@ func (c *cmdMigrate) askServer() (incus.InstanceServer, string, error) {
 }
 
 func (c *cmdMigrate) run(_ *cobra.Command, _ []string) error {
-	// Quick checks.
-	if os.Geteuid() != 0 {
-		return errors.New("This tool must be run as root")
-	}
-
-	_, err := exec.LookPath("rsync")
-	if err != nil {
-		return errors.New("Unable to find required command \"rsync\"")
-	}
-
 	// Server
 	server, clientFingerprint, err := c.askServer()
 	if err != nil {
@@ -487,7 +507,7 @@ func (c *cmdMigrate) run(_ *cobra.Command, _ []string) error {
 	}()
 
 	if clientFingerprint != "" {
-		defer func() { _ = server.DeleteCertificate(clientFingerprint) }()
+		defer logger.WarnOnError(func() error { return server.DeleteCertificate(clientFingerprint) }, "Failed to delete certificate")
 	}
 
 	// Provide migration type
@@ -506,13 +526,13 @@ Please enter the number of your choice: `, 1, 4, "", nil)
 	var migrator Migrator
 	switch creationType {
 	case 1:
-		migrator = NewInstanceMigration(ctx, server, c.global.asker, c.flagRsyncArgs, MigrationTypeContainer)
+		migrator = newInstanceMigration(ctx, server, c.global.asker, c.flagRsyncArgs, MigrationTypeContainer)
 	case 2:
-		migrator = NewInstanceMigration(ctx, server, c.global.asker, c.flagRsyncArgs, MigrationTypeVM)
+		migrator = newInstanceMigration(ctx, server, c.global.asker, c.flagRsyncArgs, MigrationTypeVM)
 	case 3:
-		migrator = NewOVAMigration(ctx, server, c.global.asker, c.flagRsyncArgs)
+		migrator = newOVAMigration(ctx, server, c.global.asker, c.flagRsyncArgs)
 	case 4:
-		migrator = NewVolumeMigration(ctx, server, c.global.asker, c.flagRsyncArgs)
+		migrator = newVolumeMigration(ctx, server, c.global.asker, c.flagRsyncArgs)
 	}
 
 	err = migrator.gatherInfo()

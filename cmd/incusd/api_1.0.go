@@ -10,27 +10,28 @@ import (
 	"os"
 	"strings"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/auth/oidc"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterConfig "github.com/lxc/incus/v6/internal/server/cluster/config"
-	"github.com/lxc/incus/v6/internal/server/config"
-	"github.com/lxc/incus/v6/internal/server/db"
-	instanceDrivers "github.com/lxc/incus/v6/internal/server/instance/drivers"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/node"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	scriptletLoad "github.com/lxc/incus/v6/internal/server/scriptlet/load"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/revert"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/auth/oidc"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
+	"github.com/lxc/incus/v7/internal/server/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/node"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	scriptletLoad "github.com/lxc/incus/v7/internal/server/scriptlet/load"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/revert"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 var api10Cmd = APIEndpoint{
@@ -54,6 +55,7 @@ var api10 = []APIEndpoint{
 	instanceBackupCmd,
 	instanceBackupExportCmd,
 	instanceBackupsCmd,
+	instanceBitmapsCmd,
 	instanceCmd,
 	instanceConsoleCmd,
 	instanceExecCmd,
@@ -65,6 +67,11 @@ var api10 = []APIEndpoint{
 	instanceMetadataCmd,
 	instanceMetadataTemplatesCmd,
 	instancesCmd,
+	instanceNBDCmd,
+	instanceNVRAMCmd,
+	instanceNVRAMGUIDCmd,
+	instanceNVRAMGUIDVarCmd,
+	instancePortForwardCmd,
 	instanceRebuildCmd,
 	instanceForkCmd,
 	instanceGroupsCmd,
@@ -74,14 +81,12 @@ var api10 = []APIEndpoint{
 	instanceStateCmd,
 	instanceAccessCmd,
 	instanceDebugMemoryCmd,
+	instanceDebugRepairCmd,
 	eventsCmd,
 	imageAliasCmd,
 	imageAliasesCmd,
 	imageCmd,
-	imageExportCmd,
-	imageRefreshCmd,
 	imagesCmd,
-	imageSecretCmd,
 	metadataConfigurationCmd,
 	networkCmd,
 	networkLeasesCmd,
@@ -131,10 +136,15 @@ var api10 = []APIEndpoint{
 	storagePoolVolumeSnapshotTypeCmd,
 	storagePoolVolumesTypeCmd,
 	storagePoolVolumeTypeCmd,
+	storagePoolVolumeTypeBitmapCmd,
+	storagePoolVolumeTypeBitmapsCmd,
+	storagePoolVolumeTypeNBDCmd,
 	storagePoolVolumeTypeSFTPCmd,
+	storagePoolVolumeTypeFileCmd,
 	storagePoolVolumeTypeCustomBackupsCmd,
 	storagePoolVolumeTypeCustomBackupCmd,
 	storagePoolVolumeTypeCustomBackupExportCmd,
+	storagePoolVolumeTypeRebuildCmd,
 	storagePoolVolumeTypeStateCmd,
 	warningsCmd,
 	warningCmd,
@@ -175,6 +185,14 @@ var api10 = []APIEndpoint{
 //            example: 200
 //          metadata:
 //            $ref: "#/definitions/ServerUntrusted"
+//    "400":
+//      $ref: "#/responses/BadRequest"
+//    "403":
+//      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -192,12 +210,12 @@ var api10 = []APIEndpoint{
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    description: Server environment and configuration
@@ -219,6 +237,14 @@ var api10 = []APIEndpoint{
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Server"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func api10Get(d *Daemon, r *http.Request) response.Response {
@@ -239,12 +265,11 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	}
 
 	srv := api.ServerUntrusted{
-		APIExtensions: version.APIExtensions[:d.apiExtensions],
-		APIStatus:     "stable",
-		APIVersion:    version.APIVersion,
-		Public:        false,
-		Auth:          "untrusted",
-		AuthMethods:   authMethods,
+		APIStatus:   "stable",
+		APIVersion:  version.APIVersion,
+		Public:      false,
+		Auth:        "untrusted",
+		AuthMethods: authMethods,
 	}
 
 	// Populate the untrusted config (user.ui.XYZ).
@@ -265,6 +290,9 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	// Add the API extensions to authenticated requests.
+	srv.APIExtensions = version.APIExtensions[:d.apiExtensions]
 
 	// If a target was specified, forward the request to the relevant node.
 	resp := forwardedResponseIfTargetIsRemote(s, r)
@@ -339,15 +367,7 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 		Firewall:               s.Firewall.String(),
 	}
 
-	env.KernelFeatures = map[string]string{
-		"netnsid_getifaddrs":        fmt.Sprintf("%v", s.OS.NetnsGetifaddrs),
-		"uevent_injection":          fmt.Sprintf("%v", s.OS.UeventInjection),
-		"unpriv_binfmt":             fmt.Sprintf("%v", s.OS.UnprivBinfmt),
-		"unpriv_fscaps":             fmt.Sprintf("%v", s.OS.VFS3Fscaps),
-		"seccomp_listener":          fmt.Sprintf("%v", s.OS.SeccompListener),
-		"seccomp_listener_continue": fmt.Sprintf("%v", s.OS.SeccompListenerContinue),
-		"idmapped_mounts":           fmt.Sprintf("%v", s.OS.IdmappedMounts),
-	}
+	env.KernelFeatures = map[string]string{}
 
 	drivers := instanceDrivers.DriverStatuses()
 	for _, driverName := range instanceDrivers.DriverNames() {
@@ -380,7 +400,7 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	}
 
 	supportedStorageDrivers, usedStorageDrivers := readStoragePoolDriversCache()
-	for driver, version := range usedStorageDrivers {
+	for driver, ver := range usedStorageDrivers {
 		if env.Storage != "" {
 			env.Storage = env.Storage + " | " + driver
 		} else {
@@ -389,9 +409,9 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 
 		// Get the version of the storage drivers in use.
 		if env.StorageVersion != "" {
-			env.StorageVersion = env.StorageVersion + " | " + version
+			env.StorageVersion = env.StorageVersion + " | " + ver
 		} else {
-			env.StorageVersion = version
+			env.StorageVersion = ver
 		}
 	}
 
@@ -404,13 +424,32 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	fullSrv.AuthUserMethod = requestor.Protocol
 
 	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanViewSensitive)
-	if err == nil {
-		fullSrv.Config = fullSrvConfig
-	} else if !api.StatusErrorCheck(err, http.StatusForbidden) {
+	if err != nil {
+		if !api.StatusErrorCheck(err, http.StatusForbidden) {
+			return response.SmartError(err)
+		}
+
+		return response.SyncResponseETag(true, fullSrv, nil)
+	}
+
+	// Only those allowed to change the config get to see the credentials in it.
+	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanEdit)
+	if err != nil {
+		if !api.StatusErrorCheck(err, http.StatusForbidden) {
+			return response.SmartError(err)
+		}
+
+		daemonConfigHideSecrets(fullSrvConfig)
+	}
+
+	fullSrv.Config = fullSrvConfig
+
+	etag, err := daemonConfigETag(s, r)
+	if err != nil {
 		return response.SmartError(err)
 	}
 
-	return response.SyncResponseETag(true, fullSrv, fullSrv.Config)
+	return response.SyncResponseETag(true, fullSrv, etag)
 }
 
 // swagger:operation PUT /1.0 server server_put
@@ -429,7 +468,7 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: server
 //	    description: Server configuration
@@ -443,6 +482,10 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -472,10 +515,10 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 		changed := util.CloneMap(req.Config)
 
 		// Get the current (updated) config.
-		var config *clusterConfig.Config
+		var clusterConf *clusterConfig.Config
 		err := s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 			var err error
-			config, err = clusterConfig.Load(ctx, tx)
+			clusterConf, err = clusterConfig.Load(ctx, tx)
 			return err
 		})
 		if err != nil {
@@ -484,11 +527,11 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 
 		// Update the daemon config.
 		d.globalConfigMu.Lock()
-		d.globalConfig = config
+		d.globalConfig = clusterConf
 		d.globalConfigMu.Unlock()
 
 		// Run any update triggers.
-		err = doApi10UpdateTriggers(d, nil, changed, s.LocalConfig, config)
+		err = doAPI10UpdateTriggers(d, nil, changed, s.LocalConfig, clusterConf)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -496,7 +539,7 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 		return response.EmptySyncResponse
 	}
 
-	render, err := daemonConfigRender(s)
+	render, err := daemonConfigETag(s, r)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -506,7 +549,7 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 		return response.PreconditionFailed(err)
 	}
 
-	return doApi10Update(d, r, req, false)
+	return doAPI10Update(d, r, req, false)
 }
 
 // swagger:operation PATCH /1.0 server server_patch
@@ -525,7 +568,7 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: server
 //	    description: Server configuration
@@ -539,6 +582,10 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -555,7 +602,7 @@ func api10Patch(d *Daemon, r *http.Request) response.Response {
 	// Don't apply changes to settings until daemon is fully started.
 	<-d.waitReady.Done()
 
-	render, err := daemonConfigRender(s)
+	render, err := daemonConfigETag(s, r)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -575,10 +622,10 @@ func api10Patch(d *Daemon, r *http.Request) response.Response {
 		return response.EmptySyncResponse
 	}
 
-	return doApi10Update(d, r, req, true)
+	return doAPI10Update(d, r, req, true)
 }
 
-func doApi10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) response.Response {
+func doAPI10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) response.Response {
 	s := d.State()
 
 	// First deal with config specific to the local daemon
@@ -627,16 +674,23 @@ func doApi10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 
 		// Validate the storage volumes
 		if nodeValues["storage.backups_volume"] != "" && nodeValues["storage.backups_volume"] != newNodeConfig.StorageBackupsVolume() {
-			err := daemonStorageValidate(s, nodeValues["storage.backups_volume"])
+			err := daemonStorageValidate(s, "backups", nodeValues["storage.backups_volume"])
 			if err != nil {
 				return fmt.Errorf("Failed validation of %q: %w", "storage.backups_volume", err)
 			}
 		}
 
 		if nodeValues["storage.images_volume"] != "" && nodeValues["storage.images_volume"] != newNodeConfig.StorageImagesVolume() {
-			err := daemonStorageValidate(s, nodeValues["storage.images_volume"])
+			err := daemonStorageValidate(s, "images", nodeValues["storage.images_volume"])
 			if err != nil {
 				return fmt.Errorf("Failed validation of %q: %w", "storage.images_volume", err)
+			}
+		}
+
+		if nodeValues["storage.logs_volume"] != "" && nodeValues["storage.logs_volume"] != newNodeConfig.StorageLogsVolume() {
+			err := daemonStorageValidate(s, "logs", nodeValues["storage.logs_volume"])
+			if err != nil {
+				return fmt.Errorf("Failed validation of %q: %w", "storage.logs_volume", err)
 			}
 		}
 
@@ -785,12 +839,21 @@ func doApi10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 
 	// Update the daemon config.
 	d.globalConfigMu.Lock()
+	oldGlobalConfig := d.globalConfig
+	oldLocalConfig := d.localConfig
 	d.globalConfig = newClusterConfig
 	d.localConfig = newNodeConfig
 	d.globalConfigMu.Unlock()
 
+	reverter.Add(func() {
+		d.globalConfigMu.Lock()
+		d.globalConfig = oldGlobalConfig
+		d.localConfig = oldLocalConfig
+		d.globalConfigMu.Unlock()
+	})
+
 	// Run any update triggers.
-	err = doApi10UpdateTriggers(d, nodeChanged, clusterChanged, newNodeConfig, newClusterConfig)
+	err = doAPI10UpdateTriggers(d, nodeChanged, clusterChanged, newNodeConfig, newClusterConfig)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -802,14 +865,16 @@ func doApi10Update(d *Daemon, r *http.Request, req api.ServerPut, patch bool) re
 	return response.EmptySyncResponse
 }
 
-func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]string, nodeConfig *node.Config, clusterConfig *clusterConfig.Config) error {
+func doAPI10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]string, nodeConfig *node.Config, clusterConf *clusterConfig.Config) error {
 	s := d.State()
 
 	acmeChanged := false
 	bgpChanged := false
 	dnsChanged := false
 	oidcChanged := false
-	openFGAChanged := false
+	authorizationChanged := false
+	openfgaChanged := false
+	authorizationScriptletChanged := false
 	ovnChanged := false
 	linstorChanged := false
 	ovsChanged := false
@@ -828,7 +893,7 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 			}
 
 		case "cluster.offline_threshold":
-			d.gateway.HeartbeatOfflineThreshold = clusterConfig.OfflineThreshold()
+			d.gateway.SetHeartbeatOfflineThreshold(clusterConf.OfflineThreshold())
 			d.taskClusterHeartbeat.Reset()
 
 		case "core.bgp_asn":
@@ -837,8 +902,11 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		case "core.https_trusted_proxy":
 			s.Endpoints.NetworkUpdateTrustedProxy(clusterChanged[key])
 
+		case "core.https_allowed_websocket_origin":
+			ws.SetTrustedOrigins(clusterConf.HTTPSAllowedWebsocketOrigin())
+
 		case "core.proxy_http", "core.proxy_https", "core.proxy_ignore_hosts":
-			daemonConfigSetProxy(d, clusterConfig)
+			daemonConfigSetProxy(d, clusterConf)
 
 		case "images.auto_update_interval", "images.remote_cache_expiry":
 			if !s.OS.MockMode {
@@ -852,11 +920,22 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		case "network.ovn.northbound_connection", "network.ovn.ca_cert", "network.ovn.client_cert", "network.ovn.client_key":
 			ovnChanged = true
 
-		case "oidc.issuer", "oidc.client.id", "oidc.audience", "oidc.claim":
+		case "oidc.issuer", "oidc.client.id", "oidc.audience", "oidc.claim", "oidc.scopes":
 			oidcChanged = true
 
-		case "openfga.api.url", "openfga.api.token", "openfga.store.id":
-			openFGAChanged = true
+		case "authorization.openfga.api.url", "authorization.openfga.api.token", "authorization.openfga.store.id", "authorization.openfga.tls.identifier":
+			authorizationChanged = true
+			openfgaChanged = true
+
+		case "authorization.scriptlet":
+			authorizationChanged = true
+			authorizationScriptletChanged = true
+
+		case "authorization.client.default", "authorization.client.unix", "authorization.client.tls", "authorization.client.tls-restricted", "authorization.client.oidc":
+			authorizationChanged = true
+
+		case "core.trust_ca_certificates":
+			authorizationChanged = true
 
 		case "storage.linstor.controller_connection", "storage.linstor.ca_cert", "storage.linstor.client_cert", "storage.linstor.client_key":
 			linstorChanged = true
@@ -901,7 +980,16 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 			return err
 		}
 
-		s.Endpoints.NetworkUpdateTrustedProxy(clusterConfig.HTTPSTrustedProxy())
+		// Re-establish the cluster listener in case it was sharing the network listener.
+		clusterAddress := nodeConfig.ClusterAddress()
+		if clusterAddress != "" {
+			err := s.Endpoints.ClusterUpdateAddress(clusterAddress)
+			if err != nil {
+				return err
+			}
+		}
+
+		s.Endpoints.NetworkUpdateTrustedProxy(clusterConf.HTTPSTrustedProxy())
 	}
 
 	value, ok = nodeChanged["cluster.https_address"]
@@ -911,7 +999,7 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 			return err
 		}
 
-		s.Endpoints.NetworkUpdateTrustedProxy(clusterConfig.HTTPSTrustedProxy())
+		s.Endpoints.NetworkUpdateTrustedProxy(clusterConf.HTTPSTrustedProxy())
 	}
 
 	value, ok = nodeChanged["core.debug_address"]
@@ -954,6 +1042,14 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		}
 	}
 
+	value, ok = nodeChanged["storage.logs_volume"]
+	if ok {
+		err := daemonStorageMove(s, "logs", value)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Apply larger changes.
 	if acmeChanged {
 		err := autoRenewCertificate(s.ShutdownCtx, d, true)
@@ -964,7 +1060,7 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 
 	if bgpChanged {
 		address := nodeConfig.BGPAddress()
-		asn := clusterConfig.BGPASN()
+		asn := clusterConf.BGPASN()
 		routerid := nodeConfig.BGPRouterID()
 
 		err := s.BGP.Configure(address, uint32(asn), net.ParseIP(routerid))
@@ -989,7 +1085,7 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		}
 	}
 	if oidcChanged {
-		oidcIssuer, oidcClientID, oidcScope, oidcAudience, oidcClaim := clusterConfig.OIDCServer()
+		oidcIssuer, oidcClientID, oidcScope, oidcAudience, oidcClaim := clusterConf.OIDCServer()
 
 		if oidcIssuer == "" || oidcClientID == "" {
 			d.oidcVerifier = nil
@@ -1002,9 +1098,18 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		}
 	}
 
-	if openFGAChanged {
-		openfgaAPIURL, openfgaAPIToken, openfgaStoreID := d.globalConfig.OpenFGA()
-		err := d.setupOpenFGA(openfgaAPIURL, openfgaAPIToken, openfgaStoreID)
+	if authorizationChanged {
+		// Reload only the optional drivers whose config changed.
+		var reload []string
+		if openfgaChanged {
+			reload = append(reload, auth.DriverOpenFGA)
+		}
+
+		if authorizationScriptletChanged {
+			reload = append(reload, auth.DriverScriptlet)
+		}
+
+		err := d.setupAuthorization(reload...)
 		if err != nil {
 			return err
 		}
@@ -1013,7 +1118,20 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 	if ovnChanged {
 		err := d.setupOVN()
 		if err != nil {
-			return err
+			// Ignore the failure when the OVN connection is being unset and no OVN network exists.
+			value, ok := clusterChanged["network.ovn.northbound_connection"]
+			if !ok || value != "" {
+				return err
+			}
+
+			hasOVN, dbErr := d.hasOVNNetworks()
+			if dbErr != nil {
+				return dbErr
+			}
+
+			if hasOVN {
+				return err
+			}
 		}
 	}
 
@@ -1044,15 +1162,6 @@ func doApi10UpdateTriggers(d *Daemon, nodeChanged, clusterChanged map[string]str
 		err := scriptletLoad.InstancePlacementSet(value)
 		if err != nil {
 			return fmt.Errorf("Failed saving instance placement scriptlet: %w", err)
-		}
-	}
-
-	// Setup the authorization scriptlet.
-	value, ok = clusterChanged["authorization.scriptlet"]
-	if ok {
-		err := d.setupAuthorizationScriptlet(value)
-		if err != nil {
-			return err
 		}
 	}
 

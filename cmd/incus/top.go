@@ -14,95 +14,47 @@ import (
 
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/units"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/units"
 )
-
-type topColumn struct {
-	Name string
-	Data func(displayData) string
-}
 
 type cmdTop struct {
 	global  *cmdGlobal
 	targets []string
+	lister  *listable[displayData]
 
 	flagAllProjects bool
-	flagColumns     string
-	flagFormat      string
 	flagRefresh     int
 }
 
-// Command is a method of the cmdTop structure that returns a new cobra Command for displaying resource usage per instance.
-func (c *cmdTop) Command() *cobra.Command {
+var cmdTopUsage = u.Usage{u.RemoteColonOpt}
+
+func (c *cmdTop) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("top", i18n.G("[<remote>:]"))
+	cmd.Use = cli.U("top", cmdTopUsage...)
 	cmd.Short = i18n.G("Display resource usage info per instance")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Displays CPU usage, memory usage, and disk usage per instance
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Displays CPU usage, memory usage, and disk usage per instance"))
 
-Default column layout: numD
+	c.lister.init(cmd, "numD", map[rune]listColumn[displayData]{
+		'e': {i18n.G("PROJECT"), i18n.G("Project"), c.projectColumnData},
+		'n': {i18n.G("NAME"), i18n.G("Name"), c.instanceNameColumnData},
+		'u': {i18n.G("CPU USAGE"), i18n.G("CPU usage (in seconds)"), c.cpuUsageColumnData},
+		'm': {i18n.G("MEM USAGE"), i18n.G("Memory usage"), c.memoryUsageColumnData},
+		'D': {i18n.G("DISK USAGE"), i18n.G("Disk usage"), c.diskUsageColumnData},
+	}, projectToggle)
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or compact
-format.
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAllProjects, "all-projects", i18n.G("Display instances from all projects"))
+	cli.AddIntFlag(cmd.Flags(), &c.flagRefresh, "refresh", i18n.G("Configure the refresh delay in seconds"), 10)
 
-Column arguments are pre-defined shorthand chars (see below).
-Commas between consecutive shorthand chars are optional.
+	// This subcommand only supports a subset of out usual formats.
+	cmd.Flags().Lookup("format").Usage = i18n.G(`Format (table|compact), use suffix ",noheader" to disable headers, e.g. compact,header`)
 
-Column shorthand chars:
-  D - disk usage
-  e - Project name
-  m - Memory usage
-  n - Instance name
-  u - CPU usage (in seconds)`))
-
-	cmd.Flags().BoolVar(&c.flagAllProjects, "all-projects", false, i18n.G("Display instances from all projects"))
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultTopColumns, i18n.G("Columns")+"``")
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G("Format (table|compact)")+"``")
-	cmd.Flags().IntVar(&c.flagRefresh, "refresh", 10, i18n.G("Configure the refresh delay in seconds")+"``")
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 	return cmd
-}
-
-const (
-	defaultTopColumns            = "numD"
-	defaultTopColumnsAllProjects = "enumD"
-)
-
-func (c *cmdTop) parseColumns() ([]topColumn, error) {
-	columnsShorthandMap := map[rune]topColumn{
-		'e': {i18n.G("PROJECT"), c.projectColumnData},
-		'n': {i18n.G("INSTANCE NAME"), c.instanceNameColumnData},
-		'u': {i18n.G("CPU TIME(s)"), c.cpuUsageColumnData},
-		'm': {i18n.G("MEMORY"), c.memoryUsageColumnData},
-		'D': {i18n.G("DISK"), c.diskUsageColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-
-	columns := []topColumn{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdTop) projectColumnData(dd displayData) string {
@@ -114,7 +66,7 @@ func (c *cmdTop) instanceNameColumnData(dd displayData) string {
 }
 
 func (c *cmdTop) cpuUsageColumnData(dd displayData) string {
-	return fmt.Sprintf("%.2f", dd.cpuUsage)
+	return fmt.Sprintf("%.2fs", dd.cpuUsage)
 }
 
 func (c *cmdTop) memoryUsageColumnData(dd displayData) string {
@@ -133,40 +85,28 @@ func (c *cmdTop) diskUsageColumnData(dd displayData) string {
 	return ""
 }
 
-// Run is a method of the cmdTop structure. It implements the logic to call `incus top`.
 // This function implements the `top` command. It queries the metrics API at (/1.0/metrics) and renders a list of
 // instances with their CPU, memory and disk usage columns.
-func (c *cmdTop) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	exit, err := c.global.checkArgs(cmd, args, 0, 1)
-	if exit {
-		return err
-	}
-
-	// Add project column if --all-projects flag specified and no -c was passed.
-	if c.flagAllProjects && c.flagColumns == defaultTopColumns {
-		c.flagColumns = defaultTopColumnsAllProjects
-	}
-
-	remoteInput := ""
-	if len(args) > 0 {
-		remoteInput = args[0]
-	}
-
-	remote, _, err := conf.ParseRemote(remoteInput)
+func (c *cmdTop) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdTopUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	d, err := conf.GetInstanceServer(remote)
+	d := parsed[0].RemoteServer
+
+	if c.global.flagProject != "" && c.flagAllProjects {
+		return errors.New(i18n.G("Can't specify --project with --all-projects"))
+	}
+
+	err = c.lister.toggle(projectToggle, c.flagAllProjects)
 	if err != nil {
 		return err
 	}
 
 	// Validate flags.
-	if !slices.Contains([]string{cli.TableFormatCompact, cli.TableFormatTable}, strings.SplitN(c.flagFormat, ",", 2)[0]) {
-		return fmt.Errorf(i18n.G("Invalid format %q"), c.flagFormat)
+	if !slices.Contains([]string{cli.TableFormatCompact, cli.TableFormatTable}, strings.SplitN(c.lister.flagFormat, ",", 2)[0]) {
+		return fmt.Errorf(i18n.G("Invalid format %q"), c.lister.flagFormat)
 	}
 
 	if c.flagRefresh < 10 {
@@ -416,30 +356,13 @@ func (c *cmdTop) updateDisplay(d incus.InstanceServer, refreshInterval time.Dura
 
 	// Perform sort operation
 	sortBySortingType(data, sortingType)
-
-	// Process the columns
-	columns, err := c.parseColumns()
+	header, formatted, err := c.lister.buildTableData(data)
 	if err != nil {
 		return err
 	}
 
-	dataFormatted := [][]string{}
-	for _, d := range data {
-		row := []string{}
-		for _, column := range columns {
-			row = append(row, column.Data(d))
-		}
-
-		dataFormatted = append(dataFormatted, row)
-	}
-
-	headers := []string{}
-	for _, column := range columns {
-		headers = append(headers, column.Name)
-	}
-
 	fmt.Print("\033[H\033[2J") // Clear the terminal on each tick
-	err = cli.RenderTable(os.Stdout, c.flagFormat, headers, dataFormatted, nil)
+	err = cli.RenderTable(os.Stdout, c.lister.flagFormat, header, formatted, nil)
 	if err != nil {
 		return err
 	}
@@ -571,7 +494,7 @@ func parseMetricsFromString(input string) (*metricSet, map[string][]string, erro
 
 func parseLabels(input string) map[string]string {
 	labels := make(map[string]string)
-	for _, pair := range strings.Split(input, ",") {
+	for pair := range strings.SplitSeq(input, ",") {
 		kv := strings.Split(pair, "=")
 		if len(kv) != 2 {
 			continue

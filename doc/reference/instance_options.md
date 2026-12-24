@@ -94,7 +94,17 @@ See {ref}`instance-options-limits-kernel` for more information.
 Incus supports both increasing and decreasing the memory allocation of virtual machines.
 
 Increasing the memory is done through memory hot plug, effectively adding virtual memory sticks to the VM.
-There is a limit of 16 virtual slots for this, limiting the number of memory increases that can be done without rebooting the VM.
+There is a limit of 8 virtual slots for this, limiting the number of memory increases that can be done without rebooting the VM.
+
+```{note}
+To avoid high resource usage and compatibility issues with guests, Incus limits memory hotplug to a maximum of 1TiB in clustered environments.
+For virtual machines with `migration.stateful` enabled, that limit is 256GiB when the automatic {ref}`CPU baseline <cluster-cpu>` is used, and memory hotplug is disabled when the cluster group sets a CPU baseline other than `host`.
+On standalone hosts, the default limit matches the total memory amount of the host system.
+Some CPUs further reduce that amount based on how much memory they are able to address (physical / virtual bits).
+With a named CPU model, the `phys-bits` CPU option can be used to specify the number of physical address bits.
+
+Exceeding that limit require the instance be stopped, its `limits.memory` updated and then started back up.
+```
 
 Decreasing memory is not done through hot remove as that has a high risk of causing guest issues.
 Instead the memory balloon device is used, causing memory pressure inside the guest and causing memory to be released.
@@ -146,6 +156,21 @@ When `limits.cpu` is set to a single integer, Incus allocates multiple vCPUs and
 Those vCPUs are not pinned to specific physical cores on the host.
 The number of vCPUs can be updated while the VM is running.
 
+```{note}
+To avoid high resource usage and compatibility issues with guests, Incus limits CPU hotplug to a maximum of 64 cores.
+VMs needing more than 64 CPU cores will need to be shut down to adjust their `limits.cpu` property.
+```
+
+You can also request a specific CPU topology by setting `limits.cpu` to a value of the form `sockets=2,cores=4,threads=2`.
+Any of the three fields may be omitted, in which case it defaults to `1`.
+For example, `sockets=2` results in two vCPUs (two sockets, each with a single core and a single thread), while `cores=4` results in four vCPUs (a single socket with four cores).
+The resulting topology is exposed verbatim to the guest and the vCPUs are not pinned to specific physical cores on the host.
+
+```{note}
+Using the CPU topology syntax is incompatible with CPU hotplugging.
+The virtual machine must be stopped to switch to or away from such a value.
+```
+
 When `limits.cpu` is set to a range or comma-separated list of CPU IDs (as provided by [`incus info --resources`](incus_info.md)), the vCPUs are pinned to those physical cores.
 In this scenario, Incus checks whether the CPU configuration lines up with a realistic hardware topology and if it does, it replicates that topology in the guest.
 When doing CPU pinning, it is not possible to change the configuration while the VM is running.
@@ -184,7 +209,7 @@ When Incus intercepts a `hugetlbfs` `mount` syscall, it mounts the `hugetlbfs` f
 This makes it possible to use huge pages from unprivileged containers.
 However, it is recommended to limit the number of huge pages available to the container through `limits.hugepages.[size]` to stop the container from being able to exhaust the huge pages available to the host.
 
-Limiting huge pages is done through the `hugetlb` cgroup controller, which means that the host system must expose the `hugetlb` controller in the legacy or unified cgroup hierarchy for these limits to apply.
+Limiting huge pages is done through the `hugetlb` cgroup controller, which means that the host system must expose the `hugetlb` controller for these limits to apply.
 
 (instance-options-limits-kernel)=
 ### Kernel resource limits
@@ -365,7 +390,7 @@ Those devices cannot be overridden through the configuration or the
 command line, but instead additional configuration keys are available to
 run QMP commands directly.
 
-Fixed commands can be provided through the `raw.qemu.early`, `raw.qemu.pre-start` and `raw.qemu.post-start` configuration keys.
+Fixed commands can be provided through the `raw.qemu.qmp.early`, `raw.qemu.qmp.pre-start` and `raw.qemu.qmp.post-start` configuration keys.
 Those take a JSON encoded list of QMP commands to run.
 
 The hooks correspond to:
@@ -384,15 +409,24 @@ This is done through `raw.qemu.scriptlet`. The scriptlet must define the `qemu_h
 
 The following commands are exposed to that scriptlet:
 
-- `log_info` will log an `INFO` message
-- `log_warn` will log a `WARNING` message
-- `log_error` will log an `ERROR` message
-- `run_qmp` will run an arbitrary QMP command (JSON) and return its output
-- `run_command` will run the specified command with an optional list of arguments and return its output
-- `get_qemu_cmdline` will return the list of command-line arguments passed to QEMU
-- `set_qemu_cmdline` will set them
-- `get_qemu_conf` will return the QEMU configuration file as a dictionary
-- `set_qemu_conf` will set it from a dictionary
+- `log_info(*message)` will log an `INFO` message
+- `log_warn(*message)` will log a `WARNING` message
+- `log_error(*message)` will log an `ERROR` message
+- `run_qmp(command)` will run an arbitrary QMP command (JSON) and return its output
+- `run_command(name, **args)` will run the specified command with an optional list of arguments and return its output
+- `get_qemu_cmdline()` will return the list of command-line arguments passed to QEMU
+- `set_qemu_cmdline(args)` will set them
+- `get_qemu_conf()` will return the QEMU configuration file as a dictionary
+- `set_qemu_conf(conf)` will set it from a dictionary
+- `get_nvram_var(guid, name)` will get an NVRAM variable
+- `has_nvram_var(guid, name)` will check whether a variable is present in the NVRAM
+- `set_nvram_var(guid, name, v)` will set an NVRAM variable
+- `unset_nvram_var(guid, name)` will unset an NVRAM variable
+- `get_raw_nvram_var(guid, name)` will get a binary NVRAM variable
+- `set_raw_nvram_var(guid, name, v, attributes=None, timestamp=None)` will set a binary NVRAM variable
+- `list_nvram_vars(guid=None)` will list NVRAM variables
+
+The NVRAM functions are only available with an EDK2 firmware and fail when using a legacy BIOS (`security.csm=true` with SeaBIOS) or a unified firmware image (AMD SEV).
 
 Additionally the following alias commands (internally use `run_command`) are also available to simplify scripts:
 

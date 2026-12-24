@@ -12,29 +12,15 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 var warningCreate = cluster.RegisterStmt(`
 INSERT INTO warnings (node_id, project_id, entity_type_code, entity_id, uuid, type_code, status, first_seen_date, last_seen_date, updated_date, last_message, count)
   VALUES ((SELECT nodes.id FROM nodes WHERE nodes.name = ?), (SELECT projects.id FROM projects WHERE projects.name = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `)
-
-// UpsertWarningLocalNode creates or updates a warning for the local member. Returns error if no local member name.
-func (c *ClusterTx) UpsertWarningLocalNode(ctx context.Context, projectName string, entityTypeCode int, entityID int, typeCode warningtype.Type, message string) error {
-	localName, err := c.GetLocalNodeName(ctx)
-	if err != nil {
-		return fmt.Errorf("Failed getting local member name: %w", err)
-	}
-
-	if localName == "" {
-		return errors.New("Local member name not available")
-	}
-
-	return c.UpsertWarning(ctx, localName, projectName, entityTypeCode, entityID, typeCode, message)
-}
 
 // UpsertWarning creates or updates a warning.
 func (c *ClusterTx) UpsertWarning(ctx context.Context, nodeName string, projectName string, entityTypeCode int, entityID int, typeCode warningtype.Type, message string) error {
@@ -140,6 +126,53 @@ func (c *ClusterTx) UpdateWarningState(UUID string, message string, status warni
 
 	if rowsAffected == 0 {
 		return api.StatusErrorf(http.StatusNotFound, "Warning not found")
+	}
+
+	return nil
+}
+
+// ResolveWarningsByNodeAndProjectAndTypeAndEntity resolves warnings with the given node, project, type code, and entity.
+func (c *ClusterTx) ResolveWarningsByNodeAndProjectAndTypeAndEntity(ctx context.Context, nodeName string, projectName string, typeCode warningtype.Type, entityTypeCode int, entityID int) error {
+	filter := cluster.WarningFilter{
+		TypeCode:       &typeCode,
+		Node:           &nodeName,
+		Project:        &projectName,
+		EntityTypeCode: &entityTypeCode,
+		EntityID:       &entityID,
+	}
+
+	warnings, err := cluster.GetWarnings(ctx, c.Tx(), filter)
+	if err != nil {
+		return err
+	}
+
+	for _, w := range warnings {
+		err = c.UpdateWarningStatus(w.UUID, warningtype.StatusResolved)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ResolveWarningsByNodeAndType resolves warnings with the given node and type code.
+func (c *ClusterTx) ResolveWarningsByNodeAndType(ctx context.Context, nodeName string, typeCode warningtype.Type) error {
+	filter := cluster.WarningFilter{
+		TypeCode: &typeCode,
+		Node:     &nodeName,
+	}
+
+	warnings, err := cluster.GetWarnings(ctx, c.Tx(), filter)
+	if err != nil {
+		return err
+	}
+
+	for _, w := range warnings {
+		err = c.UpdateWarningStatus(w.UUID, warningtype.StatusResolved)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil

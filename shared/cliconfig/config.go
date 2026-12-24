@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Config holds settings to be used by a client or daemon.
@@ -39,11 +40,24 @@ type Config struct {
 	// ProjectOverride allows overriding the default project
 	ProjectOverride string `yaml:"-"`
 
+	// fileDefaultRemote is the default remote as read from the config file,
+	// used to avoid persisting an environment override on save.
+	fileDefaultRemote string
+
 	// OIDC tokens
 	oidcTokens map[string]*oidc.Tokens[*oidc.IDTokenClaims]
 
 	// Defaults holds default settings for a client or daemon
 	Defaults DefaultSettings `yaml:"defaults"`
+
+	// Mutex to control concurrent access.
+	mu sync.Mutex
+}
+
+// SetDefaultRemote sets the default remote for both the running client and the on-disk configuration.
+func (c *Config) SetDefaultRemote(name string) {
+	c.DefaultRemote = name
+	c.fileDefaultRemote = name
 }
 
 // GlobalConfigPath returns a joined path of the global configuration directory and passed arguments.
@@ -88,6 +102,10 @@ func (c *Config) OIDCTokenPath(remote string) string {
 
 // SaveOIDCTokens saves OIDC tokens to disk.
 func (c *Config) SaveOIDCTokens() {
+	// Lock to prevent concurrent access to oidcTokens.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	tokenParentPath := c.ConfigPath("oidctokens")
 
 	if !util.PathExists(tokenParentPath) {

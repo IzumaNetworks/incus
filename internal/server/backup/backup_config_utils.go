@@ -3,24 +3,28 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/backup/config"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/osarch"
+	"github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/backup/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // ConfigToInstanceDBArgs converts the instance config in the backup config to DB InstanceArgs.
-func ConfigToInstanceDBArgs(state *state.State, c *config.Config, projectName string, applyProfiles bool) (*db.InstanceArgs, error) {
+func ConfigToInstanceDBArgs(s *state.State, c *config.Config, projectName string, applyProfiles bool) (*db.InstanceArgs, error) {
 	if c.Container == nil {
 		return nil, nil
 	}
@@ -44,21 +48,21 @@ func ConfigToInstanceDBArgs(state *state.State, c *config.Config, projectName st
 	}
 
 	if applyProfiles {
-		err := state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			inst.Profiles = make([]api.Profile, 0, len(c.Container.Profiles))
 			profiles, err := cluster.GetProfilesIfEnabled(ctx, tx.Tx(), projectName, c.Container.Profiles)
 			if err != nil {
 				return err
 			}
 
-			// Get all the profile configs.
-			profileConfigs, err := cluster.GetAllProfileConfigs(ctx, tx.Tx())
+			// Get the profile configs.
+			profileConfigs, err := cluster.GetReferencedProfileConfigs(ctx, tx.Tx(), profiles)
 			if err != nil {
 				return err
 			}
 
-			// Get all the profile devices.
-			profileDevices, err := cluster.GetAllProfileDevices(ctx, tx.Tx())
+			// Get the profile devices.
+			profileDevices, err := cluster.GetReferencedProfileDevices(ctx, tx.Tx(), profiles)
 			if err != nil {
 				return err
 			}
@@ -90,7 +94,7 @@ func ParseConfigYamlFile(path string) (*config.Config, error) {
 	}
 
 	backupConf := config.Config{}
-	err = yaml.Unmarshal(data, &backupConf)
+	err = yaml.Load(data, &backupConf)
 	if err != nil {
 		return nil, err
 	}
@@ -121,10 +125,32 @@ func updateRootDevicePool(devices map[string]map[string]string, poolName string)
 func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 	backupFilePath := filepath.Join(mountPath, "backup.yaml")
 
-	// Read in the backup.yaml file.
-	backup, err := ParseConfigYamlFile(backupFilePath)
-	if err != nil {
+	// Read in the backup.yaml file, falling back to the config embedded in the index.
+	var backup *config.Config
+	fi, err := os.Lstat(backupFilePath)
+	if errors.Is(err, fs.ErrNotExist) && b.Config != nil {
+		backup = &config.Config{}
+
+		err = util.DeepCopy(b.Config, backup)
+		if err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
+	} else {
+		// The file comes from the backup, so refuse anything that could block or exhaust memory.
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("Backup config %q isn't a regular file", backupFilePath)
+		}
+
+		if fi.Size() > 1024*1024 {
+			return fmt.Errorf("Backup config %q is too large", backupFilePath)
+		}
+
+		backup, err = ParseConfigYamlFile(backupFilePath)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Update instance information in the backup.yaml.
@@ -156,15 +182,19 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 	// Change the pool in the backup.yaml.
 	backup.Pool = pool
 
-	if updateRootDevicePool(backup.Container.Devices, pool.Name) {
+	if backup.Container != nil && updateRootDevicePool(backup.Container.Devices, pool.Name) {
 		rootDiskDeviceFound = true
 	}
 
-	if updateRootDevicePool(backup.Container.ExpandedDevices, pool.Name) {
+	if backup.Container != nil && updateRootDevicePool(backup.Container.ExpandedDevices, pool.Name) {
 		rootDiskDeviceFound = true
 	}
 
 	for _, snapshot := range backup.Snapshots {
+		if snapshot == nil {
+			return errors.New("Bad snapshot definition found in index")
+		}
+
 		updateRootDevicePool(snapshot.Devices, pool.Name)
 		updateRootDevicePool(snapshot.ExpandedDevices, pool.Name)
 	}
@@ -173,21 +203,30 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 		return errors.New("No root device could be found")
 	}
 
-	// Write updated backup.yaml file.
+	// Delete then recreate with O_EXCL so we never write through a planted hard link or symlink.
+	err = os.Remove(backupFilePath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 
-	file, err := os.Create(backupFilePath)
+	file, err := os.OpenFile(backupFilePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = file.Close() }()
+	defer logger.WarnOnErrorExcept(file.Close, []error{os.ErrClosed}, "Failed to close file")
 
-	data, err := yaml.Marshal(&backup)
+	data, err := yaml.Dump(&backup, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	_, err = file.Write(data)
+	if err != nil {
+		return err
+	}
+
+	err = file.Sync()
 	if err != nil {
 		return err
 	}

@@ -18,6 +18,10 @@ logging call:
 
 This command will monitor messages as they appear on remote server.
 
+In a cluster, debug messages aren't forwarded between members, use `--target` to monitor a specific member:
+
+    incus monitor --target server01 --pretty --type=logging
+
 ## REST API through local socket
 
 On server side the most easy way is to communicate with Incus through
@@ -69,6 +73,45 @@ openssl pkcs12 -clcerts -inkey client.key -in client.crt -export -out client.pfx
 ```
 
 After that, opening [`https://127.0.0.1:8443/1.0`](https://127.0.0.1:8443/1.0) should work as expected.
+
+## Profiling `incusd`
+
+The Go `pprof` profiles of `incusd` are available in two ways:
+
+- Setting `core.debug_address` starts a plain HTTP listener serving them under `/debug/pprof/`.
+  It has no authentication, so only bind it to a trusted address.
+- The API serves the same profiles under `/internal/debug/pprof/` on every listener, restricted to clients allowed to administer the server.
+  This works at any time, over HTTPS, without changing the server configuration.
+
+For example, to save the heap profile of a remote server through the `incus` client and open it locally:
+
+```bash
+incus query --raw my-remote:/internal/debug/pprof/heap > heap.pprof
+go tool pprof heap.pprof
+```
+
+The upstream [`pprof`](https://github.com/google/pprof) tool can also fetch the profiles directly with the client certificate (`go tool pprof` doesn't support client certificates):
+
+```bash
+pprof -tls_cert ~/.config/incus/client.crt -tls_key ~/.config/incus/client.key "https+insecure://192.0.2.10:8443/internal/debug/pprof/profile?seconds=30"
+```
+
+## Inspecting the locks held by `incusd`
+
+When an instance or storage action appears stuck, the API can list the locks currently held by the server under `/internal/debug/locks`.
+As with the profiles, this is restricted to clients allowed to administer the server.
+
+```bash
+incus query my-remote:/internal/debug/locks
+```
+
+The output has two sections:
+
+- `instance_operations` lists the instances busy with an action (`start`, `stop`, `migrate`, ...), along with the matching API operation when there is one.
+- `named` lists the other exclusive locks, mostly those taken by storage, network and image operations, with the number of requests waiting on each.
+
+Every entry includes the time at which the lock was taken.
+In a cluster, each member only reports its own locks, add `?target=<member>` to the path to query a specific member.
 
 ## Debug the Incus database
 

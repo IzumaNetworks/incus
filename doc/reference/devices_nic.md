@@ -10,11 +10,6 @@ NICs support hotplugging for both containers and VMs (with the exception of the 
 Network devices, also referred to as *Network Interface Controllers* or *NICs*, supply a connection to a network.
 Incus supports several different types of network devices (*NIC types*).
 
-```{note}
-When using a USB network adapter with a VM, mainline QEMU will replace the leading two bytes of a MAC address with `40:`.
-Those affected by this may want to manually set the `hwaddr` property to a MAC address starting with `40:` to align the host and guest reporting of the MAC.
-```
-
 ## `nictype` vs. `network`
 
 When adding a network device to an instance, there are two methods to specify the type of device that you want to add: through the `nictype` device option or the `network` device option.
@@ -347,6 +342,10 @@ Parent interface
      net.ipv6.conf.<parent>.proxy_ndp=1
      ```
 
+Network ACLs
+: {ref}`Network ACLs <network-acls>` can be applied with `security.acls`, which requires the `nftables` firewall driver.
+  See {ref}`network-acls-routed-limitations`.
+
 #### Device options
 
 NIC devices of type `routed` have the following device options:
@@ -371,3 +370,15 @@ In such case, a `bridge` device is preferable.
 A bridge also lets you use MAC filtering and I/O limits, which cannot be applied to a `macvlan` device.
 
 `ipvlan` is similar to `macvlan`, with the difference being that the forked device has IPs statically assigned to it and inherits the parent's MAC address on the network.
+
+## Queuing disciplines
+
+The `bridged`, `p2p` and `routed` interface types accept a `queue.discipline` option, which selects the queuing discipline used on the host side of the NIC.
+
+When a rate limit is configured on the device, the queuing discipline is attached to the class implementing that limit, as that is where packets queue.
+Without a rate limit, it becomes the root queuing discipline of the host side interface.
+
+On virtual machines, `queue.discipline.attach` selects where the queuing discipline is attached.
+The host side interface of a virtual machine is a multi-queue TAP device, so by default (`queue`) the queuing discipline is attached to each of its transmit queues, below an `mq` root.
+Setting it to `root` instead puts a single queuing discipline at the root of the interface, which serializes all of its transmit queues.
+It cannot be set to `queue` when an ingress rate limit is configured, as that limit has to own the interface root.

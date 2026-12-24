@@ -9,6 +9,7 @@ When you create an instance, Incus automatically creates a storage volume that i
 
 You can add custom storage volumes to your instances.
 Such custom storage volumes are independent of the instance, which means that they can be backed up separately and are retained until you delete them.
+The exception are volumes attached to an instance with `dependent=true`, which are deleted together with that instance.
 Custom storage volumes with content type `filesystem` can also be shared between different instances.
 
 See {ref}`storage-volumes` for detailed information.
@@ -50,20 +51,14 @@ The following restrictions apply:
 - Custom storage volumes of {ref}`content type <storage-content-types>` `block` or `iso` cannot be attached to containers, but only to virtual machines.
 - To avoid data corruption, storage volumes of {ref}`content type <storage-content-types>` `block` should never be attached to more than one virtual machine at a time.
 - Storage volumes of {ref}`content type <storage-content-types>` `iso` are always read-only, and can therefore be attached to more than one virtual machine at a time without corrupting data.
-- File system storage volumes can't be attached to virtual machines while they're running.
+- File system storage volumes can't be attached to virtual machines using `9p` while they're running.
 
 For custom storage volumes with the content type `filesystem`, use the following command, where `<location>` is the path for accessing the storage volume inside the instance (for example, `/data`):
 
-    incus storage volume attach <pool_name> <filesystem_volume_name> <instance_name> <location>
-
-Custom storage volumes with the content type `block` do not take a location:
-
-    incus storage volume attach <pool_name> <block_volume_name> <instance_name>
-
-By default, the custom storage volume is added to the instance with the volume name as the {ref}`device <devices>` name.
-If you want to use a different device name, you can add it to the command:
-
     incus storage volume attach <pool_name> <filesystem_volume_name> <instance_name> <device_name> <location>
+
+Custom storage volumes with the content type `block` do not take a location (and their {ref}`device <devices>` name is optional, defaulting to the volume name):
+
     incus storage volume attach <pool_name> <block_volume_name> <instance_name> <device_name>
 
 #### Attach the volume as a device
@@ -81,6 +76,7 @@ See {ref}`disk device <devices-disk>` for all available device options.
 
 When you attach a storage volume to an instance as a {ref}`disk device <devices-disk>`, you can configure I/O limits for it.
 To do so, set the `limits.read`, `limits.write` or `limits.max` properties to the corresponding limits.
+Each limit can be specified in byte/s and/or in IOPS (suffixed with `iops`), comma separated when specifying both (for example, `limits.read=30MiB,1000iops`).
 See the {ref}`devices-disk` reference for more information.
 
 The limits are applied through the Linux `blkio` cgroup controller, which makes it possible to restrict I/O at the disk level (but nothing finer grained than that).
@@ -97,6 +93,10 @@ All I/O limits only apply to actual block device access.
 Therefore, consider the file system's own overhead when setting limits.
 Access to cached data is not affected by the limit.
 
+For virtual machines, you can also allow the disk to temporarily exceed its limits by setting the `limits.read.burst`, `limits.write.burst` or `limits.max.burst` properties, along with `limits.read.burst.length`, `limits.write.burst.length` or `limits.max.burst.length` to control how long a burst may last (one second by default).
+A burst limit must be higher than the sustained limit it applies to, and only takes effect alongside one.
+Burst limits are not available for containers.
+
 (storage-volume-special)=
 ### Use the volume for backups or images
 
@@ -106,11 +106,11 @@ To do so, you must set the corresponding {ref}`server configuration <server-opti
 
 - To use a custom volume to store the backup tarballs:
 
-      incus config set storage.backups_volume <pool_name>/<volume_name>
+      incus config set storage.backups_volume=<pool_name>/<volume_name>
 
 - To use a custom volume to store the image tarballs:
 
-      incus config set storage.images_volume <pool_name>/<volume_name>
+      incus config set storage.images_volume=<pool_name>/<volume_name>
 
 (storage-configure-volume)=
 ## Configure storage volume settings
@@ -119,7 +119,7 @@ See the {ref}`storage-drivers` documentation for the available configuration opt
 
 Use the following command to set configuration options for a storage volume:
 
-    incus storage volume set <pool_name> [<volume_type>/]<volume_name> <key> <value>
+    incus storage volume set <pool_name> [<volume_type>/]<volume_name> <key>=<value>
 
 The default {ref}`storage volume type <storage-volume-types>` is `custom`, so you can leave out the `<volume_type>/` when configuring a custom storage volume.
 
@@ -129,7 +129,7 @@ For example, to set the size of your custom storage volume `my-volume` to 1 GiB,
 
 To set the snapshot expiry time for your virtual machine `my-vm` to one month, use the following command:
 
-    incus storage volume set my-pool virtual-machine/my-vm snapshots.expiry 1M
+    incus storage volume set my-pool virtual-machine/my-vm snapshots.expiry=1M
 
 You can also edit the storage volume configuration by using the following command:
 
@@ -146,7 +146,7 @@ In general, the defaults set on a storage pool level (before the volume was crea
 
 For example, to set a default volume size for a storage pool, use the following command:
 
-    incus storage set [<remote>:]<pool_name> volume.size <value>
+    incus storage set [<remote>:]<pool_name> volume.size=<value>
 
 ## View storage volumes
 
@@ -182,12 +182,16 @@ In some cases, it is also possible to reduce the size of a storage volume.
 
 To resize a storage volume, set its size configuration:
 
-    incus storage volume set <pool_name> <volume_name> size <new_size>
+    incus storage volume set <pool_name> <volume_name> size=<new_size>
+
+Direct volume resizing is not always supported; for resizing
+`virtual-machine/*` volumes you should edit its `root` device instead:
+
+    incus config device set my-vm root size=<new_size>
 
 ```{important}
 - Growing a storage volume usually works (if the storage pool has sufficient storage).
 - Shrinking a storage volume is only possible for storage volumes with content type `filesystem`.
   It is not guaranteed to work though, because you cannot shrink storage below its current used size.
 - Shrinking a storage volume with content type `block` is not possible.
-
 ```

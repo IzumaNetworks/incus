@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/lxc/incus/v6/internal/server/certificate"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // Code generation directives.
@@ -22,6 +22,7 @@ import (
 //generate-database:mapper stmt -e certificate objects
 //generate-database:mapper stmt -e certificate objects-by-ID
 //generate-database:mapper stmt -e certificate objects-by-Fingerprint
+//generate-database:mapper stmt -e certificate objects-by-Name-and-Type
 //generate-database:mapper stmt -e certificate id
 //generate-database:mapper stmt -e certificate create struct=Certificate
 //generate-database:mapper stmt -e certificate delete-by-Fingerprint
@@ -81,14 +82,16 @@ func (cert *Certificate) ToAPI(ctx context.Context, tx *sql.Tx) (*api.Certificat
 	resp.Type = cert.ToAPIType()
 	resp.Description = cert.Description
 
-	projects, err := GetCertificateProjects(ctx, tx, cert.ID)
-	if err != nil {
-		return nil, err
-	}
+	if tx != nil {
+		projects, err := GetCertificateProjects(ctx, tx, cert.ID)
+		if err != nil {
+			return nil, err
+		}
 
-	resp.Projects = make([]string, len(projects))
-	for i, p := range projects {
-		resp.Projects[i] = p.Name
+		resp.Projects = make([]string, len(projects))
+		for i, p := range projects {
+			resp.Projects[i] = p.Name
+		}
 	}
 
 	return &resp, nil
@@ -102,14 +105,14 @@ func (cert *Certificate) ToAPI(ctx context.Context, tx *sql.Tx) (*api.Certificat
 func GetCertificateByFingerprintPrefix(ctx context.Context, tx *sql.Tx, fingerprintPrefix string) (*Certificate, error) {
 	var err error
 	var cert *Certificate
-	sql := `
+	stmt := `
 SELECT certificates.fingerprint
 FROM certificates
 WHERE certificates.fingerprint LIKE ?
 ORDER BY certificates.fingerprint
 		`
 
-	fingerprints, err := query.SelectStrings(ctx, tx, sql, fingerprintPrefix+"%")
+	fingerprints, err := query.SelectStrings(ctx, tx, stmt, fingerprintPrefix+"%")
 	if err != nil {
 		return nil, fmt.Errorf("Failed to fetch certificates fingerprints matching prefix %q: %w", fingerprintPrefix, err)
 	}

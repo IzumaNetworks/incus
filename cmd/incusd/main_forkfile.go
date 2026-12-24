@@ -6,6 +6,8 @@ package main
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -15,6 +17,9 @@ package main
 #include <sys/stat.h>
 #include <unistd.h>
 #include <limits.h>
+#ifdef __GLIBC__
+#include <nss.h>
+#endif
 
 #include "incus.h"
 #include "memory_utils.h"
@@ -56,6 +61,17 @@ void forkfile(void)
 		}
 	}
 
+	// Configure and prime NSS before entering the instance so glibc doesn't load nsswitch.conf or NSS modules from it.
+#ifdef __GLIBC__
+	if (__nss_configure_lookup("passwd", "files") < 0 || __nss_configure_lookup("group", "files") < 0) {
+		error("error: nss_configure_lookup");
+		_exit(1);
+	}
+#endif
+
+	(void)getpwuid(0);
+	(void)getgrgid(0);
+
 	// Attach to the container.
 	if (ns_fd >= 0) {
 		int setns_flags = CLONE_NEWNS;
@@ -91,6 +107,7 @@ void forkfile(void)
 import "C"
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/signal"
@@ -101,6 +118,8 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
+
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 type cmdForkfile struct {
@@ -147,7 +166,7 @@ func (c *cmdForkfile) run(_ *cobra.Command, args []string) error {
 		return err
 	}
 
-	defer func() { _ = listener.Close() }()
+	defer logger.WarnOnError(listener.Close, "Failed to close listener")
 
 	// Convert the rootfs FD number.
 	rootfsFD, err := strconv.Atoi(args[1])
@@ -178,7 +197,7 @@ func (c *cmdForkfile) run(_ *cobra.Command, args []string) error {
 				mu.RUnlock()
 
 				// Daemon has been inactive for 10s, exit.
-				os.Exit(0)
+				os.Exit(0) // nolint:revive
 			}
 
 			mu.RUnlock()
@@ -208,7 +227,7 @@ func (c *cmdForkfile) run(_ *cobra.Command, args []string) error {
 			time.Sleep(time.Second)
 		}
 
-		os.Exit(0)
+		os.Exit(0) // nolint:revive
 	}()
 
 	// Connection handler.
@@ -216,6 +235,12 @@ func (c *cmdForkfile) run(_ *cobra.Command, args []string) error {
 		// Accept new connection.
 		conn, err := listener.Accept()
 		if err != nil {
+			// The signal handler exits once the remaining connections are gone.
+			if errors.Is(err, net.ErrClosed) {
+				select {}
+			}
+
+			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 
@@ -235,10 +260,7 @@ func (c *cmdForkfile) run(_ *cobra.Command, args []string) error {
 			mu.Unlock()
 
 			// Spawn the server.
-			server, err := sftp.NewServer(conn, sftp.WithAllocator())
-			if err != nil {
-				return
-			}
+			server := sftp.NewRequestServer(conn, forkfileSFTPHandlers(), sftp.WithRSAllocator(), sftp.WithRSMaxTxPacket(128*1024))
 
 			_ = server.Serve()
 

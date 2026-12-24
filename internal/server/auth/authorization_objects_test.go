@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/lxc/incus/v6/shared/tls/tlstest"
+	"github.com/lxc/incus/v7/shared/tls/tlstest"
 )
 
 type objectSuite struct {
@@ -44,6 +44,13 @@ func (s *objectSuite) TestObjectInstance() {
 	s.Assert().NotPanics(func() {
 		o := ObjectInstance("default", "instance_name")
 		s.Equal("instance:default/instance_name", string(o))
+	})
+}
+
+func (s *objectSuite) TestObjectSecurityTag() {
+	s.Assert().NotPanics(func() {
+		o := ObjectSecurityTag("tag_name")
+		s.Equal("security_tag:tag_name", string(o))
 	})
 }
 

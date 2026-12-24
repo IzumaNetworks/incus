@@ -10,6 +10,12 @@ Disk devices supply additional storage to instances.
 
 For containers, they are essentially mount points inside the instance (either as a bind-mount of an existing file or directory on the host, or, if the source is a block device, a regular mount).
 Virtual machines share host-side mounts or directories through `9p` or `virtiofs` (if available), or as VirtIO disks for block-based disks.
+`virtiofs` requires the memory of the virtual machine to be shared with the host, which is the default allocation (see {ref}`performance-tuning-vm-memory`).
+A directory share can't be added to a running virtual machine that was started without shared memory.
+
+```{warning}
+The device name affects the serial generated for the device. If the device name exceeds 14 characters for `nvme` and `virtio-blk`, or 30 characters for `virtio-scsi`, Incus will hash the device value to ensure the generated serial remains within supported length constraints. The device name itself is left unchanged.
+```
 
 (devices-disk-types)=
 ## Types of disk devices
@@ -29,6 +35,7 @@ Storage volume
   Both commands use the same mechanism to add a storage volume as a disk device.
 
   It's possible to attach a sub-path of a custom volume to an instance using the `source=<volume_name>/<sub_path>` syntax.
+  If the sub-path doesn't exist inside the custom volume, it will be created automatically when the device is started using the `initial.XYZ` configuration keys for ownership and permissions.
 
 Path on the host
 : You can share a path on your host (either a file system or a block device) to your instance by adding it as a disk device with the host path as the `source`:
@@ -113,6 +120,36 @@ You can also set an initial configuration directly when creating an instance. Fo
     incus init <image> <instance_name> --device <device_name>,initial.zfs.block_mode=true
 
 Note that you cannot use initial volume configurations with custom volume options or to set the volume's size.
+
+(devices-disk-initial-uid-gid-mode)=
+## `initial.uid`, `initial.gid` and `initial.mode`
+
+`initial.uid`, `initial.gid` and `initial.mode` apply in three different scenarios:
+
+- On root disk devices, they are passed to the storage driver to set the ownership and mode of the instance's root volume at creation time (when supported by the driver).
+- On `tmpfs:` and `tmpfs-overlay:` disk devices, they are translated into `uid=`, `gid=` and `mode=` mount options for the underlying `tmpfs` mount.
+- On custom volume disks where the `source` includes a sub-path (for example `source=myvol/sub/path`), they are used as the ownership and mode of any sub-directory that has to be created automatically when the device is started.
+
+In all cases, `initial.uid` and `initial.gid` default to `0` and `initial.mode` defaults to `0711` (octal).
+
+(devices-disk-initial-copy)=
+## `initial.copy`
+
+`initial.copy` applies to custom volume disks attached to containers.
+
+When set to `true`, the content found at `path` inside the container's own file system is copied into the volume when the container starts, if the volume (or its sub-path) is empty.
+This matches the behavior expected by application containers that ship data in the directories they later mount volumes onto.
+
+The copy only ever happens once per volume, it is recorded in the volume's `volatile.initial.copied` key.
+A volume that is already populated is left untouched, and so is one that was emptied after the copy.
+Ownership, permissions, timestamps and extended attributes are preserved and translated to the container's ID map, symbolic links are copied as-is and device nodes are skipped.
+
+The copy is only performed when starting a stopped container, so the device can't be added with `initial.copy` to a running container.
+
+For example:
+
+    incus storage volume create <pool_name> <volume_name>
+    incus config device add <instance_name> <device_name> disk pool=<pool_name> source=<volume_name> path=/var/lib/mysql initial.copy=true
 
 ## Device options
 

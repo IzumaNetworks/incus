@@ -3,6 +3,8 @@
 ensure_has_localhost_remote() {
     # shellcheck disable=SC2039,3043
     local addr="${1}"
+
+    incus remote remove localhost 2>/dev/null || true
     if ! incus remote list | grep -q "localhost"; then
         token="$(incus config trust add foo -q)"
         incus remote add localhost "https://${addr}" --accept-certificate --token "${token}"
@@ -10,7 +12,7 @@ ensure_has_localhost_remote() {
 }
 
 ensure_import_testimage() {
-    if ! incus image alias list | grep -q "^| testimage\\s*|.*$"; then
+    if ! incus image alias list --format=csv --columns=a | grep -q "^testimage$"; then
         if [ -e "${INCUS_TEST_IMAGE:-}" ]; then
             incus image import "${INCUS_TEST_IMAGE}" --alias testimage
         else
@@ -24,8 +26,7 @@ ensure_import_testimage() {
                 exit 1
             fi
 
-            project="$(incus project list | awk '/(current)/ {print $2}')"
-            deps/import-busybox --alias testimage --project "$project"
+            deps/import-busybox --alias testimage --project "$(incus project get-current)"
         fi
     fi
 }

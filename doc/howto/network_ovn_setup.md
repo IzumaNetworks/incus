@@ -35,11 +35,11 @@ Complete the following steps to create a standalone OVN network that is connecte
    :input: incus list
    :scroll:
 
-   +------+---------+---------------------+-----------------------------------------------+-----------+-----------+
-   | NAME |  STATE  |        IPV4         |                     IPV6                      |   TYPE    | SNAPSHOTS |
-   +------+---------+---------------------+-----------------------------------------------+-----------+-----------+
-   | c1   | RUNNING | 192.0.2.2 (eth0)    | 2001:db8:cff3:5089:1266:6aff:fef0:549f (eth0) | CONTAINER | 0         |
-   +------+---------+---------------------+-----------------------------------------------+-----------+-----------+
+   ┌──────┬─────────┬──────────────────┬───────────────────────────────────────────────┬───────────┬───────────┐
+   │ NAME │  STATE  │       IPV4       │                     IPV6                      │   TYPE    │ SNAPSHOTS │
+   ├──────┼─────────┼──────────────────┼───────────────────────────────────────────────┼───────────┼───────────┤
+   │ c1   │ RUNNING │ 192.0.2.2 (eth0) │ 2001:db8:cff3:5089:1266:6aff:fef0:549f (eth0) │ CONTAINER │ 0         │
+   └──────┴─────────┴──────────────────┴───────────────────────────────────────────────┴───────────┴───────────┘
    ```
 
 ## Set up an Incus cluster on OVN
@@ -156,7 +156,7 @@ In addition, you can add any number of servers to the Incus cluster that run onl
 1. Still on the first machine, configure Incus to be able to communicate with the OVN DB cluster.
    To do so, find the value for `ovn-northd-nb-db` in `/etc/default/ovn-central` and provide it to Incus with the following command:
 
-       incus config set network.ovn.northbound_connection <ovn-northd-nb-db>
+       incus config set network.ovn.northbound_connection=<ovn-northd-nb-db>
 
 1. Finally, create the actual OVN network (on the first machine):
 

@@ -5,10 +5,10 @@ import (
 	"net"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/ports"
-	"github.com/lxc/incus/v6/internal/server/endpoints/listeners"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/ports"
+	"github.com/lxc/incus/v7/internal/server/endpoints/listeners"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // ClusterAddress returns the cluster address of the cluster endpoint, or an
@@ -82,10 +82,12 @@ func (e *Endpoints) ClusterUpdateAddress(address string) error {
 	listener, err := getListener(address)
 	if err != nil {
 		// Attempt to revert to the previous address
-		listener, err1 := getListener(oldAddress)
-		if err1 == nil {
-			e.listeners[cluster] = listeners.NewFancyTLSListener(*listener, e.cert)
-			e.serve(cluster)
+		if oldAddress != "" {
+			listener, err1 := getListener(oldAddress)
+			if err1 == nil {
+				e.listeners[cluster] = listeners.NewFancyTLSListener(*listener, e.cert)
+				e.serve(cluster)
+			}
 		}
 
 		return err

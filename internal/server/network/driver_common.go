@@ -1,10 +1,12 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand"
 	"net"
 	"os"
 	"slices"
@@ -12,23 +14,24 @@ import (
 	"strings"
 	"unicode"
 
-	incus "github.com/lxc/incus/v6/client"
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/iprange"
-	"github.com/lxc/incus/v6/internal/server/bgp"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/network/acl"
-	"github.com/lxc/incus/v6/internal/server/state"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/iprange"
+	"github.com/lxc/incus/v7/internal/server/bgp"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/network/acl"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Info represents information about a network driver.
@@ -96,6 +99,9 @@ type common struct {
 	status      string
 	managed     bool
 	nodes       map[int64]db.NetworkNode
+
+	// Config to source the BGP next hop from when another network provides our uplink.
+	bgpNextHopConfig map[string]string
 }
 
 // init initialize internal variables.
@@ -171,6 +177,7 @@ func (n *common) validateZoneNames(config map[string]string) error {
 
 	var err error
 	var zones []dbCluster.NetworkZone
+	var p *api.Project
 	zoneProjects := make(map[string]string)
 
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -183,7 +190,14 @@ func (n *common) validateZoneNames(config map[string]string) error {
 			zoneProjects[zone.Name] = zone.Project
 		}
 
-		return nil
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), n.project)
+		if err != nil {
+			return err
+		}
+
+		p, err = dbProject.ToAPI(ctx, tx.Tx())
+
+		return err
 	})
 	if err != nil {
 		return err
@@ -203,6 +217,11 @@ func (n *common) validateZoneNames(config map[string]string) error {
 			zoneProjectName, found := zoneProjects[keyZoneName]
 			if !found {
 				return fmt.Errorf("Invalid %q, network zone %q not found", keyName, keyZoneName)
+			}
+
+			// A restricted project may only publish into the zones it was given.
+			if !project.NetworkZoneAllowed(p.Config, keyZoneName) {
+				return fmt.Errorf("Invalid %q, network zone %q not allowed in project", keyName, keyZoneName)
 			}
 
 			_, zoneProjectUsed := zoneProjectsUsed[zoneProjectName]
@@ -276,11 +295,12 @@ func (n *common) Config() map[string]string {
 	return n.config
 }
 
+// IsManaged returns whether the network is managed by Incus.
 func (n *common) IsManaged() bool {
 	return n.managed
 }
 
-// Config returns the common network driver info.
+// Info returns the common network driver info.
 func (n *common) Info() Info {
 	return Info{
 		Projects:           false,
@@ -337,7 +357,7 @@ func (n *common) DHCPv6Subnet() *net.IPNet {
 func (n *common) DHCPv4Ranges() []iprange.Range {
 	dhcpRanges := make([]iprange.Range, 0)
 	if n.config["ipv4.dhcp.ranges"] != "" {
-		for _, r := range strings.Split(n.config["ipv4.dhcp.ranges"], ",") {
+		for r := range strings.SplitSeq(n.config["ipv4.dhcp.ranges"], ",") {
 			parts := strings.SplitN(strings.TrimSpace(r), "-", 2)
 			if len(parts) == 2 {
 				startIP := net.ParseIP(parts[0])
@@ -357,7 +377,7 @@ func (n *common) DHCPv4Ranges() []iprange.Range {
 func (n *common) DHCPv6Ranges() []iprange.Range {
 	dhcpRanges := make([]iprange.Range, 0)
 	if n.config["ipv6.dhcp.ranges"] != "" {
-		for _, r := range strings.Split(n.config["ipv6.dhcp.ranges"], ",") {
+		for r := range strings.SplitSeq(n.config["ipv6.dhcp.ranges"], ",") {
 			parts := strings.SplitN(strings.TrimSpace(r), "-", 2)
 			if len(parts) == 2 {
 				startIP := net.ParseIP(parts[0])
@@ -373,8 +393,8 @@ func (n *common) DHCPv6Ranges() []iprange.Range {
 	return dhcpRanges
 }
 
-// update the internal config variables, and if not cluster notification, notifies all nodes and updates database.
-func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientType request.ClientType) error {
+// update the internal config variables, and if not cluster notification, notifies nodes following policy and updates database.
+func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientType request.ClientType, notifyPolicy cluster.NotifierPolicy) error {
 	// Update internal config before database has been updated (so that if update is a notification we apply
 	// the config being supplied and not that in the database).
 	n.description = applyNetwork.Description
@@ -384,8 +404,8 @@ func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientTy
 	// update the database.
 	if clientType != request.ClientTypeNotifier {
 		if targetNode == "" {
-			// Notify all other nodes to update the network if no target specified.
-			notifier, err := cluster.NewNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), cluster.NotifyAll)
+			// Notify nodes to update the network if no target specified.
+			notifier, err := cluster.NewNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), notifyPolicy)
 			if err != nil {
 				return err
 			}
@@ -394,7 +414,7 @@ func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientTy
 			sendNetwork.Config = make(map[string]string)
 
 			// Don't forward node specific keys (these will be merged in on recipient node).
-			sendNetwork.Config = db.StripNodeSpecificNetworkConfig(applyNetwork.Config)
+			sendNetwork.Config = db.StripNodeSpecificNetworkConfig(n.netType, applyNetwork.Config)
 
 			err = notifier(func(client incus.InstanceServer) error {
 				return client.UseProject(n.project).UpdateNetwork(n.name, sendNetwork, "")
@@ -433,11 +453,7 @@ func (n *common) configChanged(newNetwork api.NetworkPut) (bool, []string, api.N
 
 	// Diff the configurations.
 	changedKeys := []string{}
-	dbUpdateNeeded := false
-
-	if newNetwork.Description != n.description {
-		dbUpdateNeeded = true
-	}
+	dbUpdateNeeded := newNetwork.Description != n.description
 
 	for k, v := range oldNetwork.Config {
 		if v != newNetwork.Config[k] {
@@ -626,6 +642,15 @@ func (n *common) bgpValidationRules(config map[string]string) (map[string]func(v
 			rules[k] = validate.Optional(validate.IsAny)
 		case "holdtime":
 			rules[k] = validate.Optional(validate.IsInRange(9, 65535))
+		case "interface":
+			peerName := fields[2]
+			rules[k] = validate.Optional(func(value string) error {
+				if config[fmt.Sprintf("bgp.peers.%s.address", peerName)] != "" {
+					return fmt.Errorf("Cannot use both %q and %q", fmt.Sprintf("bgp.peers.%s.address", peerName), k)
+				}
+
+				return validate.IsInterfaceName(value)
+			})
 		}
 	}
 
@@ -686,6 +711,12 @@ func (n *common) bgpClear(config map[string]string) error {
 		return err
 	}
 
+	// Clear existing load balancer prefixes for network.
+	err = n.state.BGP.RemovePrefixByOwner(fmt.Sprintf("network_%d_load_balancer", n.id))
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -695,7 +726,7 @@ func (n *common) bgpClearPeers(config map[string]string) error {
 	for _, peer := range peers {
 		// Remove the peer.
 		fields := strings.Split(peer, ",")
-		err := n.state.BGP.RemovePeer(net.ParseIP(fields[0]))
+		err := n.state.BGP.RemovePeer(net.ParseIP(fields[0]), fields[4])
 		if err != nil && !errors.Is(err, bgp.ErrPeerNotFound) {
 			return err
 		}
@@ -718,7 +749,7 @@ func (n *common) bgpSetupPeers(oldConfig map[string]string) error {
 
 		// Remove old peer.
 		fields := strings.Split(peer, ",")
-		err := n.state.BGP.RemovePeer(net.ParseIP(fields[0]))
+		err := n.state.BGP.RemovePeer(net.ParseIP(fields[0]), fields[4])
 		if err != nil {
 			return err
 		}
@@ -745,7 +776,7 @@ func (n *common) bgpSetupPeers(oldConfig map[string]string) error {
 			}
 		}
 
-		err = n.state.BGP.AddPeer(net.ParseIP(fields[0]), uint32(asn), fields[2], holdTime)
+		err = n.state.BGP.AddPeer(net.ParseIP(fields[0]), fields[4], uint32(asn), fields[2], holdTime)
 		if err != nil {
 			return err
 		}
@@ -759,7 +790,12 @@ func (n *common) bgpSetupPeers(oldConfig map[string]string) error {
 func (n *common) bgpNextHopAddress(ipVersion uint) net.IP {
 	nextHopAddr := net.ParseIP(n.config[fmt.Sprintf("bgp.ipv%d.nexthop", ipVersion)])
 	if nextHopAddr == nil {
-		nextHopAddr = net.ParseIP(n.config[fmt.Sprintf("volatile.network.ipv%d.address", ipVersion)])
+		uplinkConfig := n.config
+		if n.bgpNextHopConfig != nil {
+			uplinkConfig = n.bgpNextHopConfig
+		}
+
+		nextHopAddr = net.ParseIP(uplinkConfig[fmt.Sprintf("volatile.network.ipv%d.address", ipVersion)])
 		if nextHopAddr == nil {
 			if ipVersion == 4 {
 				nextHopAddr = net.ParseIP("0.0.0.0")
@@ -770,6 +806,13 @@ func (n *common) bgpNextHopAddress(ipVersion uint) net.IP {
 	}
 
 	return nextHopAddr
+}
+
+// bgpCommunities returns the BGP communities to attach to the network's advertised prefixes.
+func (n *common) bgpCommunities() []uint32 {
+	communities, _ := bgp.ParseCommunities(n.config["bgp.communities"])
+
+	return communities
 }
 
 // bgpSetupPrefixes refreshes the prefix list for the network.
@@ -801,7 +844,7 @@ func (n *common) bgpSetupPrefixes(oldConfig map[string]string) error {
 					return err
 				}
 
-				err = n.state.BGP.AddPrefix(*subnet, nextHopAddr, bgpOwner)
+				err = n.state.BGP.AddPrefix(*subnet, nextHopAddr, bgpOwner, n.bgpCommunities())
 				if err != nil {
 					return err
 				}
@@ -814,7 +857,7 @@ func (n *common) bgpSetupPrefixes(oldConfig map[string]string) error {
 				return fmt.Errorf("Failed parsing network address %q: %w", netAddress, err)
 			}
 
-			err = n.state.BGP.AddPrefix(*subnet, nextHopAddr, bgpOwner)
+			err = n.state.BGP.AddPrefix(*subnet, nextHopAddr, bgpOwner, n.bgpCommunities())
 			if err != nil {
 				return err
 			}
@@ -846,9 +889,10 @@ func (n *common) bgpGetPeers(config map[string]string) []string {
 		peerASN := config[fmt.Sprintf("bgp.peers.%s.asn", peerName)]
 		peerPassword := config[fmt.Sprintf("bgp.peers.%s.password", peerName)]
 		peerHoldTime := config[fmt.Sprintf("bgp.peers.%s.holdtime", peerName)]
+		peerInterface := config[fmt.Sprintf("bgp.peers.%s.interface", peerName)]
 
-		if peerAddress != "" && peerASN != "" {
-			peers = append(peers, fmt.Sprintf("%s,%s,%s,%s", peerAddress, peerASN, peerPassword, peerHoldTime))
+		if (peerAddress != "" || peerInterface != "") && peerASN != "" {
+			peers = append(peers, fmt.Sprintf("%s,%s,%s,%s,%s", peerAddress, peerASN, peerPassword, peerHoldTime, peerInterface))
 		}
 	}
 
@@ -927,6 +971,14 @@ func (n *common) forwardValidate(listenAddress net.IP, forward *api.NetworkForwa
 		if netSubnet != nil && !SubnetContainsIP(netSubnet, defaultTargetAddress) {
 			return nil, errors.New("Default target address is not within the network subnet")
 		}
+
+		if defaultTargetIsIP4 && IPisBroadcast(netSubnet, defaultTargetAddress) {
+			return nil, errors.New("Default target address cannot be a broadcast address")
+		}
+
+		if IPisNetworkID(netSubnet, defaultTargetAddress) {
+			return nil, errors.New("Default target address cannot be a network ID address")
+		}
 	}
 
 	// Validate port rules.
@@ -962,6 +1014,14 @@ func (n *common) forwardValidate(listenAddress net.IP, forward *api.NetworkForwa
 		// Check target address is within network's subnet.
 		if netSubnet != nil && !SubnetContainsIP(netSubnet, targetAddress) {
 			return nil, fmt.Errorf("Target address is not within the network subnet in port specification %d", portSpecID)
+		}
+
+		if targetIsIP4 && IPisBroadcast(netSubnet, targetAddress) {
+			return nil, errors.New("Default target address cannot be a broadcast address")
+		}
+
+		if IPisNetworkID(netSubnet, defaultTargetAddress) {
+			return nil, errors.New("Default target address cannot be a network ID address")
 		}
 
 		// Check valid listen port(s) supplied.
@@ -1130,7 +1190,7 @@ func (n *common) forwardBGPSetupPrefixes() error {
 				return err
 			}
 
-			err = n.state.BGP.AddPrefix(*ipRouteSubnet, nextHopAddr, bgpOwner)
+			err = n.state.BGP.AddPrefix(*ipRouteSubnet, nextHopAddr, bgpOwner, n.bgpCommunities())
 			if err != nil {
 				return err
 			}
@@ -1502,7 +1562,7 @@ func (n *common) Leases(projectName string, clientType request.ClientType) ([]ap
 	return nil, ErrNotImplemented
 }
 
-// PeerCrete returns ErrNotImplemented for drivers that do not support forwards.
+// PeerCreate returns ErrNotImplemented for drivers that do not support forwards.
 func (n *common) PeerCreate(forward api.NetworkPeersPost) error {
 	return ErrNotImplemented
 }
@@ -1640,7 +1700,12 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 	return usedBy, nil
 }
 
+// State returns the current state of the network.
 func (n *common) State() (*api.NetworkState, error) {
+	if n.config["parent"] != "" {
+		return resources.GetNetworkState(n.config["parent"])
+	}
+
 	return resources.GetNetworkState(n.name)
 }
 
@@ -1664,4 +1729,39 @@ func (n *common) setAvailable() {
 	unavailableNetworksMu.Lock()
 	delete(unavailableNetworks, pn)
 	unavailableNetworksMu.Unlock()
+}
+
+// RandomHwaddr generates a random MAC address from the provided random source.
+func (n *common) randomHwaddr(r *rand.Rand) string {
+	var pattern string
+	_ = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), n.project)
+		if err != nil {
+			return err
+		}
+
+		projectConfig, err := dbCluster.GetProjectConfig(ctx, tx.Tx(), dbProject.ID)
+		if err != nil {
+			return err
+		}
+
+		pattern = projectConfig["network.hwaddr_pattern"]
+		return nil
+	})
+
+	if pattern == "" {
+		pattern = n.state.GlobalConfig.NetworkHWAddrPattern()
+	}
+
+	// Generate a new random MAC address using the given pattern.
+	ret := bytes.Buffer{}
+	for _, c := range pattern {
+		if c == 'x' || c == 'X' {
+			fmt.Fprintf(&ret, "%x", r.Int31n(16))
+		} else {
+			fmt.Fprint(&ret, string(c))
+		}
+	}
+
+	return ret.String()
 }

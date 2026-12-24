@@ -7,15 +7,18 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"time"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/ports"
-	"github.com/lxc/incus/v6/internal/server/response"
-	localvsock "github.com/lxc/incus/v6/internal/server/vsock"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	agentAPI "github.com/lxc/incus/v6/shared/api/agent"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/ports"
+	"github.com/lxc/incus/v7/internal/server/response"
+	localvsock "github.com/lxc/incus/v7/internal/server/vsock"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	agentAPI "github.com/lxc/incus/v7/shared/api/agent"
+	"github.com/lxc/incus/v7/shared/logger"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 var api10Cmd = APIEndpoint{
@@ -32,6 +35,7 @@ var api10 = []APIEndpoint{
 	operationCmd,
 	operationWebsocket,
 	operationWait,
+	portForwardCmd,
 	sftpCmd,
 	stateCmd,
 }
@@ -57,12 +61,12 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponseETag(true, fullSrv, fullSrv)
 }
 
-func setConnectionInfo(d *Daemon, rd io.Reader) error {
+func setConnectionInfo(d *Daemon, rd io.Reader) (*agentAPI.API10Put, error) {
 	var data agentAPI.API10Put
 
 	err := json.NewDecoder(rd).Decode(&data)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	d.DevIncusMu.Lock()
@@ -72,17 +76,42 @@ func setConnectionInfo(d *Daemon, rd io.Reader) error {
 	d.DevIncusEnabled = data.DevIncus
 	d.DevIncusMu.Unlock()
 
+	return &data, nil
+}
+
+// syncClock steps the clock forward to the host's time when it fell behind,
+// as happens after a live migration or a stateful restore.
+func syncClock(hostTime time.Time) error {
+	offset := time.Until(hostTime)
+	// Small offsets are left to the guest's own time sync, as host and guest clocks may legitimately differ.
+	if offset < 50*time.Millisecond {
+		return nil
+	}
+
+	err := osStepClock(offset)
+	if err != nil {
+		return err
+	}
+
+	logger.Info("Stepped the clock forward to the host's time", logger.Ctx{"offset": offset})
+
 	return nil
 }
 
 func api10Put(d *Daemon, r *http.Request) response.Response {
-	err := setConnectionInfo(d, r.Body)
+	data, err := setConnectionInfo(d, r.Body)
 	if err != nil {
 		return response.ErrorResponse(http.StatusInternalServerError, err.Error())
 	}
 
+	if !data.Time.IsZero() {
+		go func() {
+			logger.WarnOnError(func() error { return syncClock(data.Time) }, "Failed to sync the clock with the host")
+		}()
+	}
+
 	// Try connecting to the host.
-	client, err := getClient(d.serverCID, int(d.serverPort), d.serverCertificate)
+	client, err := getClient(d.serverCID, int(d.serverPort), d.serverCertificate, d.secretsLocation)
 	if err != nil {
 		return response.ErrorResponse(http.StatusInternalServerError, err.Error())
 	}
@@ -111,6 +140,10 @@ func api10Put(d *Daemon, r *http.Request) response.Response {
 }
 
 func startDevIncusServer(d *Daemon) error {
+	if d.Features != nil && !d.Features["guestapi"] {
+		return nil
+	}
+
 	if !osGuestAPISupport {
 		return nil
 	}
@@ -167,13 +200,13 @@ func stopDevIncusServer(d *Daemon) error {
 	return nil
 }
 
-func getClient(CID uint32, port int, serverCertificate string) (*http.Client, error) {
-	agentCert, err := os.ReadFile("agent.crt")
+func getClient(CID uint32, port int, serverCertificate string, secretsLocation string) (*http.Client, error) {
+	agentCert, err := os.ReadFile(filepath.Join(secretsLocation, "agent.crt"))
 	if err != nil {
 		return nil, err
 	}
 
-	agentKey, err := os.ReadFile("agent.key")
+	agentKey, err := os.ReadFile(filepath.Join(secretsLocation, "agent.key"))
 	if err != nil {
 		return nil, err
 	}
@@ -193,12 +226,12 @@ func startHTTPServer(d *Daemon, debug bool) error {
 	}
 
 	// Load the expected server certificate.
-	cert, err := localtls.ReadCert("server.crt")
+	cert, err := localtls.ReadCert(filepath.Join(d.secretsLocation, "server.crt"))
 	if err != nil {
 		return fmt.Errorf("Failed to read client certificate: %w", err)
 	}
 
-	tlsConfig, err := serverTLSConfig()
+	tlsConfig, err := serverTLSConfig(d.secretsLocation)
 	if err != nil {
 		return fmt.Errorf("Failed to get TLS config: %w", err)
 	}
@@ -213,7 +246,7 @@ func startHTTPServer(d *Daemon, debug bool) error {
 			errChan <- err
 		}
 
-		l.Close()
+		_ = l.Close()
 	}()
 
 	return nil

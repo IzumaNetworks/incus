@@ -12,10 +12,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // GetNetworksLocalConfig returns a map associating each network name to its
@@ -53,8 +54,8 @@ func (c *ClusterTx) GetNonPendingNetworkIDs(ctx context.Context) (map[string]map
 	}
 
 	networks := []network{}
-	sql := "SELECT networks.id, networks.name, projects.name FROM networks JOIN projects on projects.id = networks.project_id WHERE NOT networks.state=?"
-	err := query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	stmt := "SELECT networks.id, networks.name, projects.name FROM networks JOIN projects on projects.id = networks.project_id WHERE NOT networks.state=?"
+	err := query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		n := network{}
 
 		err := scan(&n.id, &n.name, &n.projectName)
@@ -104,83 +105,121 @@ func (c *ClusterTx) GetCreatedNetworksByProject(ctx context.Context, projectName
 	return nets[projectName], nil
 }
 
+// NetworkInfo holds the full database record of a network, including per-member state.
+type NetworkInfo struct {
+	ID    int64
+	Info  *api.Network
+	Nodes map[int64]NetworkNode
+}
+
+// GetCreatedNetworksInfo returns records for all networks in state networkCreated across all projects,
+// keyed on project name and network ID.
+func (c *ClusterTx) GetCreatedNetworksInfo(ctx context.Context) (map[string]map[int64]NetworkInfo, error) {
+	return c.getCreatedNetworksInfo(ctx, "")
+}
+
 // getCreatedNetworks returns a map of api.Network associated to project and network ID.
 // Supports an optional projectName filter. If projectName is empty, all networks in created state are returned.
 func (c *ClusterTx) getCreatedNetworks(ctx context.Context, projectName string) (map[string]map[int64]api.Network, error) {
-	var sb strings.Builder
-	sb.WriteString(`SELECT projects.name, networks.id, networks.name, coalesce(networks.description, ''), networks.type, networks.state
-	FROM networks
-	JOIN projects on projects.id = networks.project_id
-	WHERE networks.state = ?
-	`)
-
-	args := []any{networkCreated}
-
-	if projectName != "" {
-		sb.WriteString(" AND projects.name = ?")
-		args = append(args, projectName)
-	}
-
-	rows, err := c.tx.QueryContext(ctx, sb.String(), args...)
+	networksInfo, err := c.getCreatedNetworksInfo(ctx, projectName)
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() { _ = rows.Close() }()
+	projectNetworks := make(map[string]map[int64]api.Network, len(networksInfo))
+	for projectName, networks := range networksInfo {
+		projectNetworks[projectName] = make(map[int64]api.Network, len(networks))
+		for networkID, record := range networks {
+			projectNetworks[projectName][networkID] = *record.Info
+		}
+	}
 
-	projectNetworks := make(map[string]map[int64]api.Network)
+	return projectNetworks, nil
+}
 
-	for i := 0; rows.Next(); i++ {
-		var projectName string
-		var networkID int64
-		var networkType NetworkType
-		var networkState NetworkState
-		var network api.Network
+// getCreatedNetworksInfo returns records for all networks in state networkCreated, keyed on project name
+// and network ID. Supports an optional projectName filter. If projectName is empty, all networks in
+// created state are returned.
+func (c *ClusterTx) getCreatedNetworksInfo(ctx context.Context, projectName string) (map[string]map[int64]NetworkInfo, error) {
+	// Get all created networks.
+	networkStateCreated := networkCreated
+	filter := cluster.NetworkFilter{State: &networkStateCreated}
+	if projectName != "" {
+		filter.Project = &projectName
+	}
 
-		err := rows.Scan(&projectName, &networkID, &network.Name, &network.Description, &networkType, &networkState)
+	dbNetworks, err := cluster.GetNetworks(ctx, c.tx, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	networksByID := make(map[int64]*NetworkInfo, len(dbNetworks))
+	for _, dbNetwork := range dbNetworks {
+		record := &NetworkInfo{
+			ID:    dbNetwork.ID,
+			Info:  &api.Network{Managed: true},
+			Nodes: map[int64]NetworkNode{},
+		}
+
+		record.Info.Name = dbNetwork.Name
+		record.Info.Description = dbNetwork.Description
+		record.Info.Project = dbNetwork.Project
+		record.Info.Config = map[string]string{}
+
+		// Populate Status and Type fields by converting from DB values.
+		record.Info.Status = NetworkStateToAPIStatus(dbNetwork.State)
+		networkFillType(record.Info, dbNetwork.Type)
+
+		networksByID[dbNetwork.ID] = record
+	}
+
+	// Populate config with both the global and local member entries.
+	globalNodeID := int64(0)
+	configFilters := make([]cluster.NetworkConfigFilter, 0, len(networksByID)*2)
+	for networkID := range networksByID {
+		configFilters = append(configFilters, cluster.NetworkConfigFilter{NodeID: &c.nodeID, NetworkID: &networkID}, cluster.NetworkConfigFilter{NodeID: &globalNodeID, NetworkID: &networkID})
+	}
+
+	if len(configFilters) > 0 {
+		dbConfigs, err := cluster.GetNetworkConfig(ctx, c.tx, configFilters...)
 		if err != nil {
 			return nil, err
 		}
 
-		// Populate Status and Type fields by converting from DB values.
-		network.Status = NetworkStateToAPIStatus(networkState)
-		networkFillType(&network, networkType)
-
-		if projectNetworks[projectName] != nil {
-			projectNetworks[projectName][networkID] = network
-		} else {
-			projectNetworks[projectName] = map[int64]api.Network{
-				networkID: network,
+		for _, dbConfig := range dbConfigs {
+			record, ok := networksByID[dbConfig.NetworkID]
+			if ok {
+				record.Info.Config[dbConfig.Key] = dbConfig.Value
 			}
 		}
 	}
 
-	err = rows.Err()
+	// Populate cluster member info.
+	dbNetworkNodes, err := cluster.GetNetworkNodes(ctx, c.tx)
 	if err != nil {
 		return nil, err
 	}
 
-	// Populate config.
-	for projectName, networks := range projectNetworks {
-		for networkID, network := range networks {
-			networkConfig, err := query.SelectConfig(ctx, c.tx, "networks_config", "network_id=? AND (node_id=? OR node_id IS NULL)", networkID, c.nodeID)
-			if err != nil {
-				return nil, err
+	for _, dbNetworkNode := range dbNetworkNodes {
+		record, ok := networksByID[dbNetworkNode.NetworkID]
+		if ok {
+			record.Nodes[dbNetworkNode.NodeID] = NetworkNode{
+				ID:    dbNetworkNode.NodeID,
+				Name:  dbNetworkNode.Name,
+				State: dbNetworkNode.State,
 			}
 
-			network.Config = networkConfig
-
-			nodes, err := c.NetworkNodes(ctx, networkID)
-			if err != nil {
-				return nil, err
-			}
-
-			for _, node := range nodes {
-				network.Locations = append(network.Locations, node.Name)
-			}
-
-			projectNetworks[projectName][networkID] = network
+			record.Info.Locations = append(record.Info.Locations, dbNetworkNode.Name)
 		}
+	}
+
+	projectNetworks := make(map[string]map[int64]NetworkInfo)
+	for networkID, record := range networksByID {
+		if projectNetworks[record.Info.Project] == nil {
+			projectNetworks[record.Info.Project] = map[int64]NetworkInfo{}
+		}
+
+		projectNetworks[record.Info.Project][networkID] = *record
 	}
 
 	return projectNetworks, nil
@@ -228,7 +267,7 @@ func (c *ClusterTx) GetNetworkNameAndProjectWithID(ctx context.Context, networkI
 
 // CreateNetworkConfig adds a new entry in the networks_config table.
 func (c *ClusterTx) CreateNetworkConfig(networkID, nodeID int64, config map[string]string) error {
-	return networkConfigAdd(c.tx, networkID, nodeID, config)
+	return c.networkConfigAdd(networkID, nodeID, config)
 }
 
 // NetworkNodeJoin adds a new entry in the networks_nodes table.
@@ -281,7 +320,7 @@ WHERE networks.id = ? AND networks.state = ?
 
 	configs := map[string]map[string]string{}
 	for _, node := range nodes {
-		config, err := query.SelectConfig(ctx, c.tx, "networks_config", "node_id=?", node.ID)
+		config, err := query.SelectConfig(ctx, c.tx, "networks_config", "network_id=? AND node_id=?", networkID, node.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -301,9 +340,9 @@ func (c *ClusterTx) CreatePendingNetwork(ctx context.Context, node string, proje
 		netType NetworkType
 	}{}
 
-	sql := "SELECT id, state, type FROM networks WHERE project_id = (SELECT id FROM projects WHERE name = ?) AND name=?"
+	stmt := "SELECT id, state, type FROM networks WHERE project_id = (SELECT id FROM projects WHERE name = ?) AND name=?"
 	count := 0
-	err := query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	err := query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		// Ensure that there is at most one network with the given name.
 		if count != 0 {
 			return errors.New("More than one network exists with the given name")
@@ -433,12 +472,12 @@ func (c *ClusterTx) networkNodeState(networkID int64, state NetworkState) error 
 func (c *ClusterTx) NetworkNodes(ctx context.Context, networkID int64) (map[int64]NetworkNode, error) {
 	nodes := []NetworkNode{}
 
-	sql := `
+	stmt := `
 		SELECT nodes.id, nodes.name, networks_nodes.state FROM nodes
 		JOIN networks_nodes ON networks_nodes.node_id = nodes.id
 		WHERE networks_nodes.network_id = ?
 	`
-	err := query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	err := query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		node := NetworkNode{}
 
 		err := scan(&node.ID, &node.Name, &node.State)
@@ -464,9 +503,9 @@ func (c *ClusterTx) NetworkNodes(ctx context.Context, networkID int64) (map[int6
 
 // GetNetworkURIs returns the URIs for the networks with the given project.
 func (c *ClusterTx) GetNetworkURIs(ctx context.Context, projectID int, project string) ([]string, error) {
-	sql := `SELECT networks.name from networks WHERE networks.project_id = ?`
+	stmt := `SELECT networks.name from networks WHERE networks.project_id = ?`
 
-	names, err := query.SelectStrings(ctx, c.tx, sql, projectID)
+	names, err := query.SelectStrings(ctx, c.tx, stmt, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("Unable to get URIs for network: %w", err)
 	}
@@ -547,7 +586,7 @@ func (c *ClusterTx) networks(ctx context.Context, project string, where string, 
 }
 
 // NetworkState indicates the state of the network or network node.
-type NetworkState int
+type NetworkState = cluster.NetworkState
 
 // Network state.
 const (
@@ -557,7 +596,7 @@ const (
 )
 
 // NetworkType indicates type of network.
-type NetworkType int
+type NetworkType = cluster.NetworkType
 
 // Network types.
 const (
@@ -603,13 +642,14 @@ func (c *ClusterTx) getNetworkByProjectAndName(ctx context.Context, projectName 
 // Returns network ID, network state, network type, and partially populated network info.
 func (c *ClusterTx) getPartialNetworkByProjectAndName(ctx context.Context, tx *ClusterTx, projectName string, networkName string, stateFilter NetworkState) (int64, NetworkState, NetworkType, *api.Network, error) {
 	var err error
-	var networkID int64 = int64(-1)
+	networkID := int64(-1)
 	var network api.Network
 	var networkState NetworkState
 	var networkType NetworkType
 
 	// Managed networks exist in the database.
 	network.Managed = true
+	network.Project = projectName
 
 	var q strings.Builder
 
@@ -698,6 +738,27 @@ func networkFillType(network *api.Network, netType NetworkType) {
 	}
 }
 
+// getNetworkType returns the type of the network with the given ID.
+func (c *ClusterTx) getNetworkType(ctx context.Context, id int64) (string, error) {
+	stmt := "SELECT type FROM networks WHERE id=?"
+	types, err := query.SelectIntegers(ctx, c.tx, stmt, id)
+	if err != nil {
+		return "", err
+	}
+
+	switch len(types) {
+	case 0:
+		return "", api.StatusErrorf(http.StatusNotFound, "Network not found")
+	case 1:
+		network := api.Network{}
+		networkFillType(&network, NetworkType(types[0]))
+
+		return network.Type, nil
+	default:
+		return "", errors.New("More than one network has the given id")
+	}
+}
+
 // getNetworkConfig populates the config map of the Network with the given ID.
 func (c *ClusterTx) getNetworkConfig(ctx context.Context, tx *ClusterTx, networkID int64, network *api.Network) error {
 	q := `
@@ -750,7 +811,7 @@ func (c *ClusterTx) CreateNetwork(ctx context.Context, projectName string, name 
 		return -1, err
 	}
 
-	err = networkConfigAdd(c.tx, id, c.nodeID, config)
+	err = c.networkConfigAdd(id, c.nodeID, config)
 	if err != nil {
 		return -1, err
 	}
@@ -775,7 +836,7 @@ func (c *ClusterTx) UpdateNetwork(ctx context.Context, project string, name, des
 		return err
 	}
 
-	err = networkConfigAdd(c.tx, id, c.nodeID, config)
+	err = c.networkConfigAdd(id, c.nodeID, config)
 	if err != nil {
 		return err
 	}
@@ -789,14 +850,19 @@ func (c *ClusterTx) UpdateNetworkDescription(id int64, description string) error
 	return err
 }
 
-func networkConfigAdd(tx *sql.Tx, networkID, nodeID int64, config map[string]string) error {
+func (c *ClusterTx) networkConfigAdd(networkID, nodeID int64, config map[string]string) error {
 	str := "INSERT INTO networks_config (network_id, node_id, key, value) VALUES(?, ?, ?, ?)"
-	stmt, err := tx.Prepare(str)
+	stmt, err := c.tx.Prepare(str)
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = stmt.Close() }()
+	defer logger.WarnOnError(stmt.Close, "Failed to close statement")
+
+	netType, err := c.getNetworkType(context.Background(), networkID)
+	if err != nil {
+		return err
+	}
 
 	for k, v := range config {
 		if v == "" {
@@ -804,7 +870,7 @@ func networkConfigAdd(tx *sql.Tx, networkID, nodeID int64, config map[string]str
 		}
 
 		var nodeIDValue any
-		if !IsNodeSpecificNetworkConfig(k) {
+		if !IsNodeSpecificNetworkConfig(netType, k) {
 			nodeIDValue = nil
 		} else {
 			nodeIDValue = nodeID
@@ -824,7 +890,8 @@ func networkConfigAdd(tx *sql.Tx, networkID, nodeID int64, config map[string]str
 func clearNetworkConfig(tx *sql.Tx, networkID, nodeID int64) error {
 	_, err := tx.Exec(
 		"DELETE FROM networks_config WHERE network_id=? AND (node_id=? OR node_id IS NULL)",
-		networkID, nodeID)
+		networkID, nodeID,
+	)
 	if err != nil {
 		return err
 	}
@@ -857,9 +924,9 @@ func (c *ClusterTx) RenameNetwork(ctx context.Context, project string, oldName s
 }
 
 // IsNodeSpecificNetworkConfig returns true for a given network config key, if
-// the key is node-specific. Otherwise false is returned.
-func IsNodeSpecificNetworkConfig(key string) bool {
-	if slices.Contains(nodeSpecificNetworkConfig, key) {
+// the key is node-specific for the network type. Otherwise false is returned.
+func IsNodeSpecificNetworkConfig(netType string, key string) bool {
+	if slices.Contains(nodeSpecificNetworkConfig(netType), key) {
 		return true
 	}
 
@@ -872,11 +939,11 @@ func IsNodeSpecificNetworkConfig(key string) bool {
 
 // StripNodeSpecificNetworkConfig returns a new network config map with all the
 // node-specific keys removed. The source map is left unchanged.
-func StripNodeSpecificNetworkConfig(config map[string]string) map[string]string {
+func StripNodeSpecificNetworkConfig(netType string, config map[string]string) map[string]string {
 	strippedConfig := make(map[string]string, len(config))
 
 	for key, value := range config {
-		if IsNodeSpecificNetworkConfig(key) {
+		if IsNodeSpecificNetworkConfig(netType, key) {
 			continue
 		}
 
@@ -887,11 +954,18 @@ func StripNodeSpecificNetworkConfig(config map[string]string) map[string]string 
 }
 
 // nodeSpecificNetworkConfig lists all static network config keys which are node-specific.
-var nodeSpecificNetworkConfig = []string{
-	"bgp.ipv4.nexthop",
-	"bgp.ipv6.nexthop",
-	"bridge.external_interfaces",
-	"parent",
+func nodeSpecificNetworkConfig(netType string) []string {
+	configKeys := []string{
+		"bgp.ipv4.nexthop",
+		"bgp.ipv6.nexthop",
+		"bridge.external_interfaces",
+	}
+
+	if netType != "ovn" {
+		configKeys = append(configKeys, "parent")
+	}
+
+	return configKeys
 }
 
 // nodeSpecificNetworkConfigRe lists dynamic network config keys which are node-specific.

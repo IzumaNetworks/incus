@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -17,13 +18,15 @@ import (
 	"github.com/kballard/go-shellquote"
 	"github.com/spf13/cobra"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/termios"
-	"github.com/lxc/incus/v6/shared/util"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/termios"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdConsole struct {
@@ -32,23 +35,27 @@ type cmdConsole struct {
 	flagForce   bool
 	flagShowLog bool
 	flagType    string
+
+	withLog bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdConsole) Command() *cobra.Command {
+var cmdConsoleUsage = u.Usage{u.Instance.Remote()}
+
+func (c *cmdConsole) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("console", i18n.G("[<remote>:]<instance>"))
+	cmd.Use = cli.U("console", cmdConsoleUsage...)
 	cmd.Short = i18n.G("Attach to instance consoles")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Attach to instance consoles
 
 This command allows you to interact with the boot console of an instance
-as well as retrieve past log entries from it.`))
+as well as retrieve past log entries from it.`,
+	))
 
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVarP(&c.flagForce, "force", "f", false, i18n.G("Forces a connection to the console, even if there is already an active session"))
-	cmd.Flags().BoolVar(&c.flagShowLog, "show-log", false, i18n.G("Retrieve the instance's console log"))
-	cmd.Flags().StringVarP(&c.flagType, "type", "t", c.global.defaultConsoleType(), i18n.G("Type of connection to establish: 'console' for serial console, 'vga' for SPICE graphical output")+"``")
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("Forces a connection to the console, even if there is already an active session"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagShowLog, "show-log", i18n.G("Retrieve the instance's console log"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagType, "type|t", c.global.defaultConsoleType(), "", i18n.G("Type of connection to establish: 'console' for serial console, 'vga' for SPICE graphical output"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return c.global.cmpInstances(toComplete)
@@ -105,33 +112,21 @@ func (er stdinMirror) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Run runs the actual command logic.
-func (c *cmdConsole) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
+func (c *cmdConsole) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdConsoleUsage, cmd, args)
+	if err != nil {
 		return err
 	}
+
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
 
 	// Validate flags.
 	if !slices.Contains([]string{"console", "vga"}, c.flagType) {
 		return fmt.Errorf(i18n.G("Unknown output type %q"), c.flagType)
 	}
 
-	// Connect to the daemon.
-	remote, name, err := conf.ParseRemote(args[0])
-	if err != nil {
-		return err
-	}
-
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
-
-	return c.console(d, name)
+	return c.console(d, instanceName)
 }
 
 func (c *cmdConsole) console(d incus.InstanceServer, name string) error {
@@ -180,7 +175,7 @@ func (c *cmdConsole) text(d incus.InstanceServer, name string) error {
 		return err
 	}
 
-	defer func() { _ = termios.Restore(cfd, oldTTYstate) }()
+	defer logger.WarnOnError(func() error { return termios.Restore(cfd, oldTTYstate) }, "Failed to restore terminal")
 
 	handler := c.controlSocketHandler
 
@@ -204,11 +199,20 @@ func (c *cmdConsole) text(d incus.InstanceServer, name string) error {
 	sendDisconnect := make(chan struct{})
 	defer close(sendDisconnect)
 
+	// Buffer websocket output so it doesn't interleave with the log
+	// content printed below.
+	var terminalOut io.WriteCloser = os.Stdout
+	var buffered *bufferedWriter
+	if c.withLog {
+		buffered = &bufferedWriter{out: os.Stdout}
+		terminalOut = buffered
+	}
+
 	consoleArgs := incus.InstanceConsoleArgs{
 		Terminal: &readWriteCloser{stdinMirror{
 			os.Stdin,
 			manualDisconnect, new(bool),
-		}, os.Stdout},
+		}, terminalOut},
 		Control:           handler,
 		ConsoleDisconnect: consoleDisconnect,
 	}
@@ -232,6 +236,33 @@ func (c *cmdConsole) text(d incus.InstanceServer, name string) error {
 	}
 
 	fmt.Print(i18n.G("To detach from the console, press: <ctrl>+a q") + "\n\r")
+
+	// With the websocket attached, fetch the existing console log,
+	// print it, then release any buffered websocket output. A small
+	// overlap is preferable to losing output produced before the attach.
+	if c.withLog {
+		logArgs := &incus.InstanceConsoleLogArgs{}
+		log, err := d.GetInstanceConsoleLog(name, logArgs)
+		if err != nil {
+			return err
+		}
+
+		content, err := io.ReadAll(log)
+		if err != nil {
+			return err
+		}
+
+		// In raw mode the terminal doesn't translate \n to \r\n, so
+		// normalize line endings before printing the log.
+		text := strings.ReplaceAll(string(content), "\r\n", "\n")
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+		fmt.Print(text)
+
+		err = buffered.Flush()
+		if err != nil {
+			return err
+		}
+	}
 
 	// Wait for the operation to complete
 	err = op.Wait()
@@ -299,7 +330,15 @@ func (c *cmdConsole) vga(d incus.InstanceServer, name string) error {
 			return err
 		}
 
-		defer func() { _ = os.Remove(path.Name()) }()
+		// The socket file is usually already removed by listener.Close(), so ignore not-exist errors.
+		defer logger.WarnOnError(func() error {
+			err := os.Remove(path.Name())
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+
+			return err
+		}, "Failed to remove temporary file")
 
 		socket = fmt.Sprintf("spice+unix://%s", path.Name())
 	} else {
@@ -372,9 +411,13 @@ func (c *cmdConsole) vga(d incus.InstanceServer, name string) error {
 
 		if preferredSpiceCmd != "" {
 			// preferredSpiceCmd takes a string where the SOCKET keyword is replaced with the path to the SPICE socket.
-			cmdSlice, err := shellquote.Split(strings.ReplaceAll(preferredSpiceCmd, "SOCKET", socket))
+			cmdSlice, err := shellquote.Split(preferredSpiceCmd)
 			if err != nil {
 				return err
+			}
+
+			for i, s := range cmdSlice {
+				cmdSlice[i] = strings.ReplaceAll(s, "SOCKET", socket)
 			}
 
 			cmd = exec.Command(cmdSlice[0], cmdSlice[1:]...)

@@ -101,6 +101,19 @@ func starlarkMarshal(input any, parent *starlark.Dict) (starlark.Value, error) {
 	case reflect.Bool:
 		sv = starlark.Bool(v.Bool())
 	case reflect.Array, reflect.Slice:
+		// We treat arrays and slices of bytes as Starlark bytes.
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			if v.Type().Kind() == reflect.Slice {
+				sv = starlark.Bytes(v.Bytes())
+			} else {
+				b := make([]byte, v.Len())
+				reflect.Copy(reflect.ValueOf(b), v)
+				sv = starlark.Bytes(b)
+			}
+
+			break
+		}
+
 		vlen := v.Len()
 		listElems := make([]starlark.Value, 0, vlen)
 
@@ -154,6 +167,15 @@ func starlarkMarshal(input any, parent *starlark.Dict) (starlark.Value, error) {
 
 			if !field.IsExported() {
 				continue
+			}
+
+			// Dereference embedded pointers so their fields get flattened into the parent.
+			if field.Anonymous && fieldValue.Kind() == reflect.Pointer {
+				if fieldValue.IsNil() {
+					continue
+				}
+
+				fieldValue = fieldValue.Elem()
 			}
 
 			if field.Anonymous && fieldValue.Kind() == reflect.Struct {
@@ -225,6 +247,8 @@ func StarlarkUnmarshal(input starlark.Value) (any, error) {
 		return float64(v), nil
 	case starlark.String:
 		return string(v), nil
+	case starlark.Bytes:
+		return []byte(v), nil
 	case *starlark.List:
 		length := v.Len()
 		result := make([]any, length)

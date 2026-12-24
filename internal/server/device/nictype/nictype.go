@@ -6,11 +6,11 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/internal/server/db"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // NICType resolves the NIC Type for the supplied NIC device config.
@@ -22,7 +22,7 @@ func NICType(s *state.State, deviceProjectName string, d deviceConfig.Device) (s
 	if d["type"] == "nic" {
 		if d["network"] != "" {
 			// Translate device's project name into a network project name.
-			networkProjectName, _, err := project.NetworkProject(s.DB.Cluster, deviceProjectName)
+			networkProjectName, _, err := project.NetworkProjectForName(s.DB.Cluster, deviceProjectName, d["network"])
 			if err != nil {
 				return "", fmt.Errorf("Failed to translate device project %q into network project: %w", deviceProjectName, err)
 			}

@@ -4,21 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 
 	"go.starlark.net/starlark"
 
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	internalInstance "github.com/lxc/incus/v6/internal/server/instance"
-	scriptletLoad "github.com/lxc/incus/v6/internal/server/scriptlet/load"
-	"github.com/lxc/incus/v6/internal/server/scriptlet/log"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	apiScriptlet "github.com/lxc/incus/v6/shared/api/scriptlet"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/scriptlet"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	internalInstance "github.com/lxc/incus/v7/internal/server/instance"
+	scriptletLoad "github.com/lxc/incus/v7/internal/server/scriptlet/load"
+	"github.com/lxc/incus/v7/internal/server/scriptlet/log"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	apiScriptlet "github.com/lxc/incus/v7/shared/api/scriptlet"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/scriptlet"
 )
 
 // InstancePlacementRun runs the instance placement scriptlet and returns the chosen cluster member target.
@@ -213,18 +215,100 @@ func InstancePlacementRun(ctx context.Context, l logger.Logger, s *state.State, 
 				}
 			}
 
-			objectDevices, err := dbCluster.GetAllInstanceDevices(ctx, tx.Tx())
+			objectIDs := make([]int, 0, len(objects))
+			for _, obj := range objects {
+				objectIDs = append(objectIDs, obj.ID)
+			}
+
+			// Load everything in bulk, per instance queries are too slow on a large cluster.
+			objectConfigs, err := dbCluster.GetConfig(ctx, tx.Tx(), "instances", "instance", dbCluster.ConfigFilter{ReferenceID: objectIDs})
+			if err != nil {
+				return err
+			}
+
+			objectDevices, err := dbCluster.GetDevices(ctx, tx.Tx(), "instances", "instance", dbCluster.DeviceFilter{ReferenceID: objectIDs})
+			if err != nil {
+				return err
+			}
+
+			objectProfiles, err := dbCluster.GetAllInstanceProfiles(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			profilesByID := map[int]dbCluster.Profile{}
+			for _, obj := range objects {
+				for _, profile := range objectProfiles[obj.ID] {
+					profilesByID[profile.ID] = profile
+				}
+			}
+
+			profiles := make([]dbCluster.Profile, 0, len(profilesByID))
+			for _, profile := range profilesByID {
+				profiles = append(profiles, profile)
+			}
+
+			profileConfigs, err := dbCluster.GetReferencedProfileConfigs(ctx, tx.Tx(), profiles)
+			if err != nil {
+				return err
+			}
+
+			profileDevices, err := dbCluster.GetReferencedProfileDevices(ctx, tx.Tx(), profiles)
 			if err != nil {
 				return err
 			}
 
 			// Convert the []Instances into []api.Instances.
 			for _, obj := range objects {
-				instance, err := obj.ToAPI(ctx, tx.Tx(), objectDevices, nil, nil)
+				instance, err := obj.ToAPI(ctx, tx.Tx(), objectConfigs, objectDevices, objectProfiles, profileConfigs, profileDevices)
 				if err != nil {
 					return err
 				}
 
+				instanceList = append(instanceList, *instance)
+			}
+
+			// Account for moves that have been decided but not completed yet.
+			for _, placement := range instancePlacementPending(project) {
+				isPlacement := func(inst api.Instance) bool {
+					return inst.Project == placement.project && inst.Name == placement.name
+				}
+
+				if location == "" {
+					for i := range instanceList {
+						if isPlacement(instanceList[i]) {
+							instanceList[i].Location = placement.target
+						}
+					}
+
+					continue
+				}
+
+				if placement.target != location {
+					instanceList = slices.DeleteFunc(instanceList, isPlacement)
+					continue
+				}
+
+				obj, err := dbCluster.GetInstance(ctx, tx.Tx(), placement.project, placement.name)
+				if api.StatusErrorCheck(err, http.StatusNotFound) {
+					continue
+				}
+
+				if err != nil {
+					return err
+				}
+
+				devices, err := dbCluster.GetDevices(ctx, tx.Tx(), "instances", "instance", dbCluster.DeviceFilter{ReferenceID: []int{obj.ID}})
+				if err != nil {
+					return err
+				}
+
+				instance, err := obj.ToAPI(ctx, tx.Tx(), nil, devices, nil, nil, nil)
+				if err != nil {
+					return err
+				}
+
+				instance.Location = placement.target
 				instanceList = append(instanceList, *instance)
 			}
 
@@ -260,6 +344,17 @@ func InstancePlacementRun(ctx context.Context, l logger.Logger, s *state.State, 
 		})
 		if err != nil {
 			return nil, err
+		}
+
+		// Account for moves that have been decided but not completed yet.
+		if locationName != "" {
+			for _, placement := range instancePlacementPending(projectName) {
+				if placement.target == locationName {
+					count++
+				} else if placement.source == locationName {
+					count--
+				}
+			}
 		}
 
 		rv, err := scriptlet.StarlarkMarshal(count)
@@ -336,7 +431,7 @@ func InstancePlacementRun(ctx context.Context, l logger.Logger, s *state.State, 
 			}
 
 			for i := range allMembers {
-				candidateMemberInfo, err := allMembers[i].ToAPI(ctx, tx, args)
+				candidateMemberInfo, err := db.APINodeInfo{NodeInfo: allMembers[i]}.ToAPI(ctx, tx, args)
 				if err != nil {
 					return err
 				}
@@ -434,7 +529,7 @@ func InstancePlacementRun(ctx context.Context, l logger.Logger, s *state.State, 
 		}
 
 		for i := range candidateMembers {
-			candidateMemberInfo, err := candidateMembers[i].ToAPI(ctx, tx, args)
+			candidateMemberInfo, err := db.APINodeInfo{NodeInfo: candidateMembers[i]}.ToAPI(ctx, tx, args)
 			if err != nil {
 				return err
 			}

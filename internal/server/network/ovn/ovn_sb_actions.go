@@ -8,8 +8,11 @@ import (
 	"strconv"
 	"strings"
 
-	ovnNB "github.com/lxc/incus/v6/internal/server/network/ovn/schema/ovn-nb"
-	ovnSB "github.com/lxc/incus/v6/internal/server/network/ovn/schema/ovn-sb"
+	ovsModel "github.com/ovn-kubernetes/libovsdb/model"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
+	ovnNB "github.com/lxc/incus/v7/internal/server/network/ovn/schema/ovn-nb"
+	ovnSB "github.com/lxc/incus/v7/internal/server/network/ovn/schema/ovn-sb"
 )
 
 // GetLogicalRouterPortActiveChassisHostname gets the hostname of the chassis managing the logical router port.
@@ -39,6 +42,41 @@ func (o *SB) GetLogicalRouterPortActiveChassisHostname(ctx context.Context, ovnR
 	}
 
 	return chassis.Hostname, nil
+}
+
+// DeleteMACBindings deletes the dynamic MAC bindings for the provided IPs on the specified logical port.
+func (o *SB) DeleteMACBindings(ctx context.Context, portName OVNRouterPort, ips ...net.IP) error {
+	if len(ips) == 0 {
+		return nil
+	}
+
+	var operations []ovsdb.Operation
+	for _, ip := range ips {
+		mb := ovnSB.MACBinding{}
+		ops, err := o.client.WhereAll(
+			&mb,
+			ovsModel.Condition{Field: &mb.LogicalPort, Function: ovsdb.ConditionEqual, Value: string(portName)},
+			ovsModel.Condition{Field: &mb.IP, Function: ovsdb.ConditionEqual, Value: ip.String()},
+		).Delete()
+		if err != nil {
+			return err
+		}
+
+		operations = append(operations, ops...)
+	}
+
+	// Apply the changes.
+	reply, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(reply, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // GetServiceHealth returns the current health record for a particular server and port.
@@ -72,7 +110,7 @@ func (o *SB) CheckLoadBalancerOnline(ctx context.Context, lb ovnNB.LoadBalancer)
 	}
 
 	for _, v := range lb.Vips {
-		for _, backend := range strings.Split(v, ",") {
+		for backend := range strings.SplitSeq(v, ",") {
 			host, port, err := net.SplitHostPort(backend)
 			if err != nil {
 				return false, err

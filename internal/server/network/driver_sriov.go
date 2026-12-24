@@ -1,14 +1,16 @@
 package network
 
 import (
+	"errors"
 	"fmt"
 
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // sriov represents an sriov network.
@@ -28,6 +30,7 @@ func (n *sriov) Validate(config map[string]string, clientType request.ClientType
 		//
 		// ---
 		// type: string
+		// scope: local
 		// condition: -
 		// shortdesc: Parent interface to create `sriov` NICs on
 		"parent": validate.Required(validate.IsNotEmpty, validate.IsInterfaceName),
@@ -48,6 +51,22 @@ func (n *sriov) Validate(config map[string]string, clientType request.ClientType
 		// shortdesc: The VLAN ID to attach to
 		"vlan": validate.Optional(validate.IsNetworkVLAN),
 
+		// gendoc:generate(entity=network_sriov, group=common, key=failover)
+		//
+		// ---
+		// type: string
+		// scope: local
+		// condition: -
+		// shortdesc: Failover bridge to use when live-migrating `sriov` NICs
+		"failover": validate.Optional(validate.IsInterfaceName),
+
+		// gendoc:generate(entity=network_sriov, group=common, key=variant)
+		//
+		// ---
+		// type: string
+		// shortdesc: VFIO variant to use (registers `sriov` NICs with the generic `vfio-pci` driver if unset, or with `mlx5_vfio_pci` if set to `mlx5`)
+		"variant": validate.Optional(validate.IsOneOf("mlx5")),
+
 		// gendoc:generate(entity=network_sriov, group=common, key=user.*)
 		//
 		// ---
@@ -61,6 +80,10 @@ func (n *sriov) Validate(config map[string]string, clientType request.ClientType
 		return err
 	}
 
+	if config["failover"] != "" && config["variant"] != "" {
+		return errors.New("Failover bridges cannot be used when a VFIO variant is set")
+	}
+
 	return nil
 }
 
@@ -68,7 +91,7 @@ func (n *sriov) Validate(config map[string]string, clientType request.ClientType
 func (n *sriov) Delete(clientType request.ClientType) error {
 	n.logger.Debug("Delete", logger.Ctx{"clientType": clientType})
 
-	return n.common.delete(clientType)
+	return n.delete(clientType)
 }
 
 // Rename renames a network.
@@ -76,9 +99,35 @@ func (n *sriov) Rename(newName string) error {
 	n.logger.Debug("Rename", logger.Ctx{"newName": newName})
 
 	// Rename common steps.
-	err := n.common.rename(newName)
+	err := n.rename(newName)
 	if err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// checkParent checks that the parent is usable for the network.
+func (n *sriov) checkParent(parent string) error {
+	if !InterfaceExists(parent) {
+		return fmt.Errorf("Parent interface %q not found", parent)
+	}
+
+	return nil
+}
+
+// checkFailover checks that the failover is usable for the network.
+func (n *sriov) checkFailover(failover string) error {
+	if failover == "" {
+		return nil
+	}
+
+	if !IsNativeBridge(failover) {
+		// Check whether a non-native managed bridge exists.
+		_, err := LoadByName(n.state, api.ProjectDefaultName, failover)
+		if err != nil {
+			return fmt.Errorf("Failover network %q not found", failover)
+		}
 	}
 
 	return nil
@@ -93,8 +142,14 @@ func (n *sriov) Start() error {
 
 	reverter.Add(func() { n.setUnavailable() })
 
-	if !InterfaceExists(n.config["parent"]) {
-		return fmt.Errorf("Parent interface %q not found", n.config["parent"])
+	err := n.checkParent(n.config["parent"])
+	if err != nil {
+		return err
+	}
+
+	err = n.checkFailover(n.config["failover"])
+	if err != nil {
+		return err
 	}
 
 	reverter.Success()
@@ -117,7 +172,7 @@ func (n *sriov) Stop() error {
 func (n *sriov) Update(newNetwork api.NetworkPut, targetNode string, clientType request.ClientType) error {
 	n.logger.Debug("Update", logger.Ctx{"clientType": clientType, "newNetwork": newNetwork})
 
-	dbUpdateNeeded, _, oldNetwork, err := n.common.configChanged(newNetwork)
+	dbUpdateNeeded, changedKeys, oldNetwork, err := n.configChanged(newNetwork)
 	if err != nil {
 		return err
 	}
@@ -130,7 +185,7 @@ func (n *sriov) Update(newNetwork api.NetworkPut, targetNode string, clientType 
 	// pending, then don't apply the new settings to the node, just to the database record (ready for the
 	// actual global create request to be initiated).
 	if n.Status() == api.NetworkStatusPending || n.LocalStatus() == api.NetworkStatusPending {
-		return n.common.update(newNetwork, targetNode, clientType)
+		return n.update(newNetwork, targetNode, clientType, cluster.NotifyAll)
 	}
 
 	reverter := revert.New()
@@ -139,11 +194,27 @@ func (n *sriov) Update(newNetwork api.NetworkPut, targetNode string, clientType 
 	// Define a function which reverts everything.
 	reverter.Add(func() {
 		// Reset changes to all nodes and database.
-		_ = n.common.update(oldNetwork, targetNode, clientType)
+		_ = n.update(oldNetwork, targetNode, clientType, cluster.NotifyAll)
 	})
 
+	for _, k := range changedKeys {
+		switch k {
+		case "parent":
+			err = n.checkParent(newNetwork.Config["parent"])
+			if err != nil {
+				return err
+			}
+
+		case "failover":
+			err = n.checkFailover(newNetwork.Config["failover"])
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	// Apply changes to all nodes and database.
-	err = n.common.update(newNetwork, targetNode, clientType)
+	err = n.update(newNetwork, targetNode, clientType, cluster.NotifyAll)
 	if err != nil {
 		return err
 	}

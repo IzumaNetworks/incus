@@ -2,16 +2,16 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 func templatesApply(path string) ([]string, error) {
@@ -27,7 +27,7 @@ func templatesApply(path string) ([]string, error) {
 	}
 
 	metadata := &api.ImageMetadata{}
-	err = yaml.Unmarshal(content, metadata)
+	err = yaml.Load(content, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("Could not parse metadata.yaml: %w", err)
 	}
@@ -36,6 +36,10 @@ func templatesApply(path string) ([]string, error) {
 	files := []string{}
 	for tplPath, tpl := range metadata.Templates {
 		err = func(tplPath string, tpl *api.ImageMetadataTemplate) error {
+			if tpl == nil {
+				return nil
+			}
+
 			filePath := filepath.Join(path, fmt.Sprintf("%s.out", tpl.Template))
 
 			if !util.PathExists(filePath) {
@@ -115,7 +119,7 @@ func templatesApply(path string) ([]string, error) {
 					return err
 				}
 			}
-			defer func() { _ = w.Close() }()
+			defer logger.WarnOnErrorExcept(w.Close, []error{os.ErrClosed}, "Failed to close file")
 
 			// Do the copy.
 			src, err := os.Open(filePath)
@@ -123,9 +127,9 @@ func templatesApply(path string) ([]string, error) {
 				return err
 			}
 
-			defer func() { _ = src.Close() }()
+			defer logger.WarnOnError(src.Close, "Failed to close source file")
 
-			_, err = io.Copy(w, src)
+			_, err = util.SafeCopy(w, src)
 			if err != nil {
 				return err
 			}

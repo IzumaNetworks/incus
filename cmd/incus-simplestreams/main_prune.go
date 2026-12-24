@@ -12,8 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/shared/simplestreams"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/simplestreams"
 )
 
 type cmdPrune struct {
@@ -24,12 +24,11 @@ type cmdPrune struct {
 	flagVerbose   bool
 }
 
-// Command generates the command definition.
-func (c *cmdPrune) Command() *cobra.Command {
+func (c *cmdPrune) command() *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Use = "prune"
 	cmd.Short = "Clean up obsolete files and data"
-	cmd.Long = cli.FormatSection("Description",
+	cmd.Long = cli.FormatSection("Description:",
 		`Cleans up obsolete tarball files and removes outdated versions of a product
 
 The prune command scans the project directory for tarball files that do not have corresponding references
@@ -37,7 +36,7 @@ in the 'images.json' file. Any tarball file that is not listed in images.json is
 and will be deleted.
 Additionally this command will delete older images, keeping a configurable number of older images per product.`)
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 	cmd.Flags().BoolVarP(&c.flagDryRun, "dry-run", "d", false, "Preview changes without executing actual operations")
 	cmd.Flags().IntVarP(&c.flagRetention, "retention", "r", 2, "Number of older versions of the product to preserve"+"``")
 	cmd.Flags().BoolVarP(&c.flagVerbose, "verbose", "v", false, "Show all information messages")
@@ -45,10 +44,9 @@ Additionally this command will delete older images, keeping a configurable numbe
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdPrune) Run(cmd *cobra.Command, args []string) error {
+func (c *cmdPrune) run(cmd *cobra.Command, args []string) error {
 	// Quick checks.
-	exit, err := c.global.CheckArgs(cmd, args, 0, 0)
+	exit, err := cli.CheckArgs(cmd, args, 0, 0)
 	if exit {
 		return err
 	}
@@ -157,8 +155,7 @@ func (c *cmdPrune) prune() error {
 
 		updatedVersions := map[string]simplestreams.ProductVersion{}
 		iteration := 0
-		for i := len(versionNames) - 1; i >= 0; i-- {
-			version := versionNames[i]
+		for _, version := range slices.Backward(versionNames) {
 			if iteration <= c.flagRetention {
 				updatedVersions[version] = product.Versions[version]
 			} else if c.flagVerbose {

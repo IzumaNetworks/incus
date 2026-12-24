@@ -2,6 +2,7 @@ package incus
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,18 +13,22 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/websocket"
 	"github.com/pkg/sftp"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/cancel"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/tcp"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/ws"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/cancel"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/tcp"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/ws"
 )
 
 // Instance handling functions.
@@ -581,10 +586,10 @@ func (r *ProtocolIncus) CreateInstanceFromBackup(args InstanceBackupArgs) (Opera
 		return nil, err
 	}
 
-	defer func() { _ = resp.Body.Close() }()
+	defer logger.WarnOnError(resp.Body.Close, "Failed to close response body")
 
 	// Handle errors
-	response, _, err := incusParseResponse(resp)
+	response, _, err := r.parseResponse(resp)
 	if err != nil {
 		return nil, err
 	}
@@ -709,6 +714,10 @@ func (r *ProtocolIncus) tryCreateInstance(req api.InstancesPost, urls []string, 
 		select {
 		case err = <-chConnect:
 		case err = <-chWait:
+			// The source being done doesn't tell us how the target fared.
+			if err == nil {
+				err = <-chConnect
+			}
 		}
 
 		rop.err = err
@@ -876,6 +885,17 @@ func (r *ProtocolIncus) CopyInstance(source InstanceServer, instance api.Instanc
 		AllowInconsistent: req.Source.AllowInconsistent,
 	}
 
+	// When dependent volumes are supported, Devices are sent to the
+	// migration source to allow overriding the per-device pools.
+	if source.HasExtension("dependent") {
+		sourceReq.Devices = req.Devices
+	}
+
+	// Leave the source paused once the live migration completes.
+	if args != nil && args.KeepPaused && source.HasExtension("instance_migration_keep_paused") {
+		sourceReq.KeepPaused = true
+	}
+
 	// Push mode migration
 	if args != nil && args.Mode == "push" {
 		// Get target server connection information
@@ -997,6 +1017,13 @@ func (r *ProtocolIncus) UpdateInstance(name string, instance api.InstancePut, ET
 		return nil, err
 	}
 
+	if instance.DiskOnly {
+		err = r.CheckExtension("instance_snapshot_disk_only_restore")
+		if err != nil {
+			return nil, errors.New("The server is missing the required \"instance_snapshot_disk_only_restore\" API extension")
+		}
+	}
+
 	// Send the request
 	op, _, err := r.queryOperation("PUT", fmt.Sprintf("%s/%s", path, url.PathEscape(name)), instance, ETag)
 	if err != nil {
@@ -1103,6 +1130,10 @@ func (r *ProtocolIncus) tryMigrateInstance(source InstanceServer, name string, r
 		select {
 		case err = <-chConnect:
 		case err = <-chWait:
+			// The source being done doesn't tell us how the target fared.
+			if err == nil {
+				err = <-chConnect
+			}
 		}
 
 		rop.err = err
@@ -1246,7 +1277,7 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 		if outputFiles["1"] != "" {
 			reader, _ := r.getInstanceExecOutputLogFile(instanceName, filepath.Base(outputFiles["1"]))
 			if args.Stdout != nil {
-				_, errCopy := io.Copy(args.Stdout, reader)
+				_, errCopy := util.SafeCopy(args.Stdout, reader)
 				// Regardless of errCopy value, we want to delete the file after a copy operation
 				errDelete := r.deleteInstanceExecOutputLogFile(instanceName, filepath.Base(outputFiles["1"]))
 				if errDelete != nil {
@@ -1267,7 +1298,7 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 		if outputFiles["2"] != "" {
 			reader, _ := r.getInstanceExecOutputLogFile(instanceName, filepath.Base(outputFiles["2"]))
 			if args.Stderr != nil {
-				_, errCopy := io.Copy(args.Stderr, reader)
+				_, errCopy := util.SafeCopy(args.Stderr, reader)
 				errDelete := r.deleteInstanceExecOutputLogFile(instanceName, filepath.Base(outputFiles["1"]))
 				if errDelete != nil {
 					return nil, errDelete
@@ -1285,11 +1316,35 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 		}
 	}
 
+	// Figure out which websockets are needed.
+	wsNames := []string{}
 	if fds[api.SecretNameControl] != "" {
-		conn, err := r.GetOperationWebsocket(opAPI.ID, fds[api.SecretNameControl])
-		if err != nil {
-			return nil, err
+		wsNames = append(wsNames, api.SecretNameControl)
+	}
+
+	if exec.Interactive {
+		if fds["0"] != "" && args.Stdin != nil && args.Stdout != nil {
+			wsNames = append(wsNames, "0")
 		}
+	} else {
+		for _, name := range []string{"0", "1", "2"} {
+			if fds[name] != "" {
+				wsNames = append(wsNames, name)
+			}
+		}
+	}
+
+	// Connect to all of them concurrently as the server waits for the full set before starting the command.
+	conns, err := r.getExecWebsockets(opAPI.ID, fds, wsNames)
+	if err != nil {
+		return nil, err
+	}
+
+	if conns[api.SecretNameControl] != nil {
+		conn := conns[api.SecretNameControl]
+
+		// The server only sends pings on this connection.
+		conn.SetReadLimit(ws.ControlMessageMaxSize)
 
 		go func() {
 			_, _, _ = conn.ReadMessage() // Consume pings from server.
@@ -1303,81 +1358,65 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 
 	if exec.Interactive {
 		// Handle interactive sections
-		if args.Stdin != nil && args.Stdout != nil {
-			// Connect to the websocket
-			conn, err := r.GetOperationWebsocket(opAPI.ID, fds["0"])
-			if err != nil {
-				return nil, err
-			}
-
-			// And attach stdin and stdout to it
+		conn := conns["0"]
+		if conn != nil {
+			// Attach stdin and stdout to it
 			go func() {
 				ws.MirrorRead(conn, args.Stdin)
-				<-ws.MirrorWrite(conn, args.Stdout)
+				<-ws.MirrorDone(ws.MirrorWrite(conn, args.Stdout))
 				_ = conn.Close()
 
 				if args.DataDone != nil {
 					close(args.DataDone)
 				}
 			}()
-		} else {
-			if args.DataDone != nil {
-				close(args.DataDone)
-			}
+		} else if args.DataDone != nil {
+			close(args.DataDone)
 		}
 	} else {
 		// Handle non-interactive sessions
+		var stdinDone <-chan struct{}
 		dones := make(map[int]chan error)
-		conns := []*websocket.Conn{}
+		stdConns := map[int]*websocket.Conn{}
 
 		// Handle stdin
-		if fds["0"] != "" {
-			conn, err := r.GetOperationWebsocket(opAPI.ID, fds["0"])
-			if err != nil {
-				return nil, err
-			}
+		if conns["0"] != nil {
+			conn := conns["0"]
+
+			// The server only sends pings on this connection.
+			conn.SetReadLimit(ws.ControlMessageMaxSize)
 
 			go func() {
 				_, _, _ = conn.ReadMessage() // Consume pings from server.
 			}()
 
-			conns = append(conns, conn)
-			dones[0] = ws.MirrorRead(conn, args.Stdin)
+			stdConns[0] = conn
+			stdinDone = ws.MirrorDone(ws.MirrorRead(conn, args.Stdin))
 		}
 
 		waitConns := 0 // Used for keeping track of when stdout and stderr have finished.
 
 		// Handle stdout
-		if fds["1"] != "" {
-			conn, err := r.GetOperationWebsocket(opAPI.ID, fds["1"])
-			if err != nil {
-				return nil, err
-			}
-
+		if conns["1"] != nil {
 			// Discard Stdout from remote command if output writer not supplied.
 			if args.Stdout == nil {
 				args.Stdout = io.Discard
 			}
 
-			conns = append(conns, conn)
-			dones[1] = ws.MirrorWrite(conn, args.Stdout)
+			stdConns[1] = conns["1"]
+			dones[1] = ws.MirrorWrite(conns["1"], args.Stdout)
 			waitConns++
 		}
 
 		// Handle stderr
-		if fds["2"] != "" {
-			conn, err := r.GetOperationWebsocket(opAPI.ID, fds["2"])
-			if err != nil {
-				return nil, err
-			}
-
+		if conns["2"] != nil {
 			// Discard Stderr from remote command if output writer not supplied.
 			if args.Stderr == nil {
 				args.Stderr = io.Discard
 			}
 
-			conns = append(conns, conn)
-			dones[2] = ws.MirrorWrite(conn, args.Stderr)
+			stdConns[2] = conns["2"]
+			dones[2] = ws.MirrorWrite(conns["2"], args.Stderr)
 			waitConns++
 		}
 
@@ -1385,25 +1424,32 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 		go func() {
 			for {
 				select {
-				case <-dones[0]:
-					// Handle stdin finish, but don't wait for it if output channels
-					// have all finished.
-					dones[0] = nil
-					_ = conns[0].Close()
-				case <-dones[1]:
+				case <-stdinDone:
+					// Keep the websocket open, closing it now can drop data still in transit.
+					stdinDone = nil
+				case err := <-dones[1]:
 					dones[1] = nil
-					_ = conns[1].Close()
+					_ = stdConns[1].Close()
 					waitConns--
-				case <-dones[2]:
+
+					if err != nil && args.DataErr == nil {
+						args.DataErr = err
+					}
+
+				case err := <-dones[2]:
 					dones[2] = nil
-					_ = conns[2].Close()
+					_ = stdConns[2].Close()
 					waitConns--
+
+					if err != nil && args.DataErr == nil {
+						args.DataErr = err
+					}
 				}
 
 				if waitConns <= 0 {
-					// Close stdin websocket if defined and not already closed.
-					if dones[0] != nil {
-						conns[0].Close()
+					// Close stdin websocket if defined.
+					if stdConns[0] != nil {
+						_ = stdConns[0].Close()
 					}
 
 					break
@@ -1417,6 +1463,57 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 	}
 
 	return op, nil
+}
+
+// getExecWebsockets connects to the named exec websockets concurrently, closing them all on failure.
+func (r *ProtocolIncus) getExecWebsockets(opID string, fds map[string]string, names []string) (map[string]*websocket.Conn, error) {
+	var wg sync.WaitGroup
+	var lock sync.Mutex
+	errs := map[string]error{}
+	conns := map[string]*websocket.Conn{}
+
+	for _, name := range names {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			conn, err := r.GetOperationWebsocket(opID, fds[name])
+
+			lock.Lock()
+			defer lock.Unlock()
+
+			if err != nil {
+				errs[name] = err
+				return
+			}
+
+			conns[name] = conn
+		}()
+	}
+
+	wg.Wait()
+
+	// A short command can finish before the optional control websocket connects.
+	if len(errs) == 1 && errs[api.SecretNameControl] != nil {
+		op, _, err := r.GetOperation(opID)
+		if err == nil && op.StatusCode.IsFinal() {
+			delete(errs, api.SecretNameControl)
+		}
+	}
+
+	for _, name := range names {
+		if errs[name] == nil {
+			continue
+		}
+
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+
+		return nil, errs[name]
+	}
+
+	return conns, nil
 }
 
 // GetInstanceFile retrieves the provided path from the instance.
@@ -1442,7 +1539,8 @@ func (r *ProtocolIncus) GetInstanceFile(instanceName string, filePath string) (i
 	if r.IsAgent() {
 		requestURL, err = urlEncode(
 			fmt.Sprintf("%s/1.0/files", r.httpBaseURL.String()),
-			map[string]string{"path": filePath})
+			map[string]string{"path": filePath},
+		)
 	} else {
 		var path string
 
@@ -1454,7 +1552,8 @@ func (r *ProtocolIncus) GetInstanceFile(instanceName string, filePath string) (i
 		// Prepare the HTTP request
 		requestURL, err = urlEncode(
 			fmt.Sprintf("%s/1.0%s/%s/files", r.httpBaseURL.String(), path, url.PathEscape(instanceName)),
-			map[string]string{"path": filePath})
+			map[string]string{"path": filePath},
+		)
 	}
 
 	if err != nil {
@@ -1479,7 +1578,7 @@ func (r *ProtocolIncus) GetInstanceFile(instanceName string, filePath string) (i
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1600,7 +1699,7 @@ func (r *ProtocolIncus) CreateInstanceFile(instanceName string, filePath string,
 	}
 
 	// Check the return value for a cleaner error
-	_, _, err = incusParseResponse(resp)
+	_, _, err = r.parseResponse(resp)
 	if err != nil {
 		return err
 	}
@@ -1642,8 +1741,8 @@ func (r *ProtocolIncus) DeleteInstanceFile(instanceName string, filePath string)
 	return nil
 }
 
-// rawSFTPConn connects to the apiURL, upgrades to an SFTP raw connection and returns it.
-func (r *ProtocolIncus) rawSFTPConn(apiURL *url.URL) (net.Conn, error) {
+// rawConn connects to the apiURL, upgrades to the requested protocol and returns it.
+func (r *ProtocolIncus) rawConn(method string, apiURL *url.URL, protocol string, data any) (net.Conn, error) {
 	// Get the HTTP transport.
 	httpTransport, err := r.getUnderlyingHTTPTransport()
 	if err != nil {
@@ -1651,7 +1750,7 @@ func (r *ProtocolIncus) rawSFTPConn(apiURL *url.URL) (net.Conn, error) {
 	}
 
 	req := &http.Request{
-		Method:     http.MethodGet,
+		Method:     method,
 		URL:        apiURL,
 		Proto:      "HTTP/1.1",
 		ProtoMajor: 1,
@@ -1660,18 +1759,36 @@ func (r *ProtocolIncus) rawSFTPConn(apiURL *url.URL) (net.Conn, error) {
 		Host:       apiURL.Host,
 	}
 
-	req.Header["Upgrade"] = []string{"sftp"}
+	req.Header["Upgrade"] = []string{protocol}
 	req.Header["Connection"] = []string{"Upgrade"}
 
+	// Add the request body.
+	if data != nil {
+		body, err := json.Marshal(data)
+		if err != nil {
+			return nil, err
+		}
+
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.ContentLength = int64(len(body))
+		req.Header.Set("Content-Type", "application/json")
+	}
+
 	r.addClientHeaders(req)
+
+	// Add the default port if missing as the raw dialers don't apply it.
+	addr := apiURL.Host
+	if apiURL.Port() == "" {
+		addr = net.JoinHostPort(apiURL.Hostname(), "443")
+	}
 
 	// Establish the connection.
 	var conn net.Conn
 
 	if httpTransport.TLSClientConfig != nil {
-		conn, err = httpTransport.DialTLSContext(context.Background(), "tcp", apiURL.Host)
+		conn, err = httpTransport.DialTLSContext(context.Background(), "tcp", addr)
 	} else {
-		conn, err = httpTransport.DialContext(context.Background(), "tcp", apiURL.Host)
+		conn, err = httpTransport.DialContext(context.Background(), "tcp", addr)
 	}
 
 	if err != nil {
@@ -1697,17 +1814,53 @@ func (r *ProtocolIncus) rawSFTPConn(apiURL *url.URL) (net.Conn, error) {
 	}
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if resp.Header.Get("Upgrade") != "sftp" {
+	if resp.Header.Get("Upgrade") != protocol {
 		return nil, errors.New("Missing or unexpected Upgrade header in response")
 	}
 
-	return conn, err
+	return conn, nil
+}
+
+// GetInstanceNBDConn returns a connection to the instance's NBD endpoint exposing all of its disks.
+func (r *ProtocolIncus) GetInstanceNBDConn(instanceName string, args InstanceNBDArgs) (net.Conn, error) {
+	if !r.HasExtension("instance_nbd") {
+		return nil, errors.New(`The server is missing the required "instance_nbd" API extension`)
+	}
+
+	apiURL := api.NewURL()
+	apiURL.URL = r.httpBaseURL // Preload the URL with the client base URL.
+	apiURL.Path("1.0", "instances", instanceName, "nbd")
+
+	values := apiURL.Query()
+	if args.Reuse {
+		values.Set("reuse", "1")
+	}
+
+	apiURL.RawQuery = values.Encode()
+
+	r.setURLQueryAttributes(&apiURL.URL)
+
+	return r.rawConn(http.MethodGet, &apiURL.URL, "nbd", nil)
+}
+
+// GetInstancePortForwardConn returns a connection to the given address and TCP port inside of the instance.
+func (r *ProtocolIncus) GetInstancePortForwardConn(instanceName string, forward api.InstancePortForwardPost) (net.Conn, error) {
+	if !r.HasExtension("instance_port_forward") {
+		return nil, errors.New(`The server is missing the required "instance_port_forward" API extension`)
+	}
+
+	apiURL := api.NewURL()
+	apiURL.URL = r.httpBaseURL // Preload the URL with the client base URL.
+	apiURL.Path("1.0", "instances", instanceName, "port-forward")
+	r.setURLQueryAttributes(&apiURL.URL)
+
+	return r.rawConn(http.MethodPost, &apiURL.URL, "tcp", forward)
 }
 
 // GetInstanceFileSFTPConn returns a connection to the instance's SFTP endpoint.
@@ -1717,7 +1870,7 @@ func (r *ProtocolIncus) GetInstanceFileSFTPConn(instanceName string) (net.Conn, 
 	apiURL.Path("1.0", "instances", instanceName, "sftp")
 	r.setURLQueryAttributes(&apiURL.URL)
 
-	return r.rawSFTPConn(&apiURL.URL)
+	return r.rawConn(http.MethodGet, &apiURL.URL, "sftp", nil)
 }
 
 // GetInstanceFileSFTP returns an SFTP connection to the instance.
@@ -2295,7 +2448,7 @@ func (r *ProtocolIncus) GetInstanceLogfile(name string, filename string) (io.Rea
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2355,7 +2508,7 @@ func (r *ProtocolIncus) getInstanceExecOutputLogFile(name string, filename strin
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2480,7 +2633,7 @@ func (r *ProtocolIncus) GetInstanceTemplateFile(instanceName string, templateNam
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2527,7 +2680,7 @@ func (r *ProtocolIncus) CreateInstanceTemplateFile(instanceName string, template
 	resp, err := r.DoHTTP(req)
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return err
 		}
@@ -2636,7 +2789,7 @@ func (r *ProtocolIncus) ConsoleInstance(instanceName string, console api.Instanc
 	// And attach stdin and stdout to it
 	go func() {
 		_, writeDone := ws.Mirror(conn, args.Terminal)
-		<-writeDone
+		<-ws.MirrorDone(writeDone)
 		_ = conn.Close()
 	}()
 
@@ -2732,7 +2885,7 @@ func (r *ProtocolIncus) ConsoleInstanceDynamic(instanceName string, console api.
 
 		// Attach reader/writer.
 		_, writeDone := ws.Mirror(conn, rwc)
-		<-writeDone
+		<-ws.MirrorDone(writeDone)
 		_ = conn.Close()
 
 		return nil
@@ -2775,7 +2928,7 @@ func (r *ProtocolIncus) GetInstanceConsoleLog(instanceName string, _ *InstanceCo
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2963,11 +3116,11 @@ func (r *ProtocolIncus) GetInstanceBackupFile(instanceName string, name string, 
 		return nil, err
 	}
 
-	defer func() { _ = response.Body.Close() }()
+	defer logger.WarnOnError(response.Body.Close, "Failed to close response body")
 	defer close(doneCh)
 
 	if response.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(response)
+		_, _, err := r.parseResponse(response)
 		if err != nil {
 			return nil, err
 		}
@@ -2987,7 +3140,7 @@ func (r *ProtocolIncus) GetInstanceBackupFile(instanceName string, name string, 
 		}
 	}
 
-	size, err := io.Copy(req.BackupFile, body)
+	size, err := util.SafeCopy(req.BackupFile, body)
 	if err != nil {
 		return nil, err
 	}
@@ -2996,6 +3149,75 @@ func (r *ProtocolIncus) GetInstanceBackupFile(instanceName string, name string, 
 	resp.Size = size
 
 	return &resp, nil
+}
+
+// CreateInstanceBackupStream requests that Incus creates and returns new direct backup for the
+// instance.
+func (r *ProtocolIncus) CreateInstanceBackupStream(instanceName string, backup api.InstanceBackupsPost, req *BackupFileRequest) error {
+	if !r.HasExtension("direct_backup") {
+		return errors.New("The server is missing the required \"direct_backup\" API extension")
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeAny)
+	if err != nil {
+		return err
+	}
+
+	// Build the URL
+	uri := fmt.Sprintf("%s/1.0%s/%s/backups", r.httpBaseURL.String(), path, url.PathEscape(instanceName))
+	if r.project != "" {
+		uri += fmt.Sprintf("?project=%s", url.QueryEscape(r.project))
+	}
+
+	// Encode the backup data
+	buf := bytes.Buffer{}
+	err = json.NewEncoder(&buf).Encode(backup)
+	if err != nil {
+		return err
+	}
+
+	// Prepare the download request
+	request, err := http.NewRequest("POST", uri, bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		return err
+	}
+
+	request.Header.Set("Accept", "application/octet-stream")
+	if r.httpUserAgent != "" {
+		request.Header.Set("User-Agent", r.httpUserAgent)
+	}
+
+	// Start the request
+	response, doneCh, err := cancel.CancelableDownload(req.Canceler, r.DoHTTP, request)
+	if err != nil {
+		return err
+	}
+
+	defer logger.WarnOnError(response.Body.Close, "Failed to close response body")
+	defer close(doneCh)
+
+	if response.StatusCode != http.StatusOK {
+		_, _, err = r.parseResponse(response)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Handle the data
+	body := response.Body
+	if req.ProgressHandler != nil {
+		body = &ioprogress.ProgressReader{
+			ReadCloser: response.Body,
+			Tracker: &ioprogress.ProgressTracker{
+				Handler: func(received int64, speed int64) {
+					req.ProgressHandler(ioprogress.ProgressData{Text: fmt.Sprintf("%s (%s/s)", units.GetByteSizeString(received, 2), units.GetByteSizeString(speed, 2))})
+				},
+			},
+		}
+	}
+
+	_, err = util.SafeCopy(req.BackupFile, body)
+	return err
 }
 
 func (r *ProtocolIncus) proxyMigration(targetOp *operation, targetSecrets map[string]string, source InstanceServer, sourceOp *operation, sourceSecrets map[string]string) error {
@@ -3113,13 +3335,282 @@ func (r *ProtocolIncus) GetInstanceDebugMemory(name string, format string) (io.R
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	return resp.Body, nil
+}
+
+// CreateInstanceBitmap requests that Incus creates a new bitmap for the instance.
+func (r *ProtocolIncus) CreateInstanceBitmap(name string, bitmap api.StorageVolumeBitmapsPost) error {
+	if !r.HasExtension("storage_volume_nbd") {
+		return errors.New("The server is missing the required \"storage_volume_nbd\" API extension")
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeAny)
+	if err != nil {
+		return err
+	}
+
+	// Send the request
+	_, _, err = r.query("POST", fmt.Sprintf("%s/%s/bitmaps", path, url.PathEscape(name)), bitmap, "")
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// RepairInstance requests that Incus runs a low-level repair action on the instance.
+func (r *ProtocolIncus) RepairInstance(name string, repair api.InstanceDebugRepairPost) error {
+	if !r.HasExtension("instances_debug_repair") {
+		return errors.New("The server is missing the required \"instances_debug_repair\" API extension")
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeAny)
+	if err != nil {
+		return err
+	}
+
+	// Send the request
+	_, _, err = r.query("POST", fmt.Sprintf("%s/%s/debug/repair", path, url.PathEscape(name)), repair, "")
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (r *ProtocolIncus) getInstanceNVRAM(name string, guid string, varName string, accept string) (*http.Response, error) {
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return nil, err
+	}
+
+	// Prepare the HTTP request
+	requestURL := fmt.Sprintf("%s/1.0%s/%s/nvram/%s/%s", r.httpBaseURL.String(), path, url.PathEscape(name), url.PathEscape(guid), url.PathEscape(varName))
+
+	requestURL, err = r.setQueryAttributes(requestURL)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest("GET", requestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Accept", accept)
+
+	// Send the request
+	resp, err := r.DoHTTP(req)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check the return value for a cleaner error
+	if resp.StatusCode != http.StatusOK {
+		_, _, err := r.parseResponse(resp)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return resp, nil
+}
+
+// GetInstanceNVRAM gets OVMF variables from an instance.
+func (r *ProtocolIncus) GetInstanceNVRAM(name string) (map[string]map[string]*api.InstanceNVRAMVariable, error) {
+	if !r.HasExtension("instance_nvram") {
+		return nil, errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	vars := map[string]map[string]*api.InstanceNVRAMVariable{}
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fetch the raw value.
+	_, err = r.queryStruct("GET", fmt.Sprintf("%s/%s/nvram?recursion=2", path, url.PathEscape(name)), nil, "", &vars)
+	if err != nil {
+		return nil, err
+	}
+
+	return vars, err
+}
+
+// GetInstanceNVRAMGUID gets namespaced OVMF variables from an instance.
+func (r *ProtocolIncus) GetInstanceNVRAMGUID(name string, guid string) (map[string]*api.InstanceNVRAMVariable, error) {
+	if !r.HasExtension("instance_nvram") {
+		return nil, errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	vars := map[string]*api.InstanceNVRAMVariable{}
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fetch the raw value.
+	_, err = r.queryStruct("GET", fmt.Sprintf("%s/%s/nvram/%s?recursion=1", path, url.PathEscape(name), url.PathEscape(guid)), nil, "", &vars)
+	if err != nil {
+		return nil, err
+	}
+
+	return vars, err
+}
+
+// GetRawInstanceNVRAMGUIDVar gets raw OVMF variables from an instance.
+func (r *ProtocolIncus) GetRawInstanceNVRAMGUIDVar(name string, guid string, varName string) ([]byte, uint32, error) {
+	if !r.HasExtension("instance_nvram") {
+		return nil, 0, errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	resp, err := r.getInstanceNVRAM(name, guid, varName, "application/octet-stream")
+	if err != nil {
+		return nil, 0, err
+	}
+
+	attributes, err := strconv.ParseUint(resp.Header.Get("X-Incus-attributes"), 10, 32)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return data, uint32(attributes), err
+}
+
+// GetInstanceNVRAMGUIDVar gets interpreted OVMF variables from an instance.
+func (r *ProtocolIncus) GetInstanceNVRAMGUIDVar(name string, guid string, varName string) (*api.InstanceNVRAMVariable, string, error) {
+	if !r.HasExtension("instance_nvram") {
+		return nil, "", errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	var v *api.InstanceNVRAMVariable
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return nil, "", err
+	}
+
+	// Fetch the raw value.
+	etag, err := r.queryStruct("GET", fmt.Sprintf("%s/%s/nvram/%s/%s?recursion=1", path, url.PathEscape(name), url.PathEscape(guid), url.PathEscape(varName)), nil, "", &v)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return v, etag, err
+}
+
+// DeleteInstanceNVRAMGUIDVar sets interpreted OVMF variables on an instance.
+func (r *ProtocolIncus) DeleteInstanceNVRAMGUIDVar(name string, guid string, varName string) error {
+	if !r.HasExtension("instance_nvram") {
+		return errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return err
+	}
+
+	// Send the request
+	_, _, err = r.query("DELETE", fmt.Sprintf("%s/%s/nvram/%s/%s", path, url.PathEscape(name), url.PathEscape(guid), url.PathEscape(varName)), nil, "")
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// UpdateInstanceNVRAM sets interpreted OVMF variables on an instance or deletes them, in bulk.
+func (r *ProtocolIncus) UpdateInstanceNVRAM(name string, vars map[string]map[string]*api.InstanceNVRAMVariablePut) error {
+	if !r.HasExtension("instance_nvram_bulk_update") {
+		return errors.New(`The server is missing the required "instance_nvram_bulk_update" API extension`)
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return err
+	}
+
+	// Send the request
+	_, _, err = r.query("PATCH", fmt.Sprintf("%s/%s/nvram", path, url.PathEscape(name)), vars, "")
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// UpdateRawInstanceNVRAMGUIDVar sets raw OVMF variables on an instance.
+func (r *ProtocolIncus) UpdateRawInstanceNVRAMGUIDVar(name string, guid string, varName string, data []byte, attributes uint32, timestamp int64) error {
+	if !r.HasExtension("instance_nvram") {
+		return errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return err
+	}
+
+	// Prepare the HTTP request
+	requestURL := fmt.Sprintf("%s/1.0%s/%s/nvram/%s/%s", r.httpBaseURL.String(), path, url.PathEscape(name), url.PathEscape(guid), url.PathEscape(varName))
+	requestURL, err = r.setQueryAttributes(requestURL)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest("PUT", requestURL, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Incus-attributes", strconv.FormatUint(uint64(attributes), 10))
+	if timestamp != 0 {
+		req.Header.Set("X-Incus-timestamp", strconv.FormatInt(timestamp, 10))
+	}
+
+	// Send the request
+	resp, err := r.DoHTTP(req)
+	if err != nil {
+		return err
+	}
+
+	// Handle errors
+	_, _, err = r.parseResponse(resp)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// UpdateInstanceNVRAMGUIDVar sets interpreted OVMF variables on an instance.
+func (r *ProtocolIncus) UpdateInstanceNVRAMGUIDVar(name string, guid string, varName string, data api.InstanceNVRAMVariablePut, ETag string) error {
+	if !r.HasExtension("instance_nvram") {
+		return errors.New(`The server is missing the required "instance_nvram" API extension`)
+	}
+
+	path, _, err := r.instanceTypeToPath(api.InstanceTypeVM)
+	if err != nil {
+		return err
+	}
+
+	// Send the request
+	_, _, err = r.query("PUT", fmt.Sprintf("%s/%s/nvram/%s/%s", path, url.PathEscape(name), url.PathEscape(guid), url.PathEscape(varName)), data, ETag)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // ForkInstance live-forks a running instance into a new running instance on the same server.

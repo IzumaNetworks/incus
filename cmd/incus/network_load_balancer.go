@@ -6,17 +6,16 @@ import (
 	"io"
 	"maps"
 	"os"
-	"sort"
-	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/termios"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 type cmdNetworkLoadBalancer struct {
@@ -24,56 +23,55 @@ type cmdNetworkLoadBalancer struct {
 	flagTarget string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancer) Command() *cobra.Command {
+func (c *cmdNetworkLoadBalancer) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("load-balancer")
+	cmd.Use = cli.U("load-balancer")
 	cmd.Short = i18n.G("Manage network load balancers")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Manage network load balancers"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Manage network load balancers"))
 
 	// List.
-	networkLoadBalancerListCmd := cmdNetworkLoadBalancerList{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerListCmd.Command())
+	networkLoadBalancerListCmd := cmdNetworkLoadBalancerList{global: c.global, networkLoadBalancer: c, lister: &listable[api.NetworkLoadBalancer]{global: c.global}}
+	cmd.AddCommand(networkLoadBalancerListCmd.command())
 
 	// Show.
 	networkLoadBalancerShowCmd := cmdNetworkLoadBalancerShow{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerShowCmd.Command())
+	cmd.AddCommand(networkLoadBalancerShowCmd.command())
 
 	// Create.
 	networkLoadBalancerCreateCmd := cmdNetworkLoadBalancerCreate{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerCreateCmd.Command())
+	cmd.AddCommand(networkLoadBalancerCreateCmd.command())
 
 	// Get.
 	networkLoadBalancerGetCmd := cmdNetworkLoadBalancerGet{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerGetCmd.Command())
+	cmd.AddCommand(networkLoadBalancerGetCmd.command())
 
 	// Info.
 	networkLoadBalancerInfoCmd := cmdNetworkLoadBalancerInfo{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerInfoCmd.Command())
+	cmd.AddCommand(networkLoadBalancerInfoCmd.command())
 
 	// Set.
 	networkLoadBalancerSetCmd := cmdNetworkLoadBalancerSet{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerSetCmd.Command())
+	cmd.AddCommand(networkLoadBalancerSetCmd.command())
 
 	// Unset.
 	networkLoadBalancerUnsetCmd := cmdNetworkLoadBalancerUnset{global: c.global, networkLoadBalancer: c, networkLoadBalancerSet: &networkLoadBalancerSetCmd}
-	cmd.AddCommand(networkLoadBalancerUnsetCmd.Command())
+	cmd.AddCommand(networkLoadBalancerUnsetCmd.command())
 
 	// Edit.
 	networkLoadBalancerEditCmd := cmdNetworkLoadBalancerEdit{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerEditCmd.Command())
+	cmd.AddCommand(networkLoadBalancerEditCmd.command())
 
 	// Delete.
 	networkLoadBalancerDeleteCmd := cmdNetworkLoadBalancerDelete{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerDeleteCmd.Command())
+	cmd.AddCommand(networkLoadBalancerDeleteCmd.command())
 
 	// Backend.
 	networkLoadBalancerBackendCmd := cmdNetworkLoadBalancerBackend{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerBackendCmd.Command())
+	cmd.AddCommand(networkLoadBalancerBackendCmd.command())
 
 	// Port.
 	networkLoadBalancerPortCmd := cmdNetworkLoadBalancerPort{global: c.global, networkLoadBalancer: c}
-	cmd.AddCommand(networkLoadBalancerPortCmd.Command())
+	cmd.AddCommand(networkLoadBalancerPortCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -85,50 +83,26 @@ func (c *cmdNetworkLoadBalancer) Command() *cobra.Command {
 type cmdNetworkLoadBalancerList struct {
 	global              *cmdGlobal
 	networkLoadBalancer *cmdNetworkLoadBalancer
-
-	flagFormat  string
-	flagColumns string
+	lister              *listable[api.NetworkLoadBalancer]
 }
 
-type networkLoadBalancerColumn struct {
-	Name string
-	Data func(api.NetworkLoadBalancer) string
-}
+var cmdNetworkLoadBalancerListUsage = u.Usage{u.Network.Remote()}
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerList) Command() *cobra.Command {
+func (c *cmdNetworkLoadBalancerList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]<network>"))
+	cmd.Use = cli.U("list", cmdNetworkLoadBalancerListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List available network load balancers")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List available network load balancers
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List available network load balancers"))
 
-Default column layout: ldp
+	c.lister.init(cmd, "ldp", map[rune]listColumn[api.NetworkLoadBalancer]{
+		'l': {i18n.G("LISTEN ADDRESS"), i18n.G("Listen address"), c.listenAddressColumnData},
+		'd': {i18n.G("DESCRIPTION"), i18n.G("Description"), c.descriptionColumnData},
+		'p': {i18n.G("PORTS"), i18n.G("Ports"), c.portsColumnData},
+		'L': {i18n.G("LOCATION"), i18n.G("Location (cluster member)"), c.locationColumnData},
+	}, locationToggle)
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which instance attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  l - Listen Address
-  d - Description
-  p - Ports
-  L - Location of the operation (e.g. its cluster member)`))
-
-	cmd.RunE = c.Run
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultNetworkLoadBalancerColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -139,40 +113,6 @@ Pre-defined column shorthand chars:
 	}
 
 	return cmd
-}
-
-const defaultNetworkLoadBalancerColumns = "ldp"
-
-func (c *cmdNetworkLoadBalancerList) parseColumns(clustered bool) ([]networkLoadBalancerColumn, error) {
-	columnsShorthandMap := map[rune]networkLoadBalancerColumn{
-		'l': {i18n.G("LISTEN ADDRESS"), c.listenAddressColumnData},
-		'd': {i18n.G("DESCRIPTION"), c.descriptionColumnData},
-		'p': {i18n.G("PORTS"), c.portsColumnData},
-		'L': {i18n.G("LOCATION"), c.locationColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []networkLoadBalancerColumn{}
-	if c.flagColumns == defaultNetworkLoadBalancerColumns && clustered {
-		columnList = append(columnList, "L")
-	}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdNetworkLoadBalancerList) listenAddressColumnData(loadBalancer api.NetworkLoadBalancer) string {
@@ -191,61 +131,26 @@ func (c *cmdNetworkLoadBalancerList) locationColumnData(loadBalancer api.Network
 	return loadBalancer.Location
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerList) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	remote := ""
-	if len(args) > 0 {
-		remote = args[0]
-	}
-
-	resources, err := c.global.parseServers(remote)
+func (c *cmdNetworkLoadBalancerList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
 
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	loadBalancers, err := resource.server.GetNetworkLoadBalancers(resource.name)
+	err = c.lister.toggle(locationToggle, d.IsClustered())
 	if err != nil {
 		return err
 	}
 
-	// Parse column flags.
-	columns, err := c.parseColumns(resource.server.IsClustered())
+	loadBalancers, err := d.GetNetworkLoadBalancers(networkName)
 	if err != nil {
 		return err
 	}
 
-	// Render the table
-	data := [][]string{}
-	for _, loadBalancer := range loadBalancers {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(loadBalancer))
-		}
-
-		data = append(data, line)
-	}
-
-	sort.Sort(cli.SortColumnsNaturally(data))
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, loadBalancers)
+	return c.lister.run(loadBalancers)
 }
 
 // Show.
@@ -254,15 +159,16 @@ type cmdNetworkLoadBalancerShow struct {
 	networkLoadBalancer *cmdNetworkLoadBalancer
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerShow) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<network> <listen_address>"))
-	cmd.Short = i18n.G("Show network load balancer configurations")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Show network load balancer configurations"))
-	cmd.RunE = c.Run
+var cmdNetworkLoadBalancerShowUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+func (c *cmdNetworkLoadBalancerShow) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("show", cmdNetworkLoadBalancerShowUsage...)
+	cmd.Short = i18n.G("Show network load balancer configurations")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Show network load balancer configurations"))
+	cmd.RunE = c.run
+
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -279,44 +185,28 @@ func (c *cmdNetworkLoadBalancerShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Show the network load balancer config.
-	loadBalancer, _, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, _, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&loadBalancer)
+	data, err := yaml.Dump(&loadBalancer, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
@@ -333,60 +223,52 @@ type cmdNetworkLoadBalancerCreate struct {
 	flagDescription     string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerCreate) Command() *cobra.Command {
+var cmdNetworkLoadBalancerCreateUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.KV.List(0)}
+
+func (c *cmdNetworkLoadBalancerCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<network> <listen_address> [key=value...]"))
+	cmd.Use = cli.U("create", cmdNetworkLoadBalancerCreateUsage...)
 	cmd.Aliases = []string{"add"}
 	cmd.Short = i18n.G("Create new network load balancers")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Create new network load balancers"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Create new network load balancers"))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus network load-balancer create n1 127.0.0.1
+    Create network load-balancer for network n1
 
 incus network load-balancer create n1 127.0.0.1 < config.yaml
     Create network load-balancer for network n1 with configuration from config.yaml`))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Load balancer description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Load balancer description"))
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerCreate) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerCreateUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	keys, err := kvToMap(parsed[2])
+	if err != nil {
+		return err
 	}
 
 	// If stdin isn't a terminal, read yaml from it.
 	var loadBalancerPut api.NetworkLoadBalancerPut
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
 
-		err = yaml.UnmarshalStrict(contents, &loadBalancerPut)
-		if err != nil {
+		err = loader.Load(&loadBalancerPut)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
@@ -395,19 +277,11 @@ func (c *cmdNetworkLoadBalancerCreate) Run(cmd *cobra.Command, args []string) er
 		loadBalancerPut.Config = map[string]string{}
 	}
 
-	// Get config filters from arguments.
-	for i := 2; i < len(args); i++ {
-		entry := strings.SplitN(args[i], "=", 2)
-		if len(entry) < 2 {
-			return fmt.Errorf(i18n.G("Bad key/value pair: %s"), args[i])
-		}
-
-		loadBalancerPut.Config[entry[0]] = entry[1]
-	}
+	maps.Copy(loadBalancerPut.Config, keys)
 
 	// Create the network load balancer.
 	loadBalancer := api.NetworkLoadBalancersPost{
-		ListenAddress:          args[1],
+		ListenAddress:          listenAddress,
 		NetworkLoadBalancerPut: loadBalancerPut,
 	}
 
@@ -417,14 +291,12 @@ func (c *cmdNetworkLoadBalancerCreate) Run(cmd *cobra.Command, args []string) er
 
 	loadBalancer.Normalise()
 
-	client := resource.server
-
 	// If a target was specified, create the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
-	err = client.CreateNetworkLoadBalancer(resource.name, loadBalancer)
+	err = d.CreateNetworkLoadBalancer(networkName, loadBalancer)
 	if err != nil {
 		return err
 	}
@@ -444,60 +316,47 @@ type cmdNetworkLoadBalancerGet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerGet) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("get", i18n.G("[<remote>:]<network> <listen_address> <key>"))
-	cmd.Short = i18n.G("Get values for network load balancer configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Get values for network load balancer configuration keys"))
-	cmd.RunE = c.Run
+var cmdNetworkLoadBalancerGetUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Key}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Get the key as a network load balancer property"))
+func (c *cmdNetworkLoadBalancerGet) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("get", cmdNetworkLoadBalancerGetUsage...)
+	cmd.Short = i18n.G("Get values for network load balancer configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Get values for network load balancer configuration keys"))
+	cmd.RunE = c.run
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Get the key as a network load balancer property"))
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerGet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerGet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerGetUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	client := resource.server
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	key := parsed[2].String
 
 	// Get the current config.
-	loadBalancer, _, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, _, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
 	if c.flagIsProperty {
 		w := loadBalancer.Writable()
-		res, err := getFieldByJSONTag(&w, args[2])
+		res, err := getFieldByJSONTag(&w, key)
 		if err != nil {
-			return fmt.Errorf(i18n.G("The property %q does not exist on the load balancer %q: %v"), args[2], resource.name, err)
+			return fmt.Errorf(i18n.G("The property %q does not exist on the load balancer %q: %v"), key, listenAddress, err)
 		}
 
 		fmt.Printf("%v\n", res)
 	} else {
 		for k, v := range loadBalancer.Config {
-			if k == args[2] {
+			if k == key {
 				fmt.Printf("%s\n", v)
 			}
 		}
@@ -514,20 +373,17 @@ type cmdNetworkLoadBalancerSet struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerSet) Command() *cobra.Command {
+var cmdNetworkLoadBalancerSetUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.LegacyKV.List(1)}
+
+func (c *cmdNetworkLoadBalancerSet) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("set", i18n.G("[<remote>:]<network> <listen_address> <key>=<value>..."))
+	cmd.Use = cli.U("set", cmdNetworkLoadBalancerSetUsage...)
 	cmd.Short = i18n.G("Set network load balancer keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Set network load balancer keys
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Set network load balancer keys"))
+	cmd.RunE = c.run
 
-For backward compatibility, a single configuration key may still be set with:
-    incus network set [<remote>:]<network> <listen_address> <key> <value>`))
-	cmd.RunE = c.Run
-
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Set the key as a network load balancer property"))
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Set the key as a network load balancer property"))
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -544,51 +400,29 @@ For backward compatibility, a single configuration key may still be set with:
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerSet) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, -1)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+// set runs the post-parsing command logic.
+func (c *cmdNetworkLoadBalancerSet) set(cmd *cobra.Command, parsed []*u.Parsed) error {
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	keys, err := kvToMap(parsed[2])
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
-
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Get the current config.
-	loadBalancer, etag, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, etag, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
 	if loadBalancer.Config == nil {
 		loadBalancer.Config = map[string]string{}
-	}
-
-	// Set the keys.
-	keys, err := getConfig(args[2:]...)
-	if err != nil {
-		return err
 	}
 
 	writable := loadBalancer.Writable()
@@ -612,7 +446,16 @@ func (c *cmdNetworkLoadBalancerSet) Run(cmd *cobra.Command, args []string) error
 
 	writable.Normalise()
 
-	return client.UpdateNetworkLoadBalancer(resource.name, loadBalancer.ListenAddress, writable, etag)
+	return d.UpdateNetworkLoadBalancer(networkName, loadBalancer.ListenAddress, writable, etag)
+}
+
+func (c *cmdNetworkLoadBalancerSet) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerSetUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	return c.set(cmd, parsed)
 }
 
 // Unset.
@@ -624,30 +467,27 @@ type cmdNetworkLoadBalancerUnset struct {
 	flagIsProperty bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerUnset) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("unset", i18n.G("[<remote>:]<network> <listen_address> <key>"))
-	cmd.Short = i18n.G("Unset network load balancer configuration keys")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Unset network load balancer keys"))
-	cmd.RunE = c.Run
+var cmdNetworkLoadBalancerUnsetUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Key.List(1)}
 
-	cmd.Flags().BoolVarP(&c.flagIsProperty, "property", "p", false, i18n.G("Unset the key as a network load balancer property"))
+func (c *cmdNetworkLoadBalancerUnset) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("unset", cmdNetworkLoadBalancerUnsetUsage...)
+	cmd.Short = i18n.G("Unset network load balancer configuration keys")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Unset network load balancer keys"))
+	cmd.RunE = c.run
+
+	cli.AddBoolFlag(cmd.Flags(), &c.flagIsProperty, "property|p", i18n.G("Unset the keys as network load balancer properties"))
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerUnset) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
+func (c *cmdNetworkLoadBalancerUnset) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerUnsetUsage, cmd, args)
+	if err != nil {
 		return err
 	}
 
 	c.networkLoadBalancerSet.flagIsProperty = c.flagIsProperty
-
-	args = append(args, "")
-	return c.networkLoadBalancerSet.Run(cmd, args)
+	return unsetKey(c.networkLoadBalancerSet, cmd, parsed)
 }
 
 // Edit.
@@ -656,15 +496,16 @@ type cmdNetworkLoadBalancerEdit struct {
 	networkLoadBalancer *cmdNetworkLoadBalancer
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerEdit) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("edit", i18n.G("[<remote>:]<network> <listen_address>"))
-	cmd.Short = i18n.G("Edit network load balancer configurations as YAML")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Edit network load balancer configurations as YAML"))
-	cmd.RunE = c.Run
+var cmdNetworkLoadBalancerEditUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+func (c *cmdNetworkLoadBalancerEdit) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("edit", cmdNetworkLoadBalancerEditUsage...)
+	cmd.Short = i18n.G("Edit network load balancer configurations as YAML")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Edit network load balancer configurations as YAML"))
+	cmd.RunE = c.run
+
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -711,43 +552,28 @@ func (c *cmdNetworkLoadBalancerEdit) helpTemplate() string {
 ###    - backend2
 ### location: server01
 ###
-### Note that the listen_address and location cannot be changed.`)
+### Note that the listen_address and location cannot be changed.`,
+	)
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerEdit) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerEdit) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerEditUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// If stdin isn't a terminal, read text from it
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin, yaml.WithKnownFields())
 		if err != nil {
 			return err
 		}
@@ -756,29 +582,29 @@ func (c *cmdNetworkLoadBalancerEdit) Run(cmd *cobra.Command, args []string) erro
 		// contents of the NetworkLoadBalancerPut fields when updating.
 		// The other fields are silently discarded.
 		newData := api.NetworkLoadBalancer{}
-		err = yaml.UnmarshalStrict(contents, &newData)
-		if err != nil {
+		err = loader.Load(&newData)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 
 		newData.Normalise()
 
-		return client.UpdateNetworkLoadBalancer(resource.name, args[1], newData.NetworkLoadBalancerPut, "")
+		return d.UpdateNetworkLoadBalancer(networkName, listenAddress, newData.NetworkLoadBalancerPut, "")
 	}
 
 	// Get the current config.
-	loadBalancer, etag, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, etag, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&loadBalancer)
+	data, err := yaml.Dump(&loadBalancer, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}
 
 	// Spawn the editor.
-	content, err := textEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
+	content, err := cli.TextEditor("", []byte(c.helpTemplate()+"\n\n"+string(data)))
 	if err != nil {
 		return err
 	}
@@ -786,10 +612,10 @@ func (c *cmdNetworkLoadBalancerEdit) Run(cmd *cobra.Command, args []string) erro
 	for {
 		// Parse the text received from the editor.
 		newData := api.NetworkLoadBalancer{} // We show the full info, but only send the writable fields.
-		err = yaml.UnmarshalStrict(content, &newData)
+		err = yaml.Load(content, &newData, yaml.WithKnownFields())
 		if err == nil {
 			newData.Normalise()
-			err = client.UpdateNetworkLoadBalancer(resource.name, args[1], newData.Writable(), etag)
+			err = d.UpdateNetworkLoadBalancer(networkName, listenAddress, newData.Writable(), etag)
 		}
 
 		// Respawn the editor.
@@ -802,7 +628,7 @@ func (c *cmdNetworkLoadBalancerEdit) Run(cmd *cobra.Command, args []string) erro
 				return err
 			}
 
-			content, err = textEditor("", content)
+			content, err = cli.TextEditor("", content)
 			if err != nil {
 				return err
 			}
@@ -822,16 +648,17 @@ type cmdNetworkLoadBalancerDelete struct {
 	networkLoadBalancer *cmdNetworkLoadBalancer
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerDelete) Command() *cobra.Command {
+var cmdNetworkLoadBalancerDeleteUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
+
+func (c *cmdNetworkLoadBalancerDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<network> <listen_address>"))
+	cmd.Use = cli.U("delete", cmdNetworkLoadBalancerDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete network load balancers")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Delete network load balancers"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Delete network load balancers"))
+	cmd.RunE = c.run
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -848,45 +675,29 @@ func (c *cmdNetworkLoadBalancerDelete) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Delete the network load balancer.
-	err = client.DeleteNetworkLoadBalancer(resource.name, args[1])
+	err = d.DeleteNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
 	if !c.global.flagQuiet {
-		fmt.Printf(i18n.G("Network load balancer %s deleted")+"\n", args[1])
+		fmt.Printf(i18n.G("Network load balancer %s deleted")+"\n", listenAddress)
 	}
 
 	return nil
@@ -899,33 +710,33 @@ type cmdNetworkLoadBalancerBackend struct {
 	flagDescription     string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerBackend) Command() *cobra.Command {
+func (c *cmdNetworkLoadBalancerBackend) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("backend")
+	cmd.Use = cli.U("backend")
 	cmd.Short = i18n.G("Manage network load balancer backends")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Manage network load balancer backends"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Manage network load balancer backends"))
 
 	// Backend Add.
-	cmd.AddCommand(c.CommandAdd())
+	cmd.AddCommand(c.commandAdd())
 
 	// Backend Remove.
-	cmd.AddCommand(c.CommandRemove())
+	cmd.AddCommand(c.commandRemove())
 
 	return cmd
 }
 
-// CommandAdd returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerBackend) CommandAdd() *cobra.Command {
+var cmdNetworkLoadBalancerBackendAddUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.NewName(u.Backend), u.Target(u.Address), u.Target(u.Port).List(0, ",")}
+
+func (c *cmdNetworkLoadBalancerBackend) commandAdd() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("add", i18n.G("[<remote>:]<network> <listen_address> <backend_name> <target_address> [<target_port(s)>]"))
+	cmd.Use = cli.U("add", cmdNetworkLoadBalancerBackendAddUsage...)
 	cmd.Aliases = []string{"create"}
 	cmd.Short = i18n.G("Add backends to a load balancer")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Add backend to a load balancer"))
-	cmd.RunE = c.RunAdd
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Add backend to a load balancer"))
+	cmd.RunE = c.runAdd
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Backend description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Backend description"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -942,70 +753,54 @@ func (c *cmdNetworkLoadBalancerBackend) CommandAdd() *cobra.Command {
 	return cmd
 }
 
-// RunAdd runs the actual command logic.
-func (c *cmdNetworkLoadBalancerBackend) RunAdd(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 4, 5)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerBackend) runAdd(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerBackendAddUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	backendName := parsed[2].String
+	targetAddress := parsed[3].String
+	// Only the list’s string representation is used.
+	targetPorts := parsed[4].String
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Get the network load balancer.
-	loadBalancer, etag, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, etag, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	backend := api.NetworkLoadBalancerBackend{
-		Name:          args[2],
-		TargetAddress: args[3],
+	loadBalancer.Backends = append(loadBalancer.Backends, api.NetworkLoadBalancerBackend{
+		Name:          backendName,
+		TargetAddress: targetAddress,
+		TargetPort:    targetPorts,
 		Description:   c.flagDescription,
-	}
-
-	if len(args) >= 5 {
-		backend.TargetPort = args[4]
-	}
-
-	loadBalancer.Backends = append(loadBalancer.Backends, backend)
+	})
 
 	loadBalancer.Normalise()
 
-	return client.UpdateNetworkLoadBalancer(resource.name, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
+	return d.UpdateNetworkLoadBalancer(networkName, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
 }
 
-// CommandRemove returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerBackend) CommandRemove() *cobra.Command {
+var cmdNetworkLoadBalancerBackendRemoveUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Backend}
+
+func (c *cmdNetworkLoadBalancerBackend) commandRemove() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("remove", i18n.G("[<remote>:]<network> <listen_address> <backend_name>"))
+	cmd.Use = cli.U("remove", cmdNetworkLoadBalancerBackendRemoveUsage...)
 	cmd.Aliases = []string{"delete", "rm"}
 	cmd.Short = i18n.G("Remove backends from a load balancer")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Remove backend from a load balancer"))
-	cmd.RunE = c.RunRemove
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Remove backend from a load balancer"))
+	cmd.RunE = c.runRemove
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1022,72 +817,48 @@ func (c *cmdNetworkLoadBalancerBackend) CommandRemove() *cobra.Command {
 	return cmd
 }
 
-// RunRemove runs the actual command logic.
-func (c *cmdNetworkLoadBalancerBackend) RunRemove(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerBackend) runRemove(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerBackendRemoveUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	backendName := parsed[2].String
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Get the network load balancer.
-	loadBalancer, etag, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, etag, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	// removeBackend removes a single backend that matches the filterArgs supplied.
-	removeBackend := func(backends []api.NetworkLoadBalancerBackend, removeName string) ([]api.NetworkLoadBalancerBackend, error) {
-		removed := false
-		newBackends := make([]api.NetworkLoadBalancerBackend, 0, len(backends))
+	removed := false
+	newBackends := make([]api.NetworkLoadBalancerBackend, 0, len(loadBalancer.Backends))
 
-		for _, backend := range backends {
-			if backend.Name == removeName {
-				removed = true
-				continue // Don't add removed backend to newBackends.
-			}
-
-			newBackends = append(newBackends, backend)
+	for _, backend := range loadBalancer.Backends {
+		if backend.Name == backendName {
+			removed = true
+			continue // Don't add removed backend to newBackends.
 		}
 
-		if !removed {
-			return nil, errors.New(i18n.G("No matching backend found"))
-		}
-
-		return newBackends, nil
+		newBackends = append(newBackends, backend)
 	}
 
-	loadBalancer.Backends, err = removeBackend(loadBalancer.Backends, args[2])
-	if err != nil {
-		return err
+	if !removed {
+		return errors.New(i18n.G("No matching backend found"))
 	}
 
+	loadBalancer.Backends = newBackends
 	loadBalancer.Normalise()
 
-	return client.UpdateNetworkLoadBalancer(resource.name, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
+	return d.UpdateNetworkLoadBalancer(networkName, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
 }
 
 // Add/Remove Port.
@@ -1098,33 +869,33 @@ type cmdNetworkLoadBalancerPort struct {
 	flagDescription     string
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerPort) Command() *cobra.Command {
+func (c *cmdNetworkLoadBalancerPort) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("port")
+	cmd.Use = cli.U("port")
 	cmd.Short = i18n.G("Manage network load balancer ports")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Manage network load balancer ports"))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Manage network load balancer ports"))
 
 	// Port Add.
-	cmd.AddCommand(c.CommandAdd())
+	cmd.AddCommand(c.commandAdd())
 
 	// Port Remove.
-	cmd.AddCommand(c.CommandRemove())
+	cmd.AddCommand(c.commandRemove())
 
 	return cmd
 }
 
-// CommandAdd returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerPort) CommandAdd() *cobra.Command {
+var cmdNetworkLoadBalancerPortAddUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Protocol, u.ListenPort.List(1, ","), u.Backend.List(1, ",")}
+
+func (c *cmdNetworkLoadBalancerPort) commandAdd() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("add", i18n.G("[<remote>:]<network> <listen_address> <protocol> <listen_port(s)> <backend_name>[,<backend_name>...]"))
+	cmd.Use = cli.U("add", cmdNetworkLoadBalancerPortAddUsage...)
 	cmd.Aliases = []string{"create"}
 	cmd.Short = i18n.G("Add ports to a load balancer")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Add ports to a load balancer"))
-	cmd.RunE = c.RunAdd
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Add ports to a load balancer"))
+	cmd.RunE = c.runAdd
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
-	cmd.Flags().StringVar(&c.flagDescription, "description", "", i18n.G("Port description")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagDescription, "description", "", "", i18n.G("Port description"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1141,68 +912,55 @@ func (c *cmdNetworkLoadBalancerPort) CommandAdd() *cobra.Command {
 	return cmd
 }
 
-// RunAdd runs the actual command logic.
-func (c *cmdNetworkLoadBalancerPort) RunAdd(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 5, 5)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerPort) runAdd(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerPortAddUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	protocol := parsed[2].String
+	// Only the list’s string representation is used.
+	listenPorts := parsed[3].String
+	backends := parsed[4].StringList
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Get the network load balancer.
-	loadBalancer, etag, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, etag, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	port := api.NetworkLoadBalancerPort{
-		Protocol:      args[2],
-		ListenPort:    args[3],
-		TargetBackend: util.SplitNTrimSpace(args[4], ",", -1, false),
+	loadBalancer.Ports = append(loadBalancer.Ports, api.NetworkLoadBalancerPort{
+		Protocol:      protocol,
+		ListenPort:    listenPorts,
+		TargetBackend: backends,
 		Description:   c.flagDescription,
-	}
-
-	loadBalancer.Ports = append(loadBalancer.Ports, port)
+	})
 
 	loadBalancer.Normalise()
 
-	return client.UpdateNetworkLoadBalancer(resource.name, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
+	return d.UpdateNetworkLoadBalancer(networkName, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
 }
 
-// CommandRemove returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdNetworkLoadBalancerPort) CommandRemove() *cobra.Command {
+var cmdNetworkLoadBalancerPortRemoveUsage = u.Usage{u.Network.Remote(), u.ListenAddress, u.Protocol.Optional(u.ListenPort.List(0, ","))}
+
+func (c *cmdNetworkLoadBalancerPort) commandRemove() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("remove", i18n.G("[<remote>:]<network> <listen_address> [<protocol>] [<listen_port(s)>]"))
+	cmd.Use = cli.U("remove", cmdNetworkLoadBalancerPortRemoveUsage...)
 	cmd.Aliases = []string{"delete", "rm"}
 	cmd.Short = i18n.G("Remove ports from a load balancer")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Remove ports from a load balancer"))
-	cmd.Flags().BoolVar(&c.flagRemoveForce, "force", false, i18n.G("Remove all ports that match"))
-	cmd.RunE = c.RunRemove
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Remove ports from a load balancer"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagRemoveForce, "force|f", i18n.G("Remove all ports that match"))
+	cmd.RunE = c.runRemove
 
-	cmd.Flags().StringVar(&c.networkLoadBalancer.flagTarget, "target", "", i18n.G("Cluster member name")+"``")
+	cli.AddStringFlag(cmd.Flags(), &c.networkLoadBalancer.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -1219,96 +977,60 @@ func (c *cmdNetworkLoadBalancerPort) CommandRemove() *cobra.Command {
 	return cmd
 }
 
-// RunRemove runs the actual command logic.
-func (c *cmdNetworkLoadBalancerPort) RunRemove(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 4)
-	if exit {
-		return err
-	}
-
-	// Parse remote.
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerPort) runRemove(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerPortRemoveUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
+	hasProtocol := !parsed[2].Skipped
+	protocol := ""
+	hasListenPorts := false
+	listenPorts := ""
+	if hasProtocol {
+		protocol = parsed[2].List[0].String
+		hasListenPorts = !parsed[2].List[1].Skipped
+		// Only the list’s string representation is used.
+		listenPorts = parsed[2].List[1].String
 	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
-
-	client := resource.server
 
 	// If a target was specified, use the load balancer on the given member.
 	if c.networkLoadBalancer.flagTarget != "" {
-		client = client.UseTarget(c.networkLoadBalancer.flagTarget)
+		d = d.UseTarget(c.networkLoadBalancer.flagTarget)
 	}
 
 	// Get the network load balancer.
-	loadBalancer, etag, err := client.GetNetworkLoadBalancer(resource.name, args[1])
+	loadBalancer, etag, err := d.GetNetworkLoadBalancer(networkName, listenAddress)
 	if err != nil {
 		return err
 	}
 
-	// isFilterMatch returns whether the supplied port has matching field values in the filterArgs supplied.
-	// If no filterArgs are supplied, then the rule is considered to have matched.
-	isFilterMatch := func(port *api.NetworkLoadBalancerPort, filterArgs []string) bool {
-		switch len(filterArgs) {
-		case 3:
-			if port.ListenPort != filterArgs[2] {
-				return false
-			}
+	removed := false
+	newPorts := make([]api.NetworkLoadBalancerPort, 0, len(loadBalancer.Ports))
 
-			fallthrough
-		case 2:
-			if port.Protocol != filterArgs[1] {
-				return false
-			}
-		}
-
-		return true // Match found as all struct fields match the supplied filter values.
-	}
-
-	// removeFromRules removes a single port that matches the filterArgs supplied. If multiple ports match then
-	// an error is returned unless c.flagRemoveForce is true, in which case all matching ports are removed.
-	removeFromRules := func(ports []api.NetworkLoadBalancerPort, filterArgs []string) ([]api.NetworkLoadBalancerPort, error) {
-		removed := false
-		newPorts := make([]api.NetworkLoadBalancerPort, 0, len(ports))
-
-		for _, port := range ports {
-			if isFilterMatch(&port, filterArgs) {
-				if removed && !c.flagRemoveForce {
-					return nil, errors.New(i18n.G("Multiple ports match. Use --force to remove them all"))
-				}
-
-				removed = true
-				continue // Don't add removed port to newPorts.
-			}
-
+	for _, port := range loadBalancer.Ports {
+		if hasProtocol && port.Protocol != protocol || hasListenPorts && port.ListenPort != listenPorts {
 			newPorts = append(newPorts, port)
-		}
+		} else {
+			if removed && !c.flagRemoveForce {
+				return errors.New(i18n.G("Multiple ports match. Use --force to remove them all"))
+			}
 
-		if !removed {
-			return nil, errors.New(i18n.G("No matching port(s) found"))
+			removed = true
 		}
-
-		return newPorts, nil
 	}
 
-	loadBalancer.Ports, err = removeFromRules(loadBalancer.Ports, args[1:])
-	if err != nil {
-		return err
+	if !removed {
+		return errors.New(i18n.G("No matching port(s) found"))
 	}
 
+	loadBalancer.Ports = newPorts
 	loadBalancer.Normalise()
 
-	return client.UpdateNetworkLoadBalancer(resource.name, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
+	return d.UpdateNetworkLoadBalancer(networkName, loadBalancer.ListenAddress, loadBalancer.Writable(), etag)
 }
 
 // Info.
@@ -1317,44 +1039,30 @@ type cmdNetworkLoadBalancerInfo struct {
 	networkLoadBalancer *cmdNetworkLoadBalancer
 }
 
-// Command generates the command definition.
-func (c *cmdNetworkLoadBalancerInfo) Command() *cobra.Command {
+var cmdNetworkLoadBalancerInfoUsage = u.Usage{u.Network.Remote(), u.ListenAddress}
+
+func (c *cmdNetworkLoadBalancerInfo) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("info", i18n.G("[<remote>:]<network> <listen_address>"))
+	cmd.Use = cli.U("info", cmdNetworkLoadBalancerInfoUsage...)
 	cmd.Short = i18n.G("Get current load balancer status")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G("Get current load-balacner status"))
-	cmd.RunE = c.Run
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("Get current load-balancer status"))
+	cmd.RunE = c.run
 
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdNetworkLoadBalancerInfo) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdNetworkLoadBalancerInfo) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdNetworkLoadBalancerInfoUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
-	client := resource.server
-
-	if resource.name == "" {
-		return errors.New(i18n.G("Missing network name"))
-	}
-
-	if args[1] == "" {
-		return errors.New(i18n.G("Missing listen address"))
-	}
+	d := parsed[0].RemoteServer
+	networkName := parsed[0].RemoteObject.String
+	listenAddress := parsed[1].String
 
 	// Get the load-balancer state.
-	lbState, err := client.GetNetworkLoadBalancerState(resource.name, args[1])
+	lbState, err := d.GetNetworkLoadBalancerState(networkName, listenAddress)
 	if err != nil {
 		return err
 	}

@@ -8,40 +8,43 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
+	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/mux"
+	"github.com/cowsql/go-cowsql/cluster/membership"
+	"golang.org/x/sync/errgroup"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/filter"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/network"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/server/warnings"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/filter"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/network"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/server/warnings"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Lock to prevent concurrent networks creation.
@@ -73,7 +76,7 @@ var networkLeasesCmd = APIEndpoint{
 var networkStateCmd = APIEndpoint{
 	Path: "networks/{networkName}/state",
 
-	Get: APIEndpointAction{Handler: networkStateGet, AccessHandler: allowPermission(auth.ObjectTypeNetwork, auth.EntitlementCanView, "networkName")},
+	Get: APIEndpointAction{Handler: networkStateGet, AccessHandler: allowAuthenticated},
 }
 
 // API endpoints
@@ -92,17 +95,17 @@ var networkStateCmd = APIEndpoint{
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: all-projects
 //      description: Retrieve networks from all projects
 //      type: boolean
-//      example: true
+//      x-example: true
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -127,13 +130,17 @@ var networkStateCmd = APIEndpoint{
 //            description: List of endpoints
 //            items:
 //              type: string
-//            example: |-
-//              [
-//                "/1.0/networks/mybr0",
-//                "/1.0/networks/mybr1"
-//              ]
+//            example:
+//              - /1.0/networks/mybr0
+//              - /1.0/networks/mybr1
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
@@ -151,17 +158,17 @@ var networkStateCmd = APIEndpoint{
 //      name: project
 //      description: Project name
 //      type: string
-//      example: default
+//      x-example: default
 //    - in: query
 //      name: all-projects
 //      description: Retrieve networks from all projects
 //      type: boolean
-//      example: true
+//      x-example: true
 //    - in: query
 //      name: filter
 //      description: Collection filter
 //      type: string
-//      example: default
+//      x-example: default
 //  responses:
 //    "200":
 //      description: API endpoints
@@ -186,14 +193,27 @@ var networkStateCmd = APIEndpoint{
 //            description: List of networks
 //            items:
 //              $ref: "#/definitions/Network"
+//    "400":
+//      $ref: "#/responses/BadRequest"
 //    "403":
 //      $ref: "#/responses/Forbidden"
+//    "404":
+//      $ref: "#/responses/NotFound"
+//    "409":
+//      $ref: "#/responses/Conflict"
 //    "500":
 //      $ref: "#/responses/InternalServerError"
 
 func networksGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
+	// If a target was specified, forward the request to the relevant node.
+	resp := forwardedResponseIfTargetIsRemote(s, r)
+	if resp != nil {
+		return resp
+	}
+
+	// Track down the project holding networks based on current project configuration.
 	projectName, reqProject, err := project.NetworkProject(s.DB.Cluster, request.ProjectParam(r))
 	if err != nil {
 		return response.SmartError(err)
@@ -213,6 +233,11 @@ func networksGet(d *Daemon, r *http.Request) response.Response {
 	allProjects := util.IsTrue(r.FormValue("all-projects"))
 	unmanagedNetworkNames := []string{}
 
+	reqProjects, err := networkRequestProjects(s, r, reqProject, allProjects)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	var networkNames map[string][]string
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -231,6 +256,25 @@ func networksGet(d *Daemon, r *http.Request) response.Response {
 
 			networkNames = map[string][]string{}
 			networkNames[projectName] = networks
+
+			// Include networks shared from the default project.
+			if projectName != api.ProjectDefaultName {
+				defaultNetworks, err := tx.GetNetworks(ctx, api.ProjectDefaultName)
+				if err != nil {
+					return err
+				}
+
+				sharedNetworks := []string{}
+				for _, networkName := range defaultNetworks {
+					if project.NetworkSharedFromDefault(reqProject, networkName) {
+						sharedNetworks = append(sharedNetworks, networkName)
+					}
+				}
+
+				if len(sharedNetworks) > 0 {
+					networkNames[api.ProjectDefaultName] = sharedNetworks
+				}
+			}
 		}
 
 		return nil
@@ -281,7 +325,7 @@ func networksGet(d *Daemon, r *http.Request) response.Response {
 	for projectName, networks := range networkNames {
 		for _, networkName := range networks {
 			if mustLoadObjects {
-				netInfo, err := doNetworkGet(s, r, s.ServerClustered, projectName, reqProject.Config, networkName)
+				netInfo, err := doNetworkGet(s, r, s.ServerClustered, projectName, reqProjects, networkName)
 				if err != nil {
 					continue
 				}
@@ -299,7 +343,7 @@ func networksGet(d *Daemon, r *http.Request) response.Response {
 
 				fullResults = append(fullResults, netInfo)
 			} else {
-				ok, err := canAccessNetwork(s, r, projectName, reqProject.Config, networkName, !slices.Contains(unmanagedNetworkNames, networkName))
+				ok, err := canAccessNetwork(s, r, projectName, reqProjects, networkName, !slices.Contains(unmanagedNetworkNames, networkName))
 				if err != nil {
 					return response.SmartError(err)
 				}
@@ -337,12 +381,12 @@ func networksGet(d *Daemon, r *http.Request) response.Response {
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: network
 //	    description: Network
@@ -350,12 +394,16 @@ func networksGet(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/NetworksPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networksPost(d *Daemon, r *http.Request) response.Response {
@@ -366,15 +414,28 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	networkCreateLock.Lock()
-	defer networkCreateLock.Unlock()
+	// Authorize against the project the network is actually created in.
+	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateNetworks)
+	if err != nil {
+		return response.SmartError(err)
+	}
 
 	req := api.NetworksPost{}
 
-	// Parse the request.
+	// Parse the request before taking the lock, the client controls how long the read takes.
 	err = json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
+	}
+
+	clientType := clusterRequest.UserAgentClientType(r.Header.Get("User-Agent"))
+
+	// Serialize the network creations started on this member. A cluster notification is part of a creation that
+	// the notifying member already serializes, and that member holds its own lock while it waits for this one:
+	// taking the lock here too deadlocks two members that create networks at the same time.
+	if clientType != clusterRequest.ClientTypeNotifier {
+		networkCreateLock.Lock()
+		defer networkCreateLock.Unlock()
 	}
 
 	// Quick checks.
@@ -394,6 +455,11 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 	// Check if project allows access to network.
 	if !project.NetworkAllowed(reqProject.Config, req.Name, true) {
 		return response.SmartError(api.StatusErrorf(http.StatusForbidden, "Network not allowed in project"))
+	}
+
+	// Prevent using the name of a network shared from the default project.
+	if project.NetworkSharedFromDefault(reqProject, req.Name) {
+		return response.BadRequest(fmt.Errorf("Network name %q is reserved for a network shared from the default project", req.Name))
 	}
 
 	if req.Type == "" {
@@ -454,8 +520,6 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 
 	resp := response.SyncResponseLocation(true, nil, u.String())
 
-	clientType := clusterRequest.UserAgentClientType(r.Header.Get("User-Agent"))
-
 	if isClusterNotification(r) {
 		n, err := network.LoadByName(s, projectName, req.Name)
 		if err != nil {
@@ -481,7 +545,7 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		// A targetNode was specified, let's just define the node's network without actually creating it.
 		// Check that only NodeSpecificNetworkConfig keys are specified.
 		for key := range req.Config {
-			if !db.IsNodeSpecificNetworkConfig(key) {
+			if !db.IsNodeSpecificNetworkConfig(netType.Type(), key) {
 				return response.BadRequest(fmt.Errorf("Config key %q may not be used as member-specific key", key))
 			}
 		}
@@ -514,13 +578,9 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 				logger.Error("Failed to add network to authorizer", logger.Ctx{"name": req.Name, "project": projectName, "error": err})
 			}
 
-			n, err := network.LoadByName(s, projectName, req.Name)
-			if err != nil {
-				return response.SmartError(fmt.Errorf("Failed loading network: %w", err))
+			if projectName == api.ProjectDefaultName {
+				networkUpdateShares(r.Context(), s, req.Name, true)
 			}
-
-			requestor := request.CreateRequestor(r)
-			s.Events.SendLifecycle(projectName, lifecycle.NetworkCreated.Event(n, requestor, nil))
 		}
 
 		return resp
@@ -539,7 +599,7 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if we're clustered.
-	count, err := cluster.Count(s)
+	count, err := membership.Count(d.gateway)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -547,8 +607,8 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 	// No targetNode was specified and we're clustered or there is an existing partially created single node
 	// network, either way finalize the config in the db and actually create the network on all cluster nodes.
 	if count > 1 || (netInfo != nil && netInfo.Status != api.NetworkStatusCreated) {
-		// Simulate adding pending node network config when the driver doesn't support per-node config.
-		if !netTypeInfo.NodeSpecificConfig && clientType != clusterRequest.ClientTypeJoiner {
+		// Add pending member records for initial creation when the driver has no per-member config.
+		if !netTypeInfo.NodeSpecificConfig && clientType != clusterRequest.ClientTypeJoiner && (netInfo == nil || netInfo.Status == api.NetworkStatusPending) {
 			// Create pending entry for each node.
 			err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 				members, err := tx.GetNodes(ctx)
@@ -577,19 +637,23 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 				logger.Error("Failed to add network to authorizer", logger.Ctx{"name": req.Name, "project": projectName, "error": err})
 			}
 
-			n, err := network.LoadByName(s, projectName, req.Name)
-			if err != nil {
-				return response.SmartError(fmt.Errorf("Failed loading network: %w", err))
+			if projectName == api.ProjectDefaultName {
+				networkUpdateShares(r.Context(), s, req.Name, true)
 			}
-
-			requestor := request.CreateRequestor(r)
-			s.Events.SendLifecycle(projectName, lifecycle.NetworkCreated.Event(n, requestor, nil))
 		}
 
 		err = networksPostCluster(r.Context(), s, projectName, netInfo, req, clientType, netType)
 		if err != nil {
 			return response.SmartError(err)
 		}
+
+		n, err := network.LoadByName(s, projectName, req.Name)
+		if err != nil {
+			return response.SmartError(fmt.Errorf("Failed loading network: %w", err))
+		}
+
+		requestor := request.CreateRequestor(r)
+		s.Events.SendLifecycle(projectName, lifecycle.NetworkCreated.Event(n, requestor, nil))
 
 		return resp
 	}
@@ -621,7 +685,8 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	reverter.Add(func() {
-		_ = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// The request context may be gone by the time the revert runs.
+		_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 			return tx.DeleteNetwork(ctx, projectName, req.Name)
 		})
 	})
@@ -641,11 +706,56 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		logger.Error("Failed to add network to authorizer", logger.Ctx{"name": req.Name, "project": projectName, "error": err})
 	}
 
+	if projectName == api.ProjectDefaultName {
+		networkUpdateShares(r.Context(), s, req.Name, true)
+	}
+
 	requestor := request.CreateRequestor(r)
 	s.Events.SendLifecycle(projectName, lifecycle.NetworkCreated.Event(n, requestor, nil))
 
 	reverter.Success()
 	return resp
+}
+
+// networkUpdateShares updates the authorizer's share entries for a default project network.
+func networkUpdateShares(ctx context.Context, s *state.State, networkName string, add bool) {
+	var projectNames []string
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProjects, err := dbCluster.GetProjects(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		for _, dbProject := range dbProjects {
+			p, err := dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if project.NetworkSharedFromDefault(p, networkName) {
+				projectNames = append(projectNames, p.Name)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		logger.Error("Failed loading projects for network shares", logger.Ctx{"network": networkName, "error": err})
+		return
+	}
+
+	for _, projectName := range projectNames {
+		if add {
+			err = s.Authorizer.AddNetworkShare(ctx, projectName, networkName)
+		} else {
+			err = s.Authorizer.DeleteNetworkShare(ctx, projectName, networkName)
+		}
+
+		if err != nil {
+			logger.Error("Failed to update network share in authorizer", logger.Ctx{"network": networkName, "project": projectName, "error": err})
+		}
+	}
 }
 
 // networkPartiallyCreated returns true of supplied network has properties that indicate it has had previous
@@ -660,7 +770,7 @@ func networkPartiallyCreated(netInfo *api.Network) bool {
 	// If the network has global config keys, then it has previously been created by having its global config
 	// inserted, and this means it is partialled created.
 	for key := range netInfo.Config {
-		if !db.IsNodeSpecificNetworkConfig(key) {
+		if !db.IsNodeSpecificNetworkConfig(netInfo.Type, key) {
 			return true
 		}
 	}
@@ -674,7 +784,7 @@ func networkPartiallyCreated(netInfo *api.Network) bool {
 func networksPostCluster(ctx context.Context, s *state.State, projectName string, netInfo *api.Network, req api.NetworksPost, clientType clusterRequest.ClientType, netType network.Type) error {
 	// Check that no node-specific config key has been supplied in request.
 	for key := range req.Config {
-		if db.IsNodeSpecificNetworkConfig(key) {
+		if db.IsNodeSpecificNetworkConfig(netType.Type(), key) {
 			return fmt.Errorf("Config key %q is cluster member specific", key)
 		}
 	}
@@ -768,7 +878,7 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 	logger.Debug("Created network on local cluster member", logger.Ctx{"project": projectName, "network": req.Name, "config": netConfig})
 
 	// Remove this node's node specific config keys.
-	netConfig = db.StripNodeSpecificNetworkConfig(netConfig)
+	netConfig = db.StripNodeSpecificNetworkConfig(n.Type(), netConfig)
 
 	// Notify other nodes to create the network.
 	err = notifier(func(client incus.InstanceServer) error {
@@ -879,6 +989,11 @@ func doNetworksCreate(ctx context.Context, s *state.State, n network.Network, cl
 
 	logger.Debug("Marked network local status as created", logger.Ctx{"project": n.Project(), "network": n.Name()})
 
+	// Notify the DNS peers of the new zone content.
+	if clientType == clusterRequest.ClientTypeNormal {
+		network.DNSNotifyZones(s, n.Config())
+	}
+
 	reverter.Success()
 	return nil
 }
@@ -893,16 +1008,21 @@ func doNetworksCreate(ctx context.Context, s *state.State, n network.Network, cl
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	responses:
 //	  "200":
 //	    description: Network
@@ -924,8 +1044,14 @@ func doNetworksCreate(ctx context.Context, s *state.State, n network.Network, cl
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/Network"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkGet(d *Daemon, r *http.Request) response.Response {
@@ -937,22 +1063,19 @@ func networkGet(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
-	projectName, reqProject, err := project.NetworkProject(s.DB.Cluster, request.ProjectParam(r))
+	networkName, err := pathVar(r, "networkName")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	networkName, err := url.PathUnescape(mux.Vars(r)["networkName"])
+	projectName, reqProject, err := project.NetworkProjectForName(s.DB.Cluster, request.ProjectParam(r), networkName)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	allNodes := false
-	if s.ServerClustered && request.QueryParam(r, "target") == "" {
-		allNodes = true
-	}
+	allNodes := s.ServerClustered && request.QueryParam(r, "target") == ""
 
-	n, err := doNetworkGet(s, r, allNodes, projectName, reqProject.Config, networkName)
+	n, err := doNetworkGet(s, r, allNodes, projectName, []*api.Project{reqProject}, networkName)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -962,8 +1085,49 @@ func networkGet(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponseETag(true, &n, etag)
 }
 
-// canAccessNetwork checks if the network can be viewed/accessed by the user.
-func canAccessNetwork(s *state.State, r *http.Request, projectName string, projectConfig map[string]string, networkName string, managed bool) (bool, error) {
+// networkRequestProjects returns the projects through which the networks are being accessed.
+// That's the requested project or, for an all-projects request, every project the caller can view.
+func networkRequestProjects(s *state.State, r *http.Request, reqProject *api.Project, allProjects bool) ([]*api.Project, error) {
+	if !allProjects {
+		return []*api.Project{reqProject}, nil
+	}
+
+	userHasPermission, err := s.Authorizer.GetPermissionChecker(r.Context(), r, auth.EntitlementCanView, auth.ObjectTypeProject)
+	if err != nil {
+		return nil, err
+	}
+
+	reqProjects := []*api.Project{}
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProjects, err := dbCluster.GetProjects(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		for _, dbProject := range dbProjects {
+			if !userHasPermission(auth.ObjectProject(dbProject.Name)) {
+				continue
+			}
+
+			apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			reqProjects = append(reqProjects, apiProject)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return reqProjects, nil
+}
+
+// canAccessNetwork checks if the network can be viewed/accessed by the user through one of the request projects.
+func canAccessNetwork(s *state.State, r *http.Request, projectName string, reqProjects []*api.Project, networkName string, managed bool) (bool, error) {
 	// Don't allow retrieving info about the local server interfaces when not using default project.
 	if projectName != api.ProjectDefaultName && !managed {
 		return false, nil
@@ -990,31 +1154,74 @@ func canAccessNetwork(s *state.State, r *http.Request, projectName string, proje
 		}
 	}
 
-	// Check if project allows access to network.
-	if !project.NetworkAllowed(projectConfig, networkName, managed) {
-		return false, nil
+	// Check if a project using that network allows access to it.
+	for _, reqProject := range reqProjects {
+		if project.NetworkProjectForNameFromRecord(reqProject, networkName) != projectName {
+			continue
+		}
+
+		if project.NetworkAllowed(reqProject.Config, networkName, managed) {
+			return true, nil
+		}
 	}
 
-	return true, nil
+	return false, nil
 }
 
 // doNetworkGet returns information about the specified network.
 // If the network being requested is a managed network and allNodes is true then node specific config is removed.
 // Otherwise if allNodes is false then the network's local status is returned.
-func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName string, reqProjectConfig map[string]string, networkName string) (api.Network, error) {
+func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName string, reqProjects []*api.Project, networkName string) (api.Network, error) {
 	// Ignore veth pairs (for performance reasons).
 	if strings.HasPrefix(networkName, "veth") {
 		return api.Network{}, api.StatusErrorf(http.StatusNotFound, "Network not found")
 	}
 
 	// Get some information.
+	var netID int64
+	var netInfo *api.Network
+
 	n, err := network.LoadByName(s, projectName, networkName)
-	if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
-		return api.Network{}, fmt.Errorf("Failed loading network: %w", err)
+	if err == nil {
+		netID = n.ID()
+		netInfo = &api.Network{
+			NetworkPut: api.NetworkPut{
+				Description: n.Description(),
+				Config:      n.Config(),
+			},
+			Name:      n.Name(),
+			Type:      n.Type(),
+			Locations: n.Locations(),
+		}
+
+		if allNodes {
+			netInfo.Status = n.Status()
+		} else {
+			netInfo.Status = n.LocalStatus()
+		}
+	} else if !api.StatusErrorCheck(err, http.StatusNotFound) {
+		// The driver failed to initialize, report the network as unavailable from its database record.
+		loadErr := err
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			netID, netInfo, _, err = tx.GetNetworkInAnyState(ctx, projectName, networkName)
+
+			return err
+		})
+		if err != nil {
+			if api.StatusErrorCheck(err, http.StatusNotFound) {
+				return api.Network{}, err
+			}
+
+			return api.Network{}, fmt.Errorf("Failed loading network: %w", loadErr)
+		}
+
+		netInfo.Status = api.NetworkStatusUnavailable
 	}
 
 	// Validate access.
-	ok, err := canAccessNetwork(s, r, projectName, reqProjectConfig, networkName, n != nil)
+	ok, err := canAccessNetwork(s, r, projectName, reqProjects, networkName, netInfo != nil)
 	if err != nil {
 		return api.Network{}, err
 	}
@@ -1023,11 +1230,12 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName st
 		return api.Network{}, api.StatusErrorf(http.StatusNotFound, "Network not found")
 	}
 
-	// Get OS network details.
-	osInfo, _ := net.InterfaceByName(networkName)
+	// Check for a host interface through sysfs rather than a netlink dump.
+	osExists := network.InterfaceExists(networkName)
+	linkType, _ := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/type", networkName))
 
 	// Quick check.
-	if osInfo == nil && n == nil {
+	if !osExists && netInfo == nil {
 		return api.Network{}, api.StatusErrorf(http.StatusNotFound, "Network not found")
 	}
 
@@ -1039,26 +1247,27 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName st
 	apiNet.Project = projectName
 
 	// Set the device type as needed.
-	if n != nil {
+	if netInfo != nil {
 		apiNet.Managed = true
-		apiNet.Description = n.Description()
-		apiNet.Type = n.Type()
+		apiNet.Description = netInfo.Description
+		apiNet.Type = netInfo.Type
 
 		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectNetwork(projectName, networkName), auth.EntitlementCanEdit)
 		if err == nil {
 			// Only allow admins to see network config as sensitive info can be stored there.
-			apiNet.Config = n.Config()
+			apiNet.Config = netInfo.Config
 		} else if !api.StatusErrorCheck(err, http.StatusForbidden) {
 			return api.Network{}, err
 		}
 
 		// If no member is specified, we omit the node-specific fields.
 		if allNodes {
-			apiNet.Config = db.StripNodeSpecificNetworkConfig(apiNet.Config)
+			apiNet.Config = db.StripNodeSpecificNetworkConfig(netInfo.Type, apiNet.Config)
 		}
-	} else if osInfo != nil && int(osInfo.Flags&net.FlagLoopback) > 0 {
+	} else if strings.TrimSpace(string(linkType)) == "772" {
+		// ARPHRD_LOOPBACK.
 		apiNet.Type = "loopback"
-	} else if util.PathExists(fmt.Sprintf("/sys/class/net/%s/bridge", apiNet.Name)) {
+	} else if network.IsNativeBridge(apiNet.Name) {
 		apiNet.Type = "bridge"
 	} else if util.PathExists(fmt.Sprintf("/proc/net/vlan/%s", apiNet.Name)) {
 		apiNet.Type = "vlan"
@@ -1067,27 +1276,21 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName st
 	} else if util.PathExists(fmt.Sprintf("/sys/class/net/%s/bonding", apiNet.Name)) {
 		apiNet.Type = "bond"
 	} else {
-		vswitch, err := s.OVS()
-		if err != nil {
-			return api.Network{}, fmt.Errorf("Failed to connect to OVS: %w", err)
-		}
+		apiNet.Type = "unknown"
 
-		_, err = vswitch.GetBridge(context.TODO(), apiNet.Name)
+		// Check for an Open vSwitch bridge when Open vSwitch is available.
+		vswitch, err := s.OVS()
 		if err == nil {
-			apiNet.Type = "bridge"
-		} else {
-			apiNet.Type = "unknown"
+			_, err = vswitch.GetBridge(context.TODO(), apiNet.Name)
+			if err == nil {
+				apiNet.Type = "bridge"
+			}
 		}
 	}
 
 	// Look for instances using the interface.
 	if apiNet.Type != "loopback" {
-		var networkID int64
-		if n != nil {
-			networkID = n.ID()
-		}
-
-		usedBy, err := network.UsedBy(s, projectName, networkID, apiNet.Name, apiNet.Type, false)
+		usedBy, err := network.UsedBy(s, projectName, netID, apiNet.Name, apiNet.Type, false)
 		if err != nil {
 			return api.Network{}, err
 		}
@@ -1095,14 +1298,9 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName st
 		apiNet.UsedBy = project.FilterUsedBy(s.Authorizer, r, usedBy)
 	}
 
-	if n != nil {
-		if allNodes {
-			apiNet.Status = n.Status()
-		} else {
-			apiNet.Status = n.LocalStatus()
-		}
-
-		apiNet.Locations = n.Locations()
+	if netInfo != nil {
+		apiNet.Status = netInfo.Status
+		apiNet.Locations = netInfo.Locations
 	}
 
 	return apiNet, nil
@@ -1118,11 +1316,16 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName st
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	responses:
 //	  "200":
 //	    $ref: "#/responses/EmptySyncResponse"
@@ -1130,6 +1333,10 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, projectName st
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkDelete(d *Daemon, r *http.Request) response.Response {
@@ -1140,7 +1347,7 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	networkName, err := url.PathUnescape(mux.Vars(r)["networkName"])
+	networkName, err := pathVar(r, "networkName")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1169,9 +1376,28 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 		if inUse {
 			return response.BadRequest(errors.New("The network is currently in use"))
 		}
+
+		// If we are clustered, also notify all other nodes, if any.
+		if s.ServerClustered {
+			notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAll)
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			err = notifier(func(client incus.InstanceServer) error {
+				return client.UseProject(n.Project()).DeleteNetwork(n.Name())
+			})
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
 	}
 
-	if n.LocalStatus() != api.NetworkStatusPending {
+	// Also run the driver deletion for locally pending OVN networks on the client-facing request,
+	// as their cluster-wide state would otherwise be leaked once the DB record is removed below.
+	// Local-only drivers are still skipped as their deletion could touch host interfaces that were
+	// never created by the daemon.
+	if n.LocalStatus() != api.NetworkStatusPending || (clientType == clusterRequest.ClientTypeNormal && n.Type() == "ovn") {
 		err = n.Delete(clientType)
 		if err != nil {
 			return response.InternalError(err)
@@ -1182,21 +1408,6 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 	// originally serving the request.
 	if clusterNotification {
 		return response.EmptySyncResponse
-	}
-
-	// If we are clustered, also notify all other nodes, if any.
-	if s.ServerClustered {
-		notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAll)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		err = notifier(func(client incus.InstanceServer) error {
-			return client.UseProject(n.Project()).DeleteNetwork(n.Name())
-		})
-		if err != nil {
-			return response.SmartError(err)
-		}
 	}
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -1212,6 +1423,13 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 	err = s.Authorizer.DeleteNetwork(r.Context(), projectName, networkName)
 	if err != nil {
 		logger.Error("Failed to remove network from authorizer", logger.Ctx{"name": networkName, "project": projectName, "error": err})
+	}
+
+	// Notify the DNS peers of the zone change.
+	network.DNSNotifyZones(s, n.Config())
+
+	if projectName == api.ProjectDefaultName {
+		networkUpdateShares(r.Context(), s, networkName, false)
 	}
 
 	requestor := request.CreateRequestor(r)
@@ -1232,11 +1450,16 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: network
 //	    description: Network rename request
@@ -1244,12 +1467,16 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 //	    schema:
 //	      $ref: "#/definitions/NetworkPost"
 //	responses:
-//	  "200":
+//	  "201":
 //	    $ref: "#/responses/EmptySyncResponse"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkPost(d *Daemon, r *http.Request) response.Response {
@@ -1271,7 +1498,7 @@ func networkPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	networkName, err := url.PathUnescape(mux.Vars(r)["networkName"])
+	networkName, err := pathVar(r, "networkName")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1316,6 +1543,11 @@ func networkPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(fmt.Errorf("Invalid network name: %w", err))
 	}
 
+	// Prevent using the name of a network shared from the default project.
+	if project.NetworkSharedFromDefault(reqProject, req.Name) {
+		return response.BadRequest(fmt.Errorf("Network name %q is reserved for a network shared from the default project", req.Name))
+	}
+
 	// Check network isn't in use.
 	inUse, err := n.IsUsed(false)
 	if err != nil {
@@ -1353,6 +1585,11 @@ func networkPost(d *Daemon, r *http.Request) response.Response {
 		logger.Error("Failed to rename network in authorizer", logger.Ctx{"old_name": networkName, "new_name": req.Name, "project": projectName, "error": err})
 	}
 
+	if projectName == api.ProjectDefaultName {
+		networkUpdateShares(r.Context(), s, networkName, false)
+		networkUpdateShares(r.Context(), s, req.Name, true)
+	}
+
 	requestor := request.CreateRequestor(r)
 	lc := lifecycle.NetworkRenamed.Event(n, requestor, map[string]any{"old_name": networkName})
 	s.Events.SendLifecycle(projectName, lc)
@@ -1372,16 +1609,21 @@ func networkPost(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: network
 //	    description: Network configuration
@@ -1395,6 +1637,10 @@ func networkPost(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -1413,7 +1659,7 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	networkName, err := url.PathUnescape(mux.Vars(r)["networkName"])
+	networkName, err := pathVar(r, "networkName")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1442,7 +1688,7 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 	// the e-tag can be generated correctly. This is because the GET request used to populate the request
 	// will also remove node-specific keys when no target is specified.
 	if targetNode == "" && s.ServerClustered {
-		etagConfig = db.StripNodeSpecificNetworkConfig(etagConfig)
+		etagConfig = db.StripNodeSpecificNetworkConfig(n.Type(), etagConfig)
 	}
 
 	// Validate the ETag.
@@ -1477,24 +1723,27 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 		if targetNode == "" {
 			// If no target is specified, then ensure only non-node-specific config keys are changed.
 			for k := range changedConfig {
-				if db.IsNodeSpecificNetworkConfig(k) {
+				if db.IsNodeSpecificNetworkConfig(n.Type(), k) {
 					return response.BadRequest(fmt.Errorf("Config key %q is cluster member specific", k))
 				}
 			}
 		} else {
 			// If a target is specified, then ensure only node-specific config keys are changed.
 			for k := range changedConfig {
-				if !db.IsNodeSpecificNetworkConfig(k) {
+				if !db.IsNodeSpecificNetworkConfig(n.Type(), k) {
 					return response.BadRequest(fmt.Errorf("Config key %q may not be used as member-specific key", k))
 				}
 			}
 		}
 	}
 
-	resp = doNetworkUpdate(n, req, targetNode, clientType, r.Method, s.ServerClustered)
+	resp = doNetworkUpdate(s, n, req, targetNode, clientType, r.Method, s.ServerClustered)
 
-	requestor := request.CreateRequestor(r)
-	s.Events.SendLifecycle(projectName, lifecycle.NetworkUpdated.Event(n, requestor, nil))
+	// Send a single update event when the server is clustered.
+	if !s.ServerClustered || (s.ServerClustered && clientType == clusterRequest.ClientTypeNormal) {
+		requestor := request.CreateRequestor(r)
+		s.Events.SendLifecycle(projectName, lifecycle.NetworkUpdated.Event(n, requestor, nil))
+	}
 
 	return resp
 }
@@ -1511,16 +1760,21 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	  - in: body
 //	    name: network
 //	    description: Network configuration
@@ -1534,6 +1788,10 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "412":
 //	    $ref: "#/responses/PreconditionFailed"
 //	  "500":
@@ -1544,7 +1802,7 @@ func networkPatch(d *Daemon, r *http.Request) response.Response {
 
 // doNetworkUpdate loads the current local network config, merges with the requested network config, validates
 // and applies the changes. Will also notify other cluster nodes of non-node specific config if needed.
-func doNetworkUpdate(n network.Network, req api.NetworkPut, targetNode string, clientType clusterRequest.ClientType, httpMethod string, clustered bool) response.Response {
+func doNetworkUpdate(s *state.State, n network.Network, req api.NetworkPut, targetNode string, clientType clusterRequest.ClientType, httpMethod string, clustered bool) response.Response {
 	if req.Config == nil {
 		req.Config = map[string]string{}
 	}
@@ -1556,7 +1814,7 @@ func doNetworkUpdate(n network.Network, req api.NetworkPut, targetNode string, c
 		// node-specific network config with the submitted config to allow validation.
 		// This allows removal of non-node specific keys when they are absent from request config.
 		for k, v := range n.Config() {
-			if db.IsNodeSpecificNetworkConfig(k) {
+			if db.IsNodeSpecificNetworkConfig(n.Type(), k) {
 				req.Config[k] = v
 			}
 		}
@@ -1577,10 +1835,19 @@ func doNetworkUpdate(n network.Network, req api.NetworkPut, targetNode string, c
 		return response.BadRequest(err)
 	}
 
+	// Keep the old configuration around for zone change notifications.
+	oldConfig := n.Config()
+
 	// Apply the new configuration (will also notify other cluster nodes if needed).
 	err = n.Update(req, targetNode, clientType)
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// Notify the DNS peers of both old and new zones.
+	if clientType == clusterRequest.ClientTypeNormal {
+		network.DNSNotifyZones(s, oldConfig)
+		network.DNSNotifyZones(s, req.Config)
 	}
 
 	return response.EmptySyncResponse
@@ -1596,16 +1863,21 @@ func doNetworkUpdate(n network.Network, req api.NetworkPut, targetNode string, c
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	responses:
 //	  "200":
 //	    description: API endpoints
@@ -1630,19 +1902,25 @@ func doNetworkUpdate(n network.Network, req api.NetworkPut, targetNode string, c
 //	          description: List of DHCP leases
 //	          items:
 //	            $ref: "#/definitions/NetworkLease"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkLeasesGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	projectName, reqProject, err := project.NetworkProject(s.DB.Cluster, request.ProjectParam(r))
+	networkName, err := pathVar(r, "networkName")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	networkName, err := url.PathUnescape(mux.Vars(r)["networkName"])
+	projectName, reqProject, err := project.NetworkProjectForName(s.DB.Cluster, request.ProjectParam(r), networkName)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1667,18 +1945,24 @@ func networkLeasesGet(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponse(true, leases)
 }
 
-func networkStartup(s *state.State) error {
+func networkStartup(stateFunc func() *state.State) error {
 	var err error
 
-	// Get a list of projects.
-	var projectNames []string
+	s := stateFunc()
 
-	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		projectNames, err = dbCluster.GetProjectNames(ctx, tx.Tx())
-		return err
-	})
+	// Cleanup leftover OVS ports.
+	vswitch, err := s.OVS()
+	if err == nil {
+		err = vswitch.RemoveStaleBridgePorts(s.ShutdownCtx)
+		if err != nil {
+			logger.Warn("Failed to clean up stale OVS ports", logger.Ctx{"err": err})
+		}
+	}
+
+	// Load all created networks from all projects in a single transaction.
+	loadedNetworks, err := network.LoadAllCreated(s.ShutdownCtx, s)
 	if err != nil {
-		return fmt.Errorf("Failed to load projects: %w", err)
+		return fmt.Errorf("Failed to load networks: %w", err)
 	}
 
 	// Build a list of networks to initialize, keyed by project and network name.
@@ -1691,40 +1975,60 @@ func networkStartup(s *state.State) error {
 		networkPriorityLogical:    make(map[network.ProjectNetwork]struct{}),
 	}
 
+	// Assume all networks are networkPriorityStandalone initially.
+	for pn := range loadedNetworks {
+		initNetworks[networkPriorityStandalone][pn] = struct{}{}
+	}
+
+	// Get the current network warnings for the local member so that warning resolution is only
+	// attempted for networks that actually have one.
+	networkWarnings := make(map[int]struct{})
+	resolveAllWarnings := false
+
+	// networkWarningsMu protects concurrent access to the networkWarnings map.
+	var networkWarningsMu sync.Mutex
+
 	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		for _, projectName := range projectNames {
-			networkNames, err := tx.GetCreatedNetworkNamesByProject(ctx, projectName)
-			if err != nil {
-				return fmt.Errorf("Failed to load networks for project %q: %w", projectName, err)
+		typeCode := warningtype.NetworkUnvailable
+		dbWarnings, err := dbCluster.GetWarnings(ctx, tx.Tx(), dbCluster.WarningFilter{Node: &s.ServerName, TypeCode: &typeCode})
+		if err != nil {
+			return err
+		}
+
+		for _, dbWarning := range dbWarnings {
+			if dbWarning.EntityTypeCode != dbCluster.TypeNetwork || dbWarning.Status == warningtype.StatusResolved {
+				continue
 			}
 
-			for _, networkName := range networkNames {
-				pn := network.ProjectNetwork{
-					ProjectName: projectName,
-					NetworkName: networkName,
-				}
-
-				// Assume all networks are networkPriorityStandalone initially.
-				initNetworks[networkPriorityStandalone][pn] = struct{}{}
-			}
+			networkWarnings[dbWarning.EntityID] = struct{}{}
 		}
 
 		return nil
 	})
 	if err != nil {
-		return err
+		logger.Warn("Failed loading existing network warnings", logger.Ctx{"err": err})
+		resolveAllWarnings = true
 	}
 
-	loadedNetworks := make(map[network.ProjectNetwork]network.Network)
+	// Limit the number of concurrent network starts to one per two runtime threads.
+	numParallel := max(runtime.NumCPU()/2, 1)
+
+	// initNetworksMu protects concurrent access to the initNetworks priority maps.
+	var initNetworksMu sync.Mutex
 
 	initNetwork := func(n network.Network, priority int) error {
-		err = n.Start()
+		// Use a local error variable as this runs concurrently.
+		err := n.Start()
 		if err != nil {
 			err = fmt.Errorf("Failed starting: %w", err)
 
 			_ = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpsertWarningLocalNode(ctx, n.Project(), dbCluster.TypeNetwork, int(n.ID()), warningtype.NetworkUnvailable, err.Error())
+				return tx.UpsertWarning(ctx, s.ServerName, n.Project(), dbCluster.TypeNetwork, int(n.ID()), warningtype.NetworkUnvailable, err.Error())
 			})
+
+			networkWarningsMu.Lock()
+			networkWarnings[int(n.ID())] = struct{}{}
+			networkWarningsMu.Unlock()
 
 			return err
 		}
@@ -1737,9 +2041,19 @@ func networkStartup(s *state.State) error {
 			NetworkName: n.Name(),
 		}
 
+		initNetworksMu.Lock()
 		delete(initNetworks[priority], pn)
+		initNetworksMu.Unlock()
 
-		_ = warnings.ResolveWarningsByLocalNodeAndProjectAndTypeAndEntity(s.DB.Cluster, n.Project(), warningtype.NetworkUnvailable, dbCluster.TypeNetwork, int(n.ID()))
+		// Only resolve warnings for networks that have one.
+		networkWarningsMu.Lock()
+		_, resolveWarning := networkWarnings[int(n.ID())]
+		delete(networkWarnings, int(n.ID()))
+		networkWarningsMu.Unlock()
+
+		if resolveWarning || resolveAllWarnings {
+			_ = warnings.ResolveWarningsByNodeAndProjectAndTypeAndEntity(s.DB.Cluster, s.ServerName, n.Project(), warningtype.NetworkUnvailable, dbCluster.TypeNetwork, int(n.ID()))
+		}
 
 		return nil
 	}
@@ -1757,7 +2071,9 @@ func networkStartup(s *state.State) error {
 				if api.StatusErrorCheck(err, http.StatusNotFound) {
 					// Network has been deleted since we began trying to start it so delete
 					// entry.
+					initNetworksMu.Lock()
 					delete(initNetworks[priority], pn)
+					initNetworksMu.Unlock()
 
 					return nil
 				}
@@ -1773,18 +2089,20 @@ func networkStartup(s *state.State) error {
 		}
 
 		// Update network start priority based on dependencies.
-		if netConfig["parent"] != "" && priority != networkPriorityPhysical {
-			// Start networks that depend on physical interfaces existing after
-			// non-dependent networks.
-			delete(initNetworks[priority], pn)
-			initNetworks[networkPriorityPhysical][pn] = struct{}{}
+		wantedPriority := networkPriorityStandalone
+		if netConfig["parent"] != "" && n.Type() != "ovn" {
+			// Networks that depend on physical interfaces start after non-dependent networks.
+			wantedPriority = networkPriorityPhysical
+		} else if netConfig["network"] != "" || netConfig["parent"] != "" {
+			// Networks that depend on other logical networks start last.
+			wantedPriority = networkPriorityLogical
+		}
 
-			return nil
-		} else if netConfig["network"] != "" && priority != networkPriorityLogical {
-			// Start networks that depend on other logical networks after networks after
-			// non-dependent networks and networks that depend on physical interfaces.
+		if priority != wantedPriority {
+			initNetworksMu.Lock()
 			delete(initNetworks[priority], pn)
-			initNetworks[networkPriorityLogical][pn] = struct{}{}
+			initNetworks[wantedPriority][pn] = struct{}{}
+			initNetworksMu.Unlock()
 
 			return nil
 		}
@@ -1797,17 +2115,44 @@ func networkStartup(s *state.State) error {
 		return nil
 	}
 
-	// Try initializing networks in priority order.
-	for priority := range initNetworks {
-		for pn := range initNetworks[priority] {
-			err := loadAndInitNetwork(pn, priority, true)
-			if err != nil {
-				logger.Error("Failed initializing network", logger.Ctx{"project": pn.ProjectName, "network": pn.NetworkName, "err": err})
+	// initInPriorityOrder iterates over initNetworks in priority order and starts each
+	// pending network with up to numParallel networks initializing concurrently.
+	// It returns whether at least one network was successfully initialized.
+	initInPriorityOrder := func(firstPass bool) bool {
+		var initialized atomic.Bool
 
-				continue
+		for priority := range initNetworks {
+			// No goroutines from a previous iteration are running here (group.Wait
+			// has returned) so the initNetworks map can be read without holding the
+			// mutex.
+			pns := slices.Collect(maps.Keys(initNetworks[priority]))
+
+			group := new(errgroup.Group)
+			group.SetLimit(numParallel)
+
+			for _, pn := range pns {
+				group.Go(func() error {
+					err := loadAndInitNetwork(pn, priority, firstPass)
+					if err != nil {
+						logger.Error("Failed initializing network", logger.Ctx{"project": pn.ProjectName, "network": pn.NetworkName, "err": err})
+
+						return nil
+					}
+
+					initialized.Store(true)
+
+					return nil
+				})
 			}
+
+			_ = group.Wait()
 		}
+
+		return initialized.Load()
 	}
+
+	// Try initializing networks in priority order.
+	_ = initInPriorityOrder(true)
 
 	loadedNetworks = nil // Don't store loaded networks after first pass.
 
@@ -1830,21 +2175,10 @@ func networkStartup(s *state.State) error {
 				case <-t.C:
 					t.Stop()
 
-					tryInstancesStart := false
+					// Refresh the state as the daemon may have finished starting since.
+					s = stateFunc()
 
-					// Try initializing networks in priority order.
-					for priority := range initNetworks {
-						for pn := range initNetworks[priority] {
-							err := loadAndInitNetwork(pn, priority, false)
-							if err != nil {
-								logger.Error("Failed initializing network", logger.Ctx{"project": pn.ProjectName, "network": pn.NetworkName, "err": err})
-
-								continue
-							}
-
-							tryInstancesStart = true // We initialized at least one network.
-						}
-					}
+					tryInstancesStart := initInPriorityOrder(false)
 
 					remainingNetworks := 0
 					for _, networks := range initNetworks {
@@ -1939,7 +2273,15 @@ func networkRestartOVN(s *state.State) error {
 		return fmt.Errorf("Failed to load projects: %w", err)
 	}
 
-	// Go over all the networks in every project.
+	// Collect all OVN networks across all projects.
+	type ovnNetwork struct {
+		n           network.Network
+		projectName string
+		networkName string
+	}
+
+	var ovnNetworks []ovnNetwork
+
 	for _, projectName := range projectNames {
 		var networkNames []string
 
@@ -1964,15 +2306,28 @@ func networkRestartOVN(s *state.State) error {
 				continue
 			}
 
-			// Restart the network.
-			err = n.Start()
-			if err != nil {
-				return fmt.Errorf("Failed to restart network %q in project %q: %w", networkName, projectName, err)
-			}
+			ovnNetworks = append(ovnNetworks, ovnNetwork{n: n, projectName: projectName, networkName: networkName})
 		}
 	}
 
-	return nil
+	// Restart networks concurrently with one concurrent start per two runtime threads.
+	numParallel := max(runtime.NumCPU()/2, 1)
+
+	group := new(errgroup.Group)
+	group.SetLimit(numParallel)
+
+	for _, ovnNet := range ovnNetworks {
+		group.Go(func() error {
+			err := ovnNet.n.Start()
+			if err != nil {
+				return fmt.Errorf("Failed to restart network %q in project %q: %w", ovnNet.networkName, ovnNet.projectName, err)
+			}
+
+			return nil
+		})
+	}
+
+	return group.Wait()
 }
 
 // swagger:operation GET /1.0/networks/{name}/state networks networks_state_get
@@ -1985,16 +2340,21 @@ func networkRestartOVN(s *state.State) error {
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Network name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	responses:
 //	  "200":
 //	    description: API endpoints
@@ -2016,8 +2376,14 @@ func networkRestartOVN(s *state.State) error {
 //	          example: 200
 //	        metadata:
 //	          $ref: "#/definitions/NetworkState"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func networkStateGet(d *Daemon, r *http.Request) response.Response {
@@ -2029,12 +2395,12 @@ func networkStateGet(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
-	projectName, reqProject, err := project.NetworkProject(s.DB.Cluster, request.ProjectParam(r))
+	networkName, err := pathVar(r, "networkName")
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	networkName, err := url.PathUnescape(mux.Vars(r)["networkName"])
+	projectName, reqProject, err := project.NetworkProjectForName(s.DB.Cluster, request.ProjectParam(r), networkName)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -2045,22 +2411,27 @@ func networkStateGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if project allows access to network.
-	if !project.NetworkAllowed(reqProject.Config, networkName, n != nil && n.IsManaged()) {
-		return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
+	ok, err := canAccessNetwork(s, r, projectName, []*api.Project{reqProject}, networkName, n != nil)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
-	var state *api.NetworkState
+	if !ok {
+		return response.NotFound(errors.New("Network not found"))
+	}
+
+	var networkState *api.NetworkState
 	if n != nil {
-		state, err = n.State()
+		networkState, err = n.State()
 		if err != nil {
 			return response.SmartError(err)
 		}
 	} else {
-		state, err = resources.GetNetworkState(networkName)
+		networkState, err = resources.GetNetworkState(networkName)
 		if err != nil {
 			return response.SmartError(err)
 		}
 	}
 
-	return response.SyncResponse(true, state)
+	return response.SyncResponse(true, networkState)
 }

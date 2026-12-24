@@ -260,18 +260,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/netutils"
-	"github.com/lxc/incus/v6/internal/server/daemon"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/network"
-	_ "github.com/lxc/incus/v6/shared/cgo" // Used by cgo
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/netutils"
+	"github.com/lxc/incus/v7/internal/server/daemon"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/network"
+	_ "github.com/lxc/incus/v7/shared/cgo" // Used by cgo
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 const forkproxyUDSSockFDNum int = C.FORKPROXY_UDS_SOCK_FD_NUM
@@ -280,10 +282,18 @@ type cmdForkproxy struct {
 	global *cmdGlobal
 }
 
-// UDP session tracking (map "client tuple" to udp session)
+// Limits on what a single proxy device may hold open on the host.
+const (
+	forkproxyMaxConns    = 4096
+	forkproxyMaxSessions = 4096
+)
+
+// UDP session tracking (map "listener and client tuple" to udp session).
 var (
 	udpSessions     = map[string]*udpSession{}
 	udpSessionsLock sync.Mutex
+	activeConns     atomic.Int64
+	warnLast        atomic.Int64
 )
 
 type udpSession struct {
@@ -315,11 +325,44 @@ func (c *cmdForkproxy) command() *cobra.Command {
 func rearmUDPFd(epFd C.int, connFd C.int) {
 	var ev C.struct_epoll_event
 	ev.events = C.EPOLLIN | C.EPOLLONESHOT
-	*(*C.int)(unsafe.Pointer(uintptr(unsafe.Pointer(&ev)) + unsafe.Sizeof(ev.events))) = connFd
+	*(*C.int)(unsafe.Add(unsafe.Pointer(&ev), unsafe.Sizeof(ev.events))) = connFd
 	ret := C.epoll_ctl(epFd, C.EPOLL_CTL_MOD, connFd, &ev)
 	if ret < 0 {
 		fmt.Println("Error: Failed to add listener fd to epoll instance")
 	}
+}
+
+// proxyWarn prints a warning, at most one per second as the peer controls how often they occur.
+func proxyWarn(format string, args ...any) {
+	now := time.Now().UnixNano()
+	last := warnLast.Load()
+	if now-last < int64(time.Second) || !warnLast.CompareAndSwap(last, now) {
+		return
+	}
+
+	fmt.Printf("Warning: "+format+"\n", args...)
+}
+
+// drainUDPFd discards whatever datagram woke the listener so it doesn't wake it again.
+func drainUDPFd(connFd C.int) {
+	buf := make([]byte, 1)
+	_, _, _ = unix.Recvfrom(int(connFd), buf, unix.MSG_DONTWAIT|unix.MSG_TRUNC)
+}
+
+// relayConn runs a relay for one accepted connection, refusing it when too many are open.
+func relayConn(srcConn net.Conn, dstConn net.Conn, relay func(net.Conn, net.Conn)) {
+	if activeConns.Add(1) > forkproxyMaxConns {
+		activeConns.Add(-1)
+		_ = srcConn.Close()
+		_ = dstConn.Close()
+		proxyWarn("Too many open connections, refusing new ones")
+		return
+	}
+
+	go func() {
+		defer activeConns.Add(-1)
+		relay(srcConn, dstConn)
+	}()
 }
 
 func listenerInstance(epFd C.int, lAddr *deviceConfig.ProxyAddress, cAddr *deviceConfig.ProxyAddress, connFd C.int, lStruct *lStruct, proxy bool) error {
@@ -340,14 +383,19 @@ func listenerInstance(epFd C.int, lAddr *deviceConfig.ProxyAddress, cAddr *devic
 		go func() {
 			srcConn, err := net.FileConn((*lStruct).f)
 			if err != nil {
-				fmt.Printf("Warning: Failed to re-assemble listener: %v\n", err)
+				proxyWarn("Failed to re-assemble listener: %v", err)
+				drainUDPFd(connFd)
+				time.Sleep(100 * time.Millisecond)
 				rearmUDPFd(epFd, connFd)
 				return
 			}
 
 			dstConn, err := net.Dial(cAddr.ConnType, connectAddr)
 			if err != nil {
-				fmt.Printf("Warning: Failed to connect to target: %v\n", err)
+				proxyWarn("Failed to connect to target: %v", err)
+				_ = srcConn.Close()
+				drainUDPFd(connFd)
+				time.Sleep(100 * time.Millisecond)
 				rearmUDPFd(epFd, connFd)
 				return
 			}
@@ -363,15 +411,15 @@ func listenerInstance(epFd C.int, lAddr *deviceConfig.ProxyAddress, cAddr *devic
 	listener := (*lStruct).lConn
 	srcConn, err := (*listener).Accept()
 	if err != nil {
-		fmt.Printf("Warning: Failed to accept new connection: %v\n", err)
-		return err
+		// The listener stays readable, don't spin on it.
+		time.Sleep(100 * time.Millisecond)
+		return fmt.Errorf("Failed to accept new connection: %w", err)
 	}
 
 	dstConn, err := net.Dial(cAddr.ConnType, connectAddr)
 	if err != nil {
 		_ = srcConn.Close()
-		fmt.Printf("Warning: Failed to connect to target: %v\n", err)
-		return err
+		return fmt.Errorf("Failed to connect to target: %w", err)
 	}
 
 	if proxy && cAddr.ConnType == "tcp" {
@@ -396,15 +444,15 @@ func listenerInstance(epFd C.int, lAddr *deviceConfig.ProxyAddress, cAddr *devic
 				proto = fmt.Sprintf("%s4", proto)
 			}
 
-			_, _ = dstConn.Write([]byte(fmt.Sprintf("PROXY %s %s %s %s %s\r\n", proto, cHost, dHost, cPort, dPort)))
+			_, _ = fmt.Fprintf(dstConn, "PROXY %s %s %s %s %s\r\n", proto, cHost, dHost, cPort, dPort)
 		}
 	}
 
 	if cAddr.ConnType == "unix" && lAddr.ConnType == "unix" {
 		// Handle OOB if both src and dst are using unix sockets
-		go unixRelay(srcConn, dstConn)
+		relayConn(srcConn, dstConn, unixRelay)
 	} else {
-		go genericRelay(srcConn, dstConn)
+		relayConn(srcConn, dstConn, genericRelay)
 	}
 
 	return nil
@@ -462,12 +510,22 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 	}
 
 	if C.whoami == C.FORKPROXY_CHILD {
-		defer func() { _ = unix.Close(forkproxyUDSSockFDNum) }()
+		defer logger.WarnOnError(func() error { return unix.Close(forkproxyUDSSockFDNum) }, "Failed to close socket")
 
 		if lAddr.ConnType == "unix" && !lAddr.Abstract {
 			err := os.Remove(lAddr.Address)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
+			}
+
+			// Bind the socket with its final mode, so it's never briefly world-accessible and needs no chmod by path.
+			if args[8] != "" {
+				mode, err := strconv.ParseUint(args[8], 8, 0)
+				if err != nil {
+					return err
+				}
+
+				unix.Umask(int(^mode & 0o777))
 			}
 		}
 
@@ -478,7 +536,7 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 			listenPortCount := len(lAddr.Ports)
 			listenAddresses = make([]string, 0, listenPortCount)
 
-			for i := 0; i < listenPortCount; i++ {
+			for i := range listenPortCount {
 				listenAddresses = append(listenAddresses, net.JoinHostPort(lAddr.Address, fmt.Sprintf("%d", lAddr.Ports[i])))
 			}
 		}
@@ -492,8 +550,8 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 		sAgain:
 			err = netutils.AbstractUnixSendFd(forkproxyUDSSockFDNum, int(file.Fd()))
 			if err != nil {
-				errno, ok := linux.GetErrno(err)
-				if ok && (errors.Is(errno, unix.EAGAIN)) {
+				ok, errno := linux.GetErrno(err)
+				if ok && errors.Is(errno, unix.EAGAIN) {
 					goto sAgain
 				}
 
@@ -523,24 +581,28 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 			}
 
 			if listenAddrGID != -1 || listenAddrUID != -1 {
-				err = os.Chown(lAddr.Address, listenAddrUID, listenAddrGID)
-				if err != nil {
-					return err
-				}
-			}
-
-			var listenAddrMode os.FileMode
-			if args[8] != "" {
-				tmp, err := strconv.ParseUint(args[8], 8, 0)
+				// Chown the socket itself, never a path a local user may have swapped for a symlink.
+				fd, err := unix.Open(lAddr.Address, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 				if err != nil {
 					return err
 				}
 
-				listenAddrMode = os.FileMode(tmp)
-				err = os.Chmod(lAddr.Address, listenAddrMode)
+				var st unix.Stat_t
+				err = unix.Fstat(fd, &st)
 				if err != nil {
+					_ = unix.Close(fd)
 					return err
 				}
+
+				if st.Mode&unix.S_IFMT == unix.S_IFSOCK {
+					err = unix.Fchownat(fd, "", listenAddrUID, listenAddrGID, unix.AT_EMPTY_PATH)
+					if err != nil {
+						_ = unix.Close(fd)
+						return err
+					}
+				}
+
+				_ = unix.Close(fd)
 			}
 		}
 
@@ -557,8 +619,8 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 	rAgain:
 		f, err := netutils.AbstractUnixReceiveFd(forkproxyUDSSockFDNum, netutils.UnixFdsAcceptExact)
 		if err != nil {
-			errno, ok := linux.GetErrno(err)
-			if ok && (errors.Is(errno, unix.EAGAIN)) {
+			ok, errno := linux.GetErrno(err)
+			if ok && errors.Is(errno, unix.EAGAIN) {
 				goto rAgain
 			}
 
@@ -633,7 +695,7 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 	signal.Notify(sigs, unix.SIGTERM)
 
 	if lAddr.ConnType == "unix" && !lAddr.Abstract {
-		defer func() { _ = os.Remove(lAddr.Address) }()
+		defer logger.WarnOnError(func() error { return os.Remove(lAddr.Address) }, "Failed to remove socket")
 	}
 
 	epFd := C.epoll_create1(C.EPOLL_CLOEXEC)
@@ -661,7 +723,7 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 
 		_ = unix.Kill(self, unix.SIGKILL)
 	}()
-	defer func() { _ = unix.Kill(self, unix.SIGTERM) }()
+	defer logger.WarnOnError(func() error { return unix.Kill(self, unix.SIGTERM) }, "Failed to send SIGTERM")
 
 	for _, f := range files {
 		var ev C.struct_epoll_event
@@ -689,7 +751,7 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 			break
 		}
 
-		for i := C.int(0); i < nfds; i++ {
+		for i := range nfds {
 			curFd := *(*C.int)(unsafe.Pointer(&events[i].data))
 			srcConn, ok := listenerMap[int(curFd)]
 			if !ok {
@@ -698,7 +760,7 @@ func (c *cmdForkproxy) run(cmd *cobra.Command, args []string) error {
 
 			err := listenerInstance(epFd, lAddr, cAddr, curFd, srcConn, args[11] == "true")
 			if err != nil {
-				fmt.Printf("Warning: Failed to prepare new listener instance: %v\n", err)
+				proxyWarn("Failed to prepare new listener instance: %v", err)
 			}
 		}
 	}
@@ -711,8 +773,13 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 	var err error
 
 	// Attempt casting to UDP connections
-	srcUdp, srcIsUdp := src.(*net.UDPConn)
-	dstUdp, dstIsUdp := dst.(*net.UDPConn)
+	srcUDP, srcIsUDP := src.(*net.UDPConn)
+	dstUDP, dstIsUDP := dst.(*net.UDPConn)
+
+	// The listener relay dials a target per session, keep the original for that.
+	target := dst
+	var curSession *udpSession
+	var curKey string
 
 	buf := make([]byte, 32*1024)
 	for {
@@ -720,19 +787,28 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 		var nr int
 		var er error
 
-		if srcIsUdp && srcUdp.RemoteAddr() == nil {
+		if srcIsUDP && srcUDP.RemoteAddr() == nil {
 			var addr net.Addr
-			nr, addr, er = srcUdp.ReadFrom(buf)
+			nr, addr, er = srcUDP.ReadFrom(buf)
 			if er == nil {
-				// Look for existing UDP session
+				// Sessions are per listener, the same client may use several.
+				key := src.LocalAddr().String() + "|" + addr.String()
+
 				udpSessionsLock.Lock()
-				us, ok := udpSessions[addr.String()]
+				us, ok := udpSessions[key]
+				if !ok && len(udpSessions) >= forkproxyMaxSessions {
+					udpSessionsLock.Unlock()
+					proxyWarn("Too many UDP sessions, dropping datagram")
+					continue
+				}
+
 				udpSessionsLock.Unlock()
 
 				if !ok {
-					dc, err := net.Dial(dst.RemoteAddr().Network(), dst.RemoteAddr().String())
+					dc, err := net.Dial(target.RemoteAddr().Network(), target.RemoteAddr().String())
 					if err != nil {
-						return err
+						proxyWarn("Failed to connect to target: %v", err)
+						continue
 					}
 
 					us = &udpSession{
@@ -740,34 +816,51 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 						target: dc,
 					}
 
-					udpSessionsLock.Lock()
-					udpSessions[addr.String()] = us
-					udpSessionsLock.Unlock()
-
-					go func() { _ = proxyCopy(src, dc) }()
 					us.timer = time.AfterFunc(30*time.Minute, func() {
 						_ = us.target.Close()
 
 						udpSessionsLock.Lock()
-						delete(udpSessions, addr.String())
+						if udpSessions[key] == us {
+							delete(udpSessions, key)
+						}
+
 						udpSessionsLock.Unlock()
 					})
+
+					// Another datagram may have created the session meanwhile.
+					udpSessionsLock.Lock()
+					existing, exists := udpSessions[key]
+					if exists {
+						us.timer.Stop()
+						_ = dc.Close()
+						us = existing
+					} else {
+						udpSessions[key] = us
+					}
+
+					udpSessionsLock.Unlock()
+
+					if !exists {
+						go func() { _ = proxyCopy(src, dc) }()
+					}
 				}
 
 				us.timerLock.Lock()
 				us.timer.Reset(30 * time.Minute)
 				us.timerLock.Unlock()
 
+				curSession = us
+				curKey = key
 				dst = us.target
-				dstUdp, dstIsUdp = dst.(*net.UDPConn)
+				dstUDP, dstIsUDP = dst.(*net.UDPConn)
 			}
 		} else {
 			nr, er = src.Read(buf)
 		}
 
 		// keep retrying on EAGAIN
-		errno, ok := linux.GetErrno(er)
-		if ok && (errors.Is(errno, unix.EAGAIN)) {
+		ok, errno := linux.GetErrno(er)
+		if ok && errors.Is(errno, unix.EAGAIN) {
 			goto rAgain
 		}
 
@@ -776,12 +869,12 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 			var nw int
 			var ew error
 
-			if dstIsUdp && dstUdp.RemoteAddr() == nil {
+			if dstIsUDP && dstUDP.RemoteAddr() == nil {
 				var us *udpSession
 
 				udpSessionsLock.Lock()
 				for _, v := range udpSessions {
-					if v.target.LocalAddr() == src.LocalAddr() {
+					if v.target.LocalAddr().String() == src.LocalAddr().String() {
 						us = v
 						break
 					}
@@ -796,24 +889,38 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 				us.timer.Reset(30 * time.Minute)
 				us.timerLock.Unlock()
 
-				nw, ew = dstUdp.WriteTo(buf[0:nr], us.client)
+				nw, ew = dstUDP.WriteTo(buf[0:nr], us.client)
 			} else {
 				nw, ew = dst.Write(buf[0:nr])
 			}
 
 			// keep retrying on EAGAIN
-			errno, ok := linux.GetErrno(ew)
-			if ok && (errors.Is(errno, unix.EAGAIN)) {
+			ok, errno := linux.GetErrno(ew)
+			if ok && errors.Is(errno, unix.EAGAIN) {
 				goto wAgain
 			}
 
-			if ew != nil {
-				err = ew
-				break
-			}
+			if ew != nil || nr != nw {
+				if ew == nil {
+					ew = io.ErrShortWrite
+				}
 
-			if nr != nw {
-				err = io.ErrShortWrite
+				// One session failing mustn't take the listener down with it.
+				if srcIsUDP && srcUDP.RemoteAddr() == nil {
+					proxyWarn("Failed to relay to target: %v", ew)
+					curSession.timer.Stop()
+					_ = curSession.target.Close()
+
+					udpSessionsLock.Lock()
+					if udpSessions[curKey] == curSession {
+						delete(udpSessions, curKey)
+					}
+
+					udpSessionsLock.Unlock()
+					continue
+				}
+
+				err = ew
 				break
 			}
 		}
@@ -847,14 +954,9 @@ func genericRelay(dst net.Conn, src net.Conn) {
 
 	select {
 	case errSnd := <-chSend:
-		if daemon.Debug && errSnd != nil {
-			fmt.Printf("Warning: Error while sending data: %v\n", errSnd)
-		}
-
+		relayWarn("sending", errSnd)
 	case errRcv := <-chRecv:
-		if daemon.Debug && errRcv != nil {
-			fmt.Printf("Warning: Error while reading data: %v\n", errRcv)
-		}
+		relayWarn("reading", errRcv)
 	}
 
 	_ = src.Close()
@@ -862,12 +964,22 @@ func genericRelay(dst net.Conn, src net.Conn) {
 
 	// Empty the channels
 	if !isUDP {
-		<-chSend
+		relayWarn("sending", <-chSend)
 	}
-	<-chRecv
+
+	relayWarn("reading", <-chRecv)
+}
+
+// relayWarn reports a relay error when running in debug mode.
+func relayWarn(action string, err error) {
+	if daemon.Debug && err != nil {
+		fmt.Printf("Warning: Error while %s data: %v\n", action, err)
+	}
 }
 
 func unixRelayer(src *net.UnixConn, dst *net.UnixConn, ch chan error) {
+	defer close(ch)
+
 	dataBuf := make([]byte, 4096)
 	oobBuf := make([]byte, 4096)
 
@@ -876,7 +988,7 @@ func unixRelayer(src *net.UnixConn, dst *net.UnixConn, ch chan error) {
 	readAgain:
 		sData, sOob, _, _, err := src.ReadMsgUnix(dataBuf, oobBuf)
 		if err != nil {
-			errno, ok := linux.GetErrno(err)
+			ok, errno := linux.GetErrno(err)
 			if ok && errors.Is(errno, unix.EAGAIN) {
 				goto readAgain
 			}
@@ -885,7 +997,14 @@ func unixRelayer(src *net.UnixConn, dst *net.UnixConn, ch chan error) {
 			return
 		}
 
+		// The received descriptors are ours to close whatever happens next.
 		var fds []int
+		closeFds := func() {
+			for _, fd := range fds {
+				_ = unix.Close(fd)
+			}
+		}
+
 		if sOob > 0 {
 			entries, err := unix.ParseSocketControlMessage(oobBuf[:sOob])
 			if err != nil {
@@ -894,11 +1013,14 @@ func unixRelayer(src *net.UnixConn, dst *net.UnixConn, ch chan error) {
 			}
 
 			for _, msg := range entries {
-				fds, err = unix.ParseUnixRights(&msg)
+				msgFds, err := unix.ParseUnixRights(&msg)
 				if err != nil {
+					closeFds()
 					ch <- err
 					return
 				}
+
+				fds = append(fds, msgFds...)
 			}
 		}
 
@@ -906,32 +1028,26 @@ func unixRelayer(src *net.UnixConn, dst *net.UnixConn, ch chan error) {
 	writeAgain:
 		tData, tOob, err := dst.WriteMsgUnix(dataBuf[:sData], oobBuf[:sOob], nil)
 		if err != nil {
-			errno, ok := linux.GetErrno(err)
+			ok, errno := linux.GetErrno(err)
 			if ok && errors.Is(errno, unix.EAGAIN) {
 				goto writeAgain
 			}
 
+			closeFds()
 			ch <- err
 			return
 		}
+
+		closeFds()
 
 		if sData != tData || sOob != tOob {
 			ch <- errors.New("Lost oob data during transfer")
 			return
 		}
-
-		// Close those fds we received
-		for _, fd := range fds {
-			err := unix.Close(fd)
-			if err != nil {
-				ch <- err
-				return
-			}
-		}
 	}
 }
 
-func unixRelay(dst io.ReadWriteCloser, src io.ReadWriteCloser) {
+func unixRelay(dst net.Conn, src net.Conn) {
 	chSend := make(chan error)
 	go unixRelayer(dst.(*net.UnixConn), src.(*net.UnixConn), chSend)
 
@@ -940,29 +1056,24 @@ func unixRelay(dst io.ReadWriteCloser, src io.ReadWriteCloser) {
 
 	select {
 	case errSnd := <-chSend:
-		if daemon.Debug && errSnd != nil {
-			fmt.Printf("Warning: Error while sending data: %v\n", errSnd)
-		}
-
+		relayWarn("sending", errSnd)
 	case errRcv := <-chRecv:
-		if daemon.Debug && errRcv != nil {
-			fmt.Printf("Warning: Error while reading data: %v\n", errRcv)
-		}
+		relayWarn("reading", errRcv)
 	}
 
 	_ = src.Close()
 	_ = dst.Close()
 
 	// Empty the channels
-	<-chSend
-	<-chRecv
+	relayWarn("sending", <-chSend)
+	relayWarn("reading", <-chRecv)
 }
 
 func tryListen(protocol string, addr string) (net.Listener, error) {
 	var listener net.Listener
 	var err error
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		listener, err = net.Listen(protocol, addr)
 		if err == nil {
 			break
@@ -987,7 +1098,7 @@ func tryListenUDP(protocol string, addr string) (*os.File, error) {
 		return nil, err
 	}
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		UDPConn, err = net.ListenUDP(protocol, udpAddr)
 		if err == nil {
 			file, err := UDPConn.File()

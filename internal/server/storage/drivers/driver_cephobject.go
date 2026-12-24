@@ -8,12 +8,12 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var (
@@ -30,15 +30,6 @@ type cephobject struct {
 
 // load is used to run one-time action per-driver rather than per-pool.
 func (d *cephobject) load() error {
-	// Register the patches.
-	d.patches = map[string]func() error{
-		"storage_lvm_skipactivation":                         nil,
-		"storage_missing_snapshot_records":                   nil,
-		"storage_delete_old_snapshot_records":                nil,
-		"storage_zfs_drop_block_volume_filesystem_extension": nil,
-		"storage_prefix_bucket_names_with_project":           nil,
-	}
-
 	// Done if previously loaded.
 	if cephobjectLoaded {
 		return nil
@@ -139,14 +130,14 @@ func (d *cephobject) Validate(config map[string]string) error {
 		//  shortdesc: URL of the `radosgw` gateway process
 		"cephobject.radosgw.endpoint": validate.Optional(validate.IsRequestURL),
 
-		// gendoc:generate(entity=storage_cephobject, group=common, key=cephobject.radosgw.endpoint_cert_file)
+		// gendoc:generate(entity=storage_cephobject, group=common, key=cephobject.radosgw.endpoint_cert)
 		//
 		// ---
 		//  type: string
 		//  scope: global
 		//  default: -
-		//  shortdesc: Path to the file containing the TLS client certificate to use for endpoint communication
-		"cephobject.radosgw.endpoint_cert_file": validate.Optional(validate.IsAbsFilePath),
+		//  shortdesc: TLS certificate (PEM bundle) to trust for endpoint communication
+		"cephobject.radosgw.endpoint_cert": validate.Optional(validate.IsPEM(true)),
 
 		// gendoc:generate(entity=storage_cephobject, group=common, key=cephobject.bucket_name_prefix)
 		//

@@ -11,7 +11,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 type ethtoolReq struct {
@@ -155,7 +156,7 @@ func ethtoolAddCardInfo(name string, info *api.ResourcesNetworkCard) error {
 		return fmt.Errorf("Failed to open IPPROTO_IP socket: %w", err)
 	}
 
-	defer func() { _ = unix.Close(ethtoolFd) }()
+	defer logger.WarnOnError(func() error { return unix.Close(ethtoolFd) }, "Failed to close socket")
 
 	// Driver info
 	ethDrvInfo := ethtoolDrvInfo{
@@ -175,7 +176,7 @@ func ethtoolAddCardInfo(name string, info *api.ResourcesNetworkCard) error {
 
 	info.FirmwareVersion = string(bytes.Trim(ethDrvInfo.fwVersion[:], "\x00"))
 
-	return unix.Close(ethtoolFd)
+	return nil
 }
 
 func ethtoolGset(ethtoolFd int, req *ethtoolReq, info *api.ResourcesNetworkCardPort) error {
@@ -377,7 +378,7 @@ func ethtoolAddPortInfo(info *api.ResourcesNetworkCardPort) error {
 		return fmt.Errorf("Failed to open IPPROTO_IP socket: %w", err)
 	}
 
-	defer func() { _ = unix.Close(ethtoolFd) }()
+	defer logger.WarnOnError(func() error { return unix.Close(ethtoolFd) }, "Failed to close socket")
 
 	// Prepare the request struct
 	req := ethtoolReq{}
@@ -417,5 +418,5 @@ func ethtoolAddPortInfo(info *api.ResourcesNetworkCardPort) error {
 		return ethtoolGset(ethtoolFd, &req, info)
 	}
 
-	return unix.Close(ethtoolFd)
+	return nil
 }

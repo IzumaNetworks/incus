@@ -16,27 +16,28 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/archive"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // CreateVolume creates an empty volume and can optionally fill it by executing the supplied
@@ -67,8 +68,8 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 			canRestore := true
 
 			if vol.IsBlockBacked() && (vol.contentType == ContentTypeBlock || d.isBlockBacked(vol)) {
-				// For block volumes check if the cached image volume is larger than the current pool volume.size
-				// setting (if so we won't be able to resize the snapshot to that the smaller size later).
+				// For block volumes check if the cached image volume is larger than the size the new image
+				// volume will be created with (if so we won't be able to resize the snapshot to that the smaller size later).
 				volSize, err := d.getDatasetProperty(d.dataset(vol, true), "volsize")
 				if err != nil {
 					return err
@@ -79,10 +80,7 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 					return err
 				}
 
-				poolVolSize := DefaultBlockSize
-				if vol.poolConfig["volume.size"] != "" {
-					poolVolSize = vol.poolConfig["volume.size"]
-				}
+				poolVolSize := vol.ConfigSize()
 
 				poolVolSizeBytes, err := units.ParseByteSizeString(poolVolSize)
 				if err != nil {
@@ -95,7 +93,7 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 					return err
 				}
 
-				// If the cached volume size is different than the pool volume size, then we can't use the
+				// If the cached volume size is different than the new volume size, then we can't use the
 				// deleted cached image volume and instead we will rename it to a random UUID so it can't
 				// be restored in the future and a new cached image volume will be created instead.
 				if volSizeBytes != poolVolSizeBytes {
@@ -246,8 +244,9 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 			}
 
 			zfsFilesystem := vol.ConfigBlockFilesystem()
+			volCreateOptions := vol.ExpandedConfig("block.create_options")
 
-			_, err = makeFSType(devPath, zfsFilesystem, nil)
+			_, err = makeFSType(devPath, zfsFilesystem, &mkfsOptions{ExtraArgs: volCreateOptions})
 			if err != nil {
 				return err
 			}
@@ -361,10 +360,10 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 }
 
 // CreateVolumeFromBackup re-creates a volume from its exported state.
-func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
 	// Handle the non-optimized tarballs through the generic unpacker.
 	if !*srcBackup.OptimizedStorage {
-		return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
+		return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
 	}
 
 	volExists, err := d.HasVolume(vol)
@@ -400,7 +399,7 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 		d.Logger().Debug("Unpacking optimized volume", logger.Ctx{"source": srcFile, "target": target})
 
 		targetPath := fmt.Sprintf("%s/storage-pools/%s", internalUtil.VarPath(""), target)
-		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, targetPath, -1)
 		if err != nil {
 			return err
 		}
@@ -420,11 +419,16 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 			if hdr.Name == srcFile {
 				// Extract the backup.
 				if v.ContentType() == ContentTypeBlock || d.isBlockBacked(v) {
-					err = subprocess.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", target)
+					err = subprocess.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", "-u", target)
 				} else {
-					err = subprocess.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", target)
+					err = subprocess.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", "-u", target)
 				}
 
+				if err != nil {
+					return err
+				}
+
+				err = d.checkReceivedDataset(v)
 				if err != nil {
 					return err
 				}
@@ -461,7 +465,7 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 
 		if len(srcBackup.Snapshots) > 0 {
 			// Create new snapshots directory.
-			err := createParentSnapshotDirIfMissing(d.name, v.volType, v.name)
+			err := CreateParentSnapshotDirIfMissing(d.name, v.volType, v.name)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -471,16 +475,18 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 		for _, snapName := range srcBackup.Snapshots {
 			prefix := "snapshots"
 			fileName := fmt.Sprintf("%s.bin", snapName)
-			if v.volType == VolumeTypeVM {
+			switch v.volType {
+			case VolumeTypeVM:
 				prefix = "virtual-machine-snapshots"
 				if v.contentType == ContentTypeFS {
 					fileName = fmt.Sprintf("%s-config.bin", snapName)
 				}
-			} else if v.volType == VolumeTypeCustom {
+
+			case VolumeTypeCustom:
 				prefix = "volume-snapshots"
 			}
 
-			srcFile := fmt.Sprintf("backup/%s/%s", prefix, fileName)
+			srcFile := filepath.Join(basePrefix, prefix, fileName)
 			dstSnapshot := fmt.Sprintf("%s@snapshot-%s", d.dataset(v, false), snapName)
 			err = unpackVolume(v, srcData, unpacker, srcFile, dstSnapshot)
 			if err != nil {
@@ -490,17 +496,19 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 
 		// Extract main volume.
 		fileName := "container.bin"
-		if v.volType == VolumeTypeVM {
+		switch v.volType {
+		case VolumeTypeVM:
 			if v.contentType == ContentTypeFS {
 				fileName = "virtual-machine-config.bin"
 			} else {
 				fileName = "virtual-machine.bin"
 			}
-		} else if v.volType == VolumeTypeCustom {
+
+		case VolumeTypeCustom:
 			fileName = "volume.bin"
 		}
 
-		err = unpackVolume(v, srcData, unpacker, fmt.Sprintf("backup/%s", fileName), d.dataset(v, false))
+		err = unpackVolume(v, srcData, unpacker, filepath.Join(basePrefix, fileName), d.dataset(v, false))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -567,6 +575,150 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 	cleanup := reverter.Clone().Fail // Clone before calling reverter.Success() so we can return the Fail func.
 	reverter.Success()
 	return postHook, cleanup, nil
+}
+
+func (d *zfs) receiveFromZfsSender(vol Volume, sender *exec.Cmd) error {
+	var receiver *exec.Cmd
+	if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol) {
+		receiver = exec.Command("zfs", "receive", "-u", d.dataset(vol, false))
+	} else {
+		receiver = exec.Command("zfs", "receive", "-x", "mountpoint", "-u", d.dataset(vol, false))
+	}
+
+	// Configure the pipes.
+	receiver.Stdin, _ = sender.StdoutPipe()
+	receiver.Stdout = os.Stdout
+
+	var recvStderr bytes.Buffer
+	receiver.Stderr = &recvStderr
+
+	var sendStderr bytes.Buffer
+	sender.Stderr = &sendStderr
+
+	// Run the transfer.
+	err := receiver.Start()
+	if err != nil {
+		return fmt.Errorf("Failed starting ZFS receive: %w", err)
+	}
+
+	err = sender.Start()
+	if err != nil {
+		_ = receiver.Process.Kill()
+		return fmt.Errorf("Failed starting ZFS send: %w", err)
+	}
+
+	senderErr := make(chan error)
+	go func() {
+		err := sender.Wait()
+		if err != nil {
+			_ = receiver.Process.Kill()
+
+			// This removes any newlines in the error message.
+			msg := strings.ReplaceAll(strings.TrimSpace(sendStderr.String()), "\n", " ")
+
+			senderErr <- fmt.Errorf("Failed ZFS send: %w (%s)", err, msg)
+			return
+		}
+
+		senderErr <- nil
+	}()
+
+	err = receiver.Wait()
+	if err != nil {
+		_ = sender.Process.Kill()
+
+		// This removes any newlines in the error message.
+		msg := strings.ReplaceAll(strings.TrimSpace(recvStderr.String()), "\n", " ")
+
+		return fmt.Errorf("Failed ZFS receive: %w (%s)", err, msg)
+	}
+
+	err = <-senderErr
+	if err != nil {
+		return err
+	}
+
+	return d.checkReceivedDataset(vol)
+}
+
+func (d *zfs) useSnapshotSendChain(srcVol Volume) (bool, error) {
+	srcDataset := d.dataset(srcVol, false)
+
+	if d.needsRecursion(srcDataset) {
+		return false, nil
+	}
+
+	encryptionRoot, err := d.getDatasetProperty(srcDataset, "encryptionroot")
+	if err != nil {
+		// Older ZFS versions may not support encryption properties. Keep the existing
+		// replication stream path in that case.
+		return false, nil
+	}
+
+	if encryptionRoot == "" || encryptionRoot == "-" {
+		return false, nil
+	}
+
+	origin, err := d.getDatasetProperty(srcDataset, "origin")
+	if err != nil {
+		return false, err
+	}
+
+	return origin == "" || origin == "-", nil
+}
+
+func (d *zfs) copyVolumeSnapshotsUsingSend(vol Volume, srcVol Volume, srcSnapshot string, snapshots []string) error {
+	srcDataset := d.dataset(srcVol, false)
+	requested := map[string]struct{}{}
+	for _, snapshot := range snapshots {
+		requested[snapshot] = struct{}{}
+	}
+
+	entries, err := d.getDatasets(srcDataset, "snapshot")
+	if err != nil {
+		return err
+	}
+
+	sourceSnapshots := make([]string, 0, len(snapshots)+1)
+	for _, entry := range entries {
+		snapName, ok := strings.CutPrefix(entry, "@snapshot-")
+		if !ok {
+			continue
+		}
+
+		_, ok = requested[snapName]
+		if !ok {
+			continue
+		}
+
+		sourceSnapshots = append(sourceSnapshots, fmt.Sprintf("%s%s", srcDataset, entry))
+	}
+
+	if len(sourceSnapshots) != len(snapshots) {
+		return fmt.Errorf("Failed locating all ZFS snapshots for copy")
+	}
+
+	sourceSnapshots = append(sourceSnapshots, srcSnapshot)
+
+	var parentSnapshot string
+	for _, sourceSnapshot := range sourceSnapshots {
+		args := []string{"send"}
+		if parentSnapshot != "" {
+			args = append(args, "-i", parentSnapshot)
+		}
+
+		args = append(args, sourceSnapshot)
+
+		sender := exec.Command("zfs", args...)
+		err := d.receiveFromZfsSender(vol, sender)
+		if err != nil {
+			return err
+		}
+
+		parentSnapshot = sourceSnapshot
+	}
+
+	return nil
 }
 
 // CreateVolumeFromCopy provides same-pool volume copying functionality.
@@ -674,38 +826,32 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 		snapName := strings.SplitN(srcSnapshot, "@", 2)[1]
 
 		// Send/receive the snapshot.
-		var sender *exec.Cmd
-		var receiver *exec.Cmd
-		if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol) {
-			receiver = exec.Command("zfs", "receive", d.dataset(vol, false))
-		} else {
-			receiver = exec.Command("zfs", "receive", "-x", "mountpoint", d.dataset(vol, false))
-		}
-
-		// Handle transferring snapshots.
 		if len(snapshots) > 0 {
-			args := []string{"send", "-R"}
-
-			// Use raw flag is supported, this is required to send/receive encrypted volumes (and enables compression).
-			if zfsRaw {
-				args = append(args, "-w")
+			useSnapshotChain, err := d.useSnapshotSendChain(srcVol)
+			if err != nil {
+				return err
 			}
 
-			args = append(args, srcSnapshot)
+			if useSnapshotChain {
+				err = d.copyVolumeSnapshotsUsingSend(vol, srcVol, srcSnapshot, snapshots)
+			} else {
+				// Raw send is required to send/receive encrypted volumes (and enables compression).
+				sender := exec.Command("zfs", "send", "-R", "-w", srcSnapshot)
+				err = d.receiveFromZfsSender(vol, sender)
+			}
 
-			sender = exec.Command("zfs", args...)
+			if err != nil {
+				return err
+			}
 		} else {
 			args := []string{"send"}
 
 			// Check if nesting is required.
 			if d.needsRecursion(d.dataset(srcVol, false)) {
-				args = append(args, "-R")
-
-				if zfsRaw {
-					args = append(args, "-w")
-				}
+				args = append(args, "-R", "-w")
 			}
 
+			var sender *exec.Cmd
 			if d.config["zfs.clone_copy"] == "rebase" {
 				var err error
 				origin := d.dataset(srcVol, false)
@@ -740,59 +886,11 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 				args = append(args, srcSnapshot)
 				sender = exec.Command("zfs", args...)
 			}
-		}
 
-		// Configure the pipes.
-		receiver.Stdin, _ = sender.StdoutPipe()
-		receiver.Stdout = os.Stdout
-
-		var recvStderr bytes.Buffer
-		receiver.Stderr = &recvStderr
-
-		var sendStderr bytes.Buffer
-		sender.Stderr = &sendStderr
-
-		// Run the transfer.
-		err := receiver.Start()
-		if err != nil {
-			return fmt.Errorf("Failed starting ZFS receive: %w", err)
-		}
-
-		err = sender.Start()
-		if err != nil {
-			_ = receiver.Process.Kill()
-			return fmt.Errorf("Failed starting ZFS send: %w", err)
-		}
-
-		senderErr := make(chan error)
-		go func() {
-			err := sender.Wait()
+			err := d.receiveFromZfsSender(vol, sender)
 			if err != nil {
-				_ = receiver.Process.Kill()
-
-				// This removes any newlines in the error message.
-				msg := strings.ReplaceAll(strings.TrimSpace(sendStderr.String()), "\n", " ")
-
-				senderErr <- fmt.Errorf("Failed ZFS send: %w (%s)", err, msg)
-				return
+				return err
 			}
-
-			senderErr <- nil
-		}()
-
-		err = receiver.Wait()
-		if err != nil {
-			_ = sender.Process.Kill()
-
-			// This removes any newlines in the error message.
-			msg := strings.ReplaceAll(strings.TrimSpace(recvStderr.String()), "\n", " ")
-
-			return fmt.Errorf("Failed ZFS receive: %w (%s)", err, msg)
-		}
-
-		err = <-senderErr
-		if err != nil {
-			return err
 		}
 
 		// Delete the snapshot.
@@ -879,14 +977,6 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 				return err
 			}
 		}
-
-		// Mount the volume and ensure the permissions are set correctly inside the mounted volume.
-		err := vol.MountTask(func(_ string, _ *operations.Operation) error {
-			return vol.EnsureMountPath(false)
-		}, op)
-		if err != nil {
-			return err
-		}
 	}
 
 	// Pass allowUnsafeResize as true when resizing block backed filesystem volumes because we want to allow
@@ -900,9 +990,21 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 
 	// Resize volume to the size specified. Only uses volume "size" property and does not use pool/defaults
 	// to give the caller more control over the size being used.
+	// This happens before the first mount so the zvol isn't hidden and re-exposed right before its volsize
+	// changes, that sequence races the asynchronous minor removal in ZFS 2.4 and crashes the kernel.
 	err = d.SetVolumeQuota(vol, vol.config["size"], allowUnsafeResize, op)
 	if err != nil {
 		return err
+	}
+
+	if vol.contentType == ContentTypeFS {
+		// Mount the volume and ensure the permissions are set correctly inside the mounted volume.
+		err := vol.MountTask(func(_ string, _ *operations.Operation) error {
+			return vol.EnsureMountPath(false)
+		}, op)
+		if err != nil {
+			return err
+		}
 	}
 
 	// All done.
@@ -956,63 +1058,20 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 		var syncSnapshots []*migration.Snapshot
 
 		// Get the GUIDs of all target snapshots.
-		for _, snapVol := range snapshots {
-			guid, err := d.getDatasetProperty(d.dataset(snapVol, false), "guid")
-			if err != nil {
-				return err
-			}
+		guids, err := d.getSnapshotGUIDs(d.dataset(vol, false))
+		if err != nil {
+			return err
+		}
 
+		for _, snapVol := range snapshots {
 			_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
 
-			respSnapshots = append(respSnapshots, ZFSDataset{Name: snapName, GUID: guid})
+			respSnapshots = append(respSnapshots, ZFSDataset{Name: snapName, GUID: guids[d.dataset(snapVol, false)]})
 		}
 
-		// Generate list of snapshots which need to be synced, i.e. are available on the source but not on the target.
-		for _, srcSnapshot := range migrationHeader.SnapshotDatasets {
-			found := false
-
-			for _, dstSnapshot := range respSnapshots {
-				if srcSnapshot.GUID == dstSnapshot.GUID {
-					found = true
-					break
-				}
-			}
-
-			if !found {
-				syncSnapshots = append(syncSnapshots, &migration.Snapshot{Name: &srcSnapshot.Name})
-			}
-		}
-
-		// The following scenario will result in a failure:
-		// - The source has more than one snapshot
-		// - The target has at least one of these snapshot, but not the very first
-		//
-		// It will fail because the source tries sending the first snapshot using `zfs send <first>`.
-		// Since the target does have snapshots, `zfs receive` will fail with:
-		//     cannot receive new filesystem stream: destination has snapshots
-		//
-		// We therefore need to check the snapshots, and delete all target snapshots if the above
-		// scenario is true.
-		if !volumeOnly && len(respSnapshots) > 0 && len(migrationHeader.SnapshotDatasets) > 0 && respSnapshots[0].GUID != migrationHeader.SnapshotDatasets[0].GUID {
-			for _, snapVol := range snapshots {
-				// Delete
-				err = d.DeleteVolume(snapVol, op)
-				if err != nil {
-					return err
-				}
-			}
-
-			// Let the source know that we don't have any snapshots.
-			respSnapshots = []ZFSDataset{}
-
-			// Let the source know that we need all snapshots.
-			syncSnapshots = []*migration.Snapshot{}
-
-			for _, dataset := range migrationHeader.SnapshotDatasets {
-				syncSnapshots = append(syncSnapshots, &migration.Snapshot{Name: &dataset.Name})
-			}
-		} else {
-			// Delete local snapshots which exist on the target but not on the source.
+		if volumeOnly {
+			// No snapshots are being received; just drop any target snapshot
+			// that isn't on the source so the target volume matches.
 			for _, snapVol := range snapshots {
 				targetOnlySnapshot := true
 				_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
@@ -1025,12 +1084,81 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 				}
 
 				if targetOnlySnapshot {
-					// Delete
 					err = d.DeleteVolume(snapVol, op)
 					if err != nil {
 						return err
 					}
 				}
+			}
+		} else {
+			// Find the latest source snapshot that also exists on the target
+			// by matching GUIDs, scanning from newest to oldest. Anything
+			// strictly newer on the source needs to be sent; anything on the
+			// target that isn't on the source up to that common base
+			// needs to be deleted so the rollback to the common base in
+			// createVolumeFromMigrationOptimized lines up.
+			targetByGUID := make(map[string]struct{}, len(respSnapshots))
+			for _, dst := range respSnapshots {
+				targetByGUID[dst.GUID] = struct{}{}
+			}
+
+			commonSrcIdx := -1
+			for i, v := range slices.Backward(migrationHeader.SnapshotDatasets) {
+				_, ok := targetByGUID[v.GUID]
+				if ok {
+					commonSrcIdx = i
+					break
+				}
+			}
+
+			if commonSrcIdx >= 0 {
+				// Send only snapshots strictly newer than the common base.
+				for _, dataset := range migrationHeader.SnapshotDatasets[commonSrcIdx+1:] {
+					syncSnapshots = append(syncSnapshots, &migration.Snapshot{Name: &dataset.Name})
+				}
+
+				// Keep target snapshots whose GUID matches a source snapshot
+				// up to the common base; delete the rest.
+				keepGUIDs := make(map[string]struct{}, commonSrcIdx+1)
+				for _, src := range migrationHeader.SnapshotDatasets[:commonSrcIdx+1] {
+					keepGUIDs[src.GUID] = struct{}{}
+				}
+
+				var keptRespSnapshots []ZFSDataset
+				for i, snapVol := range snapshots {
+					_, keep := keepGUIDs[respSnapshots[i].GUID]
+					if keep {
+						keptRespSnapshots = append(keptRespSnapshots, respSnapshots[i])
+						continue
+					}
+
+					err = d.DeleteVolume(snapVol, op)
+					if err != nil {
+						return err
+					}
+				}
+
+				respSnapshots = keptRespSnapshots
+			} else if len(snapshots) == 0 {
+				// The target has no snapshots so fallback to a full transfer.
+				syncSnapshots = nil
+				for _, dataset := range migrationHeader.SnapshotDatasets {
+					syncSnapshots = append(syncSnapshots, &migration.Snapshot{Name: &dataset.Name})
+				}
+			} else if len(migrationHeader.SnapshotDatasets) > 0 {
+				// The target has snapshots and no shared GUIDs,
+				// processing would cause the snapshots to be deleted and the migration to
+				// then fail.
+				return errors.New("Cannot refresh volume: source and target snapshots have no common base (GUID mismatch). Delete the target volume and copy again.")
+			}
+		}
+
+		// A full stream can't be received over an existing encrypted dataset,
+		// so remove the existing volume ahead of a full transfer.
+		if !volTargetArgs.Refresh {
+			err = d.DeleteVolume(vol, op)
+			if err != nil {
+				return err
 			}
 		}
 
@@ -1076,6 +1204,16 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 
 	// Rollback to the latest identical snapshot if performing a refresh.
 	if volTargetArgs.Refresh {
+		// Temporarily remove the quota from the volume as the rollback and incremental
+		// receives below may otherwise be refused for lack of space. The quota is
+		// re-applied once the transfer has completed.
+		if vol.contentType == ContentTypeFS && !d.isBlockBacked(vol) {
+			err = d.setDatasetProperties(d.dataset(vol, false), "quota=none", "refquota=none")
+			if err != nil {
+				return err
+			}
+		}
+
 		snapshots, err = vol.Snapshots(op)
 		if err != nil {
 			return err
@@ -1095,10 +1233,17 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 	reverter := revert.New()
 	defer reverter.Fail()
 
+	// Receiving the first snapshot creates the parent dataset, so remove it on any failure.
+	if !volTargetArgs.Refresh {
+		reverter.Add(func() {
+			_ = d.DeleteVolume(vol, op)
+		})
+	}
+
 	// Handle zfs send/receive migration.
 	if len(volTargetArgs.Snapshots) > 0 {
 		// Create the parent directory.
-		err := createParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
+		err := CreateParentSnapshotDirIfMissing(d.name, vol.volType, vol.name)
 		if err != nil {
 			return err
 		}
@@ -1118,7 +1263,7 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 
 			err = d.receiveDataset(snapVol, conn, wrapper)
 			if err != nil {
-				_ = d.DeleteVolume(snapVol, op)
+				_ = d.DeleteVolumeSnapshot(snapVol, op)
 				return fmt.Errorf("Failed receiving snapshot volume %q: %w", snapVol.Name(), err)
 			}
 
@@ -1126,12 +1271,6 @@ func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCl
 				_ = d.DeleteVolumeSnapshot(snapVol, op)
 			})
 		}
-	}
-
-	if !volTargetArgs.Refresh {
-		reverter.Add(func() {
-			_ = d.DeleteVolume(vol, op)
-		})
 	}
 
 	// Setup progress tracking.
@@ -1286,6 +1425,30 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 		return d.CreateVolumeFromCopy(vol, srcVol, len(srcSnapshots) > 0, false, op)
 	}
 
+	// Temporarily remove the quota from the target volume as the rollbacks and incremental
+	// receives below may otherwise be refused for lack of space.
+	quotaCleared := vol.contentType == ContentTypeFS && !d.isBlockBacked(vol)
+	if quotaCleared {
+		err = d.setDatasetProperties(d.dataset(vol, false), "quota=none", "refquota=none")
+		if err != nil {
+			return err
+		}
+	}
+
+	// restoreQuota re-applies the quota using the source size as that's what the volume now holds.
+	restoreQuota := func() error {
+		if !quotaCleared {
+			return nil
+		}
+
+		quotaCleared = false
+
+		return d.SetVolumeQuota(vol, srcVol.ConfigSize(), false, op)
+	}
+
+	// Make sure the quota is restored on error too.
+	defer logger.WarnOnError(restoreQuota, "Failed to restore volume quota", logger.Ctx{"volume": vol.Name()})
+
 	transfer := func(src Volume, target Volume, origin Volume) error {
 		var sender *exec.Cmd
 
@@ -1295,11 +1458,7 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 
 		// Check if nesting is required.
 		if d.needsRecursion(d.dataset(src, false)) {
-			args = append(args, "-R")
-
-			if zfsRaw {
-				args = append(args, "-w")
-			}
+			args = append(args, "-R", "-w")
 		}
 
 		if origin.Name() != src.Name() {
@@ -1399,7 +1558,13 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 			// refresh instead.
 			if errors.Is(err, ErrSnapshotDoesNotMatchIncrementalSource) {
 				d.logger.Debug("Unable to perform an optimized refresh, doing a generic refresh", logger.Ctx{"err": err})
-				return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+
+				err = genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+				if err != nil {
+					return err
+				}
+
+				return restoreQuota()
 			}
 
 			return fmt.Errorf("Failed to transfer snapshot %q: %w", snap.name, err)
@@ -1416,7 +1581,13 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 				// refresh instead.
 				if errors.Is(err, ErrSnapshotDoesNotMatchIncrementalSource) {
 					d.logger.Debug("Unable to perform an optimized refresh, doing a generic refresh", logger.Ctx{"err": err})
-					return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+
+					err = genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+					if err != nil {
+						return err
+					}
+
+					return restoreQuota()
 				}
 
 				return fmt.Errorf("Failed to transfer snapshot %q: %w", snap.name, err)
@@ -1445,7 +1616,13 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 		// refresh instead.
 		if errors.Is(err, ErrSnapshotDoesNotMatchIncrementalSource) {
 			d.logger.Debug("Unable to perform an optimized refresh, doing a generic refresh", logger.Ctx{"err": err})
-			return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+
+			err = genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+			if err != nil {
+				return err
+			}
+
+			return restoreQuota()
 		}
 
 		return fmt.Errorf("Failed to transfer main volume: %w", err)
@@ -1462,7 +1639,13 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 			// refresh instead.
 			if errors.Is(err, ErrSnapshotDoesNotMatchIncrementalSource) {
 				d.logger.Debug("Unable to perform an optimized refresh, doing a generic refresh", logger.Ctx{"err": err})
-				return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+
+				err = genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+				if err != nil {
+					return err
+				}
+
+				return restoreQuota()
 			}
 
 			return fmt.Errorf("Failed to transfer main volume: %w", err)
@@ -1492,7 +1675,7 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 		return err
 	}
 
-	return nil
+	return restoreQuota()
 }
 
 // DeleteVolume deletes a volume of the storage device. If any snapshots of the volume remain then
@@ -1525,6 +1708,20 @@ func (d *zfs) deleteVolume(vol Volume, op *operations.Operation) error {
 	}
 
 	if exists {
+		// Unmount any snapshot left mounted as it would otherwise prevent deletion.
+		err = d.unmountStaleSnapshots(vol)
+		if err != nil {
+			return err
+		}
+
+		// Detach any loop device left on the zvol as it would otherwise prevent deletion.
+		if IsContentBlock(vol.contentType) || d.isBlockBacked(vol) {
+			err = d.detachLoopDevices(d.dataset(vol, false))
+			if err != nil {
+				return err
+			}
+		}
+
 		// Handle clones.
 		clones, err := d.getClones(d.dataset(vol, false))
 		if err != nil {
@@ -1574,7 +1771,21 @@ func (d *zfs) deleteVolume(vol Volume, op *operations.Operation) error {
 // HasVolume indicates whether a specific volume exists on the storage pool.
 func (d *zfs) HasVolume(vol Volume) (bool, error) {
 	// Check if the dataset exists.
-	return d.datasetExists(d.dataset(vol, false))
+	exists, err := d.datasetExists(d.dataset(vol, false))
+	if err != nil {
+		return false, err
+	}
+
+	if exists {
+		return true, nil
+	}
+
+	// For VMs, a leftover filesystem dataset still needs cleaning up.
+	if vol.IsVMBlock() {
+		return d.datasetExists(d.dataset(vol.NewVMBlockFilesystemVolume(), false))
+	}
+
+	return false, nil
 }
 
 // commonVolumeRules returns validation rules which are common for pool and volume.
@@ -1597,6 +1808,15 @@ func (d *zfs) commonVolumeRules() map[string]func(value string) error {
 		//  default: same as `volume.block.mount_options`
 		//  shortdesc: Mount options for block-backed file system volumes
 		"block.mount_options": validate.IsAny,
+
+		// gendoc:generate(entity=storage_volume_zfs, group=common, key=block.create_options)
+		//
+		// ---
+		//  type: string
+		//  condition: block-based volume with content type `filesystem` (`zfs.block_mode` enabled)
+		//  default: same as `volume.block.create_options`
+		//  shortdesc: Additional options to pass to the file system creation tool when formatting the volume
+		"block.create_options": validate.IsAny,
 
 		// gendoc:generate(entity=storage_volume_zfs, group=common, key=zfs.blocksize)
 		//
@@ -1680,6 +1900,14 @@ func (d *zfs) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  default: same as `volume.initial.uid` or `0`
 	//  shortdesc: UID of the volume owner in the instance
 
+	// gendoc:generate(entity=storage_volume_zfs, group=common, key=migration.follow_instance)
+	//
+	// ---
+	//  type: bool
+	//  condition: custom volume
+	//  default: `false`
+	//  shortdesc: Move the volume along with the virtual machine it's attached to when it moves to another cluster member
+
 	// gendoc:generate(entity=storage_volume_zfs, group=common, key=security.shared)
 	//
 	// ---
@@ -1713,7 +1941,7 @@ func (d *zfs) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: Size/quota of the storage volume
 
 	// gendoc:generate(entity=storage_volume_zfs, group=common, key=snapshots.expiry)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -1721,7 +1949,7 @@ func (d *zfs) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: {{snapshot_expiry_format}}
 
 	// gendoc:generate(entity=storage_volume_zfs, group=common, key=snapshots.expiry.manual)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -1806,59 +2034,7 @@ func (d *zfs) UpdateVolume(vol Volume, changedConfig map[string]string) error {
 		}
 	}
 
-	return nil
-}
-
-// CacheVolumeSnapshots fetches snapshot usage properties for all snapshots on the volume.
-func (d *zfs) CacheVolumeSnapshots(vol Volume) error {
-	// Lock the cache.
-	d.cacheMu.Lock()
-	defer d.cacheMu.Unlock()
-
-	// Check if we've already cached the data.
-	if d.cache != nil {
-		return nil
-	}
-
-	// Get the usage data.
-	out, err := subprocess.RunCommand("zfs", "list", "-H", "-p", "-o", "name,used,referenced", "-r", "-t", "all", d.dataset(vol, false))
-	if err != nil {
-		d.logger.Warn("Coulnd't list volume snapshots", logger.Ctx{"err": err})
-
-		// The cache is an optional performance improvement, don't block on failure.
-		return nil
-	}
-
-	// Parse and update the cache.
-	d.cache = map[string]map[string]int64{}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) != 3 {
-			continue
-		}
-
-		usedInt, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil {
-			continue
-		}
-
-		referencedInt, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil {
-			continue
-		}
-
-		d.cache[fields[0]] = map[string]int64{
-			"used":       usedInt,
-			"referenced": referencedInt,
-		}
-	}
-
-	return nil
+	return d.updateVolume(vol, changedConfig)
 }
 
 // GetVolumeUsage returns the disk space used by the volume.
@@ -1886,20 +2062,6 @@ func (d *zfs) GetVolumeUsage(vol Volume) (int64, error) {
 		}
 	}
 
-	// Try to use the cached data.
-	d.cacheMu.Lock()
-	defer d.cacheMu.Unlock()
-
-	if d.cache != nil {
-		cache, ok := d.cache[d.dataset(vol, false)]
-		if ok {
-			value, ok := cache[key]
-			if ok {
-				return value, nil
-			}
-		}
-	}
-
 	// Get the current value.
 	value, err := d.getDatasetProperty(d.dataset(vol, false), key)
 	if err != nil {
@@ -1918,6 +2080,10 @@ func (d *zfs) GetVolumeUsage(vol Volume) (int64, error) {
 // SetVolumeQuota sets the quota/reservation on the volume.
 // Does nothing if supplied with an empty/zero size for block volumes.
 func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op *operations.Operation) error {
+	dataset := d.dataset(vol, false)
+	quotaKey, otherQuotaKey := "quota", "refquota"
+	reservationKey, otherReservationKey := "reservation", "refreservation"
+
 	// Convert to bytes.
 	sizeBytes, err := units.ParseByteSizeString(size)
 	if err != nil {
@@ -1938,7 +2104,7 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 			return err
 		}
 
-		oldSizeBytesStr, err := d.getDatasetProperty(d.dataset(vol, false), "volsize")
+		oldSizeBytesStr, err := d.getDatasetProperty(dataset, "volsize")
 		if err != nil {
 			return err
 		}
@@ -1997,13 +2163,13 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 				l.Debug("ZFS volume filesystem shrunk")
 
 				// Shrink the block device.
-				err = d.setDatasetProperties(d.dataset(vol, false), fmt.Sprintf("volsize=%d", sizeBytes))
+				err = d.setDatasetProperties(dataset, fmt.Sprintf("volsize=%d", sizeBytes))
 				if err != nil {
 					return err
 				}
 			} else if sizeBytes > oldVolSizeBytes {
 				// Grow block device first.
-				err = d.setDatasetProperties(d.dataset(vol, false), fmt.Sprintf("volsize=%d", sizeBytes))
+				err = d.setDatasetProperties(dataset, fmt.Sprintf("volsize=%d", sizeBytes))
 				if err != nil {
 					return err
 				}
@@ -2032,7 +2198,7 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 				}
 			}
 
-			err = d.setDatasetProperties(d.dataset(vol, false), fmt.Sprintf("volsize=%d", sizeBytes))
+			err = d.setDatasetProperties(dataset, fmt.Sprintf("volsize=%d", sizeBytes))
 			if err != nil {
 				return err
 			}
@@ -2057,39 +2223,79 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 		return nil
 	}
 
-	// Clear the existing quota.
-	for _, property := range []string{"quota", "refquota", "reservation", "refreservation"} {
-		err = d.setDatasetProperties(d.dataset(vol, false), fmt.Sprintf("%s=none", property))
-		if err != nil {
-			return err
-		}
-	}
-
-	value := fmt.Sprintf("%d", sizeBytes)
-	if sizeBytes == 0 {
-		return nil
-	}
-
-	// Apply the new quota.
-	quotaKey := "quota"
-	reservationKey := "reservation"
-	if util.IsTrue(vol.ExpandedConfig("zfs.use_refquota")) {
-		quotaKey = "refquota"
-		reservationKey = "refreservation"
-	}
-
-	err = d.setDatasetProperties(d.dataset(vol, false), fmt.Sprintf("%s=%s", quotaKey, value))
+	// Save initial quotas
+	oldProperties, err := d.getDatasetProperties(dataset, quotaKey, otherQuotaKey, reservationKey, otherReservationKey)
 	if err != nil {
 		return err
 	}
 
-	if util.IsTrue(vol.ExpandedConfig("zfs.reserve_space")) {
-		err = d.setDatasetProperties(d.dataset(vol, false), fmt.Sprintf("%s=%s", reservationKey, value))
+	// Only the active limits are set, the others are cleared.
+	if util.IsTrue(vol.ExpandedConfig("zfs.use_refquota")) {
+		quotaKey, otherQuotaKey = otherQuotaKey, quotaKey
+		reservationKey, otherReservationKey = otherReservationKey, reservationKey
+	}
+
+	oldLimits := make(map[string]int64, len(oldProperties))
+	for key, value := range oldProperties {
+		oldLimits[key], err = strconv.ParseInt(value, 10, 64)
 		if err != nil {
 			return err
 		}
 	}
 
+	newLimits := map[string]int64{}
+	if sizeBytes > 0 {
+		newLimits[quotaKey] = sizeBytes
+		if util.IsTrue(vol.ExpandedConfig("zfs.reserve_space")) {
+			newLimits[reservationKey] = sizeBytes
+		}
+	}
+
+	// A quota below reservation and a reservation exceeding quota are refused by ZFS
+	order := []string{quotaKey, otherQuotaKey}
+	for _, key := range []string{reservationKey, otherReservationKey} {
+		if newLimits[key] < oldLimits[key] {
+			order = slices.Insert(order, 0, key)
+		} else {
+			order = append(order, key)
+		}
+	}
+
+	setLimit := func(key string, limitSize int64) error {
+		value := "none" // ZFS only accepts none.
+		if limitSize > 0 {
+			value = fmt.Sprintf("%d", limitSize)
+		}
+
+		return d.setDatasetProperties(dataset, fmt.Sprintf("%s=%s", key, value))
+	}
+
+	// Initialize a revert to revert to previous quota in case of failure
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	revertFailed := false
+
+	for _, key := range order {
+		if newLimits[key] == oldLimits[key] {
+			continue
+		}
+
+		err = setLimit(key, newLimits[key])
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() {
+			if revertFailed {
+				return
+			}
+
+			revertFailed = setLimit(key, oldLimits[key]) != nil
+		})
+	}
+
+	reverter.Success()
 	return nil
 }
 
@@ -2097,13 +2303,14 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 // It keeps retrying every half a second until the context is canceled or expires.
 func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset string) (string, error) {
 	for {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("Failed to locate zvol for %q: %w", dataset, ctx.Err())
-		}
-
 		diskPath, err := d.getVolumeDiskPathFromDataset(dataset)
 		if err == nil {
 			return diskPath, nil
+		}
+
+		// Checked after a first attempt as the context is cancelled during daemon shutdown.
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("Failed to locate zvol for %q: %w", dataset, ctx.Err())
 		}
 
 		time.Sleep(500 * time.Millisecond)
@@ -2111,49 +2318,72 @@ func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset strin
 }
 
 func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
-	// Shortcut for udev.
-	if util.PathExists(filepath.Join("/dev/zvol", dataset)) && linux.IsBlockdevPath(filepath.Join("/dev/zvol", dataset)) {
-		return filepath.Join("/dev/zvol", dataset), nil
-	}
-
-	// Locate zvol_id.
-	zvolid := "/lib/udev/zvol_id"
-	if !util.PathExists(zvolid) {
-		var err error
-
-		zvolid, err = exec.LookPath("zvol_id")
-		if err != nil {
-			return "", err
-		}
-	}
-
-	// List all the device nodes.
-	entries, err := os.ReadDir("/dev")
+	// Read all the top-level /dev entries.
+	entries, err := os.ReadDir("/dev/")
 	if err != nil {
-		return "", fmt.Errorf("Failed to read /dev: %w", err)
+		return "", err
 	}
 
+	// Filter only the relevant ZFS entries.
+	zfsEntries := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
-		entryName := entry.Name()
-
-		// Ignore non-zvol devices.
-		if !strings.HasPrefix(entryName, "zd") {
+		// Skip non-ZFS entries.
+		if !strings.HasPrefix(entry.Name(), "zd") {
 			continue
 		}
 
-		if strings.Contains(entryName, "p") {
+		// Skip partitions.
+		if strings.Contains(entry.Name(), "p") {
 			continue
 		}
 
-		// Resolve the dataset path.
-		entryPath := filepath.Join("/dev", entryName)
-		output, err := subprocess.RunCommand(zvolid, entryPath)
-		if err != nil {
-			continue
+		zfsEntries = append(zfsEntries, entry)
+	}
+
+	// Sort by reverse creation date.
+	slices.SortFunc(zfsEntries, func(a os.DirEntry, b os.DirEntry) int {
+		var (
+			aCreate time.Time
+			bCreate time.Time
+		)
+
+		aInfo, _ := a.Info()
+		if aInfo != nil {
+			stat, ok := aInfo.Sys().(*syscall.Stat_t)
+
+			if ok {
+				aCreate = time.Unix(int64(stat.Ctim.Sec), int64(stat.Ctim.Nsec))
+			}
 		}
 
-		if strings.TrimSpace(output) == dataset && linux.IsBlockdevPath(entryPath) {
-			return entryPath, nil
+		bInfo, _ := b.Info()
+		if bInfo != nil {
+			stat, ok := bInfo.Sys().(*syscall.Stat_t)
+
+			if ok {
+				bCreate = time.Unix(int64(stat.Ctim.Sec), int64(stat.Ctim.Nsec))
+			}
+		}
+
+		if aCreate.Equal(bCreate) {
+			return 0
+		}
+
+		if aCreate.Before(bCreate) {
+			return 1
+		}
+
+		return -1
+	})
+
+	// Check each entry for a dataset match.
+	for _, entry := range zfsEntries {
+		// Check if it's our dataset.
+		zfsDev := "/dev/" + entry.Name()
+
+		zvolDataset, _ := zfsDatasetFromDevice(zfsDev)
+		if zvolDataset == dataset {
+			return zfsDev, nil
 		}
 	}
 
@@ -2167,6 +2397,20 @@ func (d *zfs) GetVolumeDiskPath(vol Volume) (string, error) {
 	defer cancel()
 
 	return d.tryGetVolumeDiskPathFromDataset(ctx, d.dataset(vol, false))
+}
+
+// GetVolumeDiskSize returns the size in bytes of a block volume or snapshot without mounting it.
+func (d *zfs) GetVolumeDiskSize(vol Volume) (int64, error) {
+	if IsQcow2Block(vol) || (!IsContentBlock(vol.contentType) && !d.isBlockBacked(vol)) {
+		return -1, ErrNotSupported
+	}
+
+	volSize, err := d.getDatasetProperty(d.dataset(vol, false), "volsize")
+	if err != nil {
+		return -1, err
+	}
+
+	return strconv.ParseInt(volSize, 10, 64)
 }
 
 // ListVolumes returns a list of volumes in storage pool.
@@ -2352,44 +2596,53 @@ func (d *zfs) deactivateVolume(vol Volume) (bool, error) {
 			return false, fmt.Errorf("Failed locating zvol for deactivation: %w", err)
 		}
 
-		// We cannot wait longer than the operationlock.TimeoutShutdown to avoid continuing
-		// the unmount process beyond the ongoing request.
-		waitDuration := time.Minute * 5
-		waitUntil := time.Now().Add(waitDuration)
-		i := 0
-		for {
-			// Sometimes it takes multiple attempts for ZFS to actually apply this.
-			err = d.setDatasetProperties(dataset, "volmode=none")
-			if err != nil {
-				return false, err
-			}
-
-			if !util.PathExists(devPath) {
-				d.logger.Debug("Deactivated ZFS volume", logger.Ctx{"volName": vol.name, "dev": dataset})
-				break
-			}
-
-			if time.Now().After(waitUntil) {
-				return false, fmt.Errorf("Failed to deactivate zvol after %v", waitDuration)
-			}
-
-			// Wait for ZFS a chance to flush and udev to remove the device path.
-			d.logger.Debug("Waiting for ZFS volume to deactivate", logger.Ctx{"volName": vol.name, "dev": dataset, "path": devPath, "attempt": i})
-
-			if i <= 5 {
-				// Retry more quickly early on.
-				time.Sleep(time.Second * time.Duration(i))
-			} else {
-				time.Sleep(time.Second * time.Duration(5))
-			}
-
-			i++
+		err = d.deactivateDevice(dataset, "volmode=none", devPath)
+		if err != nil {
+			return false, err
 		}
 
+		d.logger.Debug("Deactivated ZFS volume", logger.Ctx{"volName": vol.name, "dev": dataset})
 		return true, nil
 	}
 
 	return false, nil
+}
+
+// deactivateDevice applies the property hiding a zvol and waits for its device node to disappear.
+func (d *zfs) deactivateDevice(dataset string, property string, devPath string) error {
+	// We cannot wait longer than the operationlock.TimeoutShutdown to avoid continuing
+	// the unmount process beyond the ongoing request.
+	waitDuration := time.Minute * 5
+	waitUntil := time.Now().Add(waitDuration)
+	i := 0
+	for {
+		// Sometimes it takes multiple attempts for ZFS to actually apply this.
+		err := d.setDatasetProperties(dataset, property)
+		if err != nil {
+			return err
+		}
+
+		// ZFS removes the minor asynchronously, a later activation could match the stale device.
+		if !util.PathExists(devPath) {
+			return nil
+		}
+
+		if time.Now().After(waitUntil) {
+			return fmt.Errorf("Failed to deactivate zvol after %v", waitDuration)
+		}
+
+		// Wait for ZFS a chance to flush and udev to remove the device path.
+		d.logger.Debug("Waiting for ZFS device to deactivate", logger.Ctx{"dev": dataset, "path": devPath, "attempt": i})
+
+		if i <= 5 {
+			// Retry more quickly early on.
+			time.Sleep(time.Second * time.Duration(i))
+		} else {
+			time.Sleep(time.Second * time.Duration(5))
+		}
+
+		i++
+	}
 }
 
 // MountVolume mounts a volume and increments ref counter. Please call UnmountVolume() when done with the volume.
@@ -2410,13 +2663,18 @@ func (d *zfs) MountVolume(vol Volume, op *operations.Operation) error {
 	// Check if filesystem volume already mounted.
 	if vol.contentType == ContentTypeFS && !d.isBlockBacked(vol) {
 		if !linux.IsMountPoint(mountPath) {
-			err := d.setDatasetProperties(dataset, "mountpoint=legacy", "canmount=noauto")
-			if err != nil {
-				return err
-			}
-
 			if zfsDelegate && util.IsTrue(vol.config["zfs.delegate"]) {
+				err := d.resetDelegatedDataset(dataset)
+				if err != nil {
+					return err
+				}
+
 				err = d.setDatasetProperties(dataset, "zoned=on")
+				if err != nil {
+					return err
+				}
+			} else {
+				err := d.setDatasetProperties(dataset, "mountpoint=legacy", "canmount=noauto")
 				if err != nil {
 					return err
 				}
@@ -2530,7 +2788,7 @@ func (d *zfs) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 		}
 
 		if !blockBacked && zfsDelegate && util.IsTrue(vol.config["zfs.delegate"]) {
-			err = d.setDatasetProperties(dataset, "zoned=off")
+			err = d.resetDelegatedDataset(dataset)
 			if err != nil {
 				return false, err
 			}
@@ -2686,7 +2944,7 @@ func (d *zfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *loc
 	if volSrcArgs.MigrationType.FSType == migration.MigrationFSType_RSYNC || volSrcArgs.MigrationType.FSType == migration.MigrationFSType_BLOCK_AND_RSYNC {
 		// If volume is filesystem type, create a fast snapshot to ensure migration is consistent.
 		// TODO add support for temporary snapshots of block volumes here.
-		if vol.contentType == ContentTypeFS && !vol.IsSnapshot() {
+		if vol.contentType == ContentTypeFS && !vol.IsSnapshot() && linux.IsMountPoint(vol.MountPath()) {
 			snapshotPath, cleanup, err := d.readonlySnapshot(vol)
 			if err != nil {
 				return err
@@ -2771,19 +3029,28 @@ func (d *zfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *loc
 
 		// Override volSrcArgs.Snapshots to only include snapshots which need to be sent.
 		if !volSrcArgs.VolumeOnly {
-			for _, srcDataset := range srcMigrationHeader.SnapshotDatasets {
-				found := false
+			// Find the latest source snapshot whose GUID also appears in
+			// the target's reported snapshot set, scanning newest to oldest.
+			// Anything strictly newer than that common base needs to be
+			// sent; anything older is already covered by the rollback the
+			// target performs to the common base. If there is no common
+			// base, send everything.
+			targetGUIDs := make(map[string]struct{}, len(migrationHeader.SnapshotDatasets))
+			for _, dst := range migrationHeader.SnapshotDatasets {
+				targetGUIDs[dst.GUID] = struct{}{}
+			}
 
-				for _, dstDataset := range migrationHeader.SnapshotDatasets {
-					if srcDataset.GUID == dstDataset.GUID {
-						found = true
-						break
-					}
+			commonSrcIdx := -1
+			for i, v := range slices.Backward(srcMigrationHeader.SnapshotDatasets) {
+				_, ok := targetGUIDs[v.GUID]
+				if ok {
+					commonSrcIdx = i
+					break
 				}
+			}
 
-				if !found {
-					volSrcArgs.Snapshots = append(volSrcArgs.Snapshots, srcDataset.Name)
-				}
+			for _, srcDataset := range srcMigrationHeader.SnapshotDatasets[commonSrcIdx+1:] {
+				volSrcArgs.Snapshots = append(volSrcArgs.Snapshots, srcDataset.Name)
 			}
 		}
 	}
@@ -2945,7 +3212,7 @@ func (d *zfs) readonlySnapshot(vol Volume) (string, revert.Hook, error) {
 }
 
 // BackupVolume creates an exported version of a volume.
-func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
+func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
 	// Handle the non-optimized tarballs through the generic packer.
 	if !optimized {
 		// Because the generic backup method will not take a consistent backup if files are being modified
@@ -2964,7 +3231,7 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, opt
 			vol.mountCustomPath = snapshotPath
 		}
 
-		return genericVFSBackupVolume(d, vol, writer, snapshots, op)
+		return genericVFSBackupVolume(d, vol, writer, basePrefix, snapshots, op)
 	}
 
 	// Optimized backup.
@@ -2980,7 +3247,7 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, opt
 	// Backup VM config volumes first.
 	if vol.IsVMBlock() {
 		fsVol := vol.NewVMBlockFilesystemVolume()
-		err := d.BackupVolume(fsVol, writer, optimized, snapshots, op)
+		err := d.BackupVolume(fsVol, writer, basePrefix, optimized, snapshots, op)
 		if err != nil {
 			return err
 		}
@@ -2993,11 +3260,7 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, opt
 
 		// Check if nesting is required.
 		if d.needsRecursion(path) {
-			args = append(args, "-R")
-
-			if zfsRaw {
-				args = append(args, "-w")
-			}
+			args = append(args, "-R", "-w")
 		}
 
 		if parent != "" {
@@ -3013,8 +3276,8 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, opt
 			return fmt.Errorf("Failed to open temporary file for ZFS backup: %w", err)
 		}
 
-		defer func() { _ = tmpFile.Close() }()
-		defer func() { _ = os.Remove(tmpFile.Name()) }()
+		defer logger.WarnOnErrorExcept(tmpFile.Close, []error{os.ErrClosed}, "Failed to close temporary file")
+		defer logger.WarnOnError(func() error { return os.Remove(tmpFile.Name()) }, "Failed to remove temporary file")
 
 		// Write the subvolume to the file.
 		d.logger.Debug("Generating optimized volume file", logger.Ctx{"sourcePath": path, "file": tmpFile.Name(), "name": fileName})
@@ -3055,16 +3318,18 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, opt
 			// Make a binary zfs backup.
 			prefix := "snapshots"
 			fileName := fmt.Sprintf("%s.bin", snapName)
-			if vol.volType == VolumeTypeVM {
+			switch vol.volType {
+			case VolumeTypeVM:
 				prefix = "virtual-machine-snapshots"
 				if vol.contentType == ContentTypeFS {
 					fileName = fmt.Sprintf("%s-config.bin", snapName)
 				}
-			} else if vol.volType == VolumeTypeCustom {
+
+			case VolumeTypeCustom:
 				prefix = "volume-snapshots"
 			}
 
-			target := fmt.Sprintf("backup/%s/%s", prefix, fileName)
+			target := filepath.Join(basePrefix, prefix, fileName)
 			err := sendToFile(d.dataset(snapshot, false), parent, target)
 			if err != nil {
 				return err
@@ -3091,17 +3356,19 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, opt
 
 	// Dump the container to a file.
 	fileName := "container.bin"
-	if vol.volType == VolumeTypeVM {
+	switch vol.volType {
+	case VolumeTypeVM:
 		if vol.contentType == ContentTypeFS {
 			fileName = "virtual-machine-config.bin"
 		} else {
 			fileName = "virtual-machine.bin"
 		}
-	} else if vol.volType == VolumeTypeCustom {
+
+	case VolumeTypeCustom:
 		fileName = "volume.bin"
 	}
 
-	err = sendToFile(srcSnapshot, finalParent, fmt.Sprintf("backup/%s", fileName))
+	err = sendToFile(srcSnapshot, finalParent, filepath.Join(basePrefix, fileName))
 	if err != nil {
 		return err
 	}
@@ -3118,7 +3385,7 @@ func (d *zfs) CreateVolumeSnapshot(vol Volume, op *operations.Operation) error {
 	defer reverter.Fail()
 
 	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, vol.volType, parentName)
+	err := CreateParentSnapshotDirIfMissing(d.name, vol.volType, parentName)
 	if err != nil {
 		return err
 	}
@@ -3158,28 +3425,42 @@ func (d *zfs) CreateVolumeSnapshot(vol Volume, op *operations.Operation) error {
 func (d *zfs) DeleteVolumeSnapshot(vol Volume, op *operations.Operation) error {
 	parentName, _, _ := api.GetParentAndSnapshotName(vol.name)
 
-	// Attempt to delete the snapshot.
-	_, errDelete := subprocess.RunCommand("zfs", "destroy", "-r", d.dataset(vol, false))
-	if errDelete != nil {
-		// Handle clones.
-		clones, err := d.getClones(d.dataset(vol, false))
+	// Check that we have a snapshot to delete, it may be gone after an interrupted deletion.
+	exists, err := d.datasetExists(d.dataset(vol, false))
+	if err != nil {
+		return err
+	}
+
+	if exists {
+		// Unmount the snapshot if left mounted as it would otherwise prevent deletion.
+		err = d.unmountStaleSnapshot(vol)
 		if err != nil {
 			return err
 		}
 
-		if len(clones) == 0 {
-			return errDelete
-		}
+		// Attempt to delete the snapshot.
+		_, errDelete := subprocess.RunCommand("zfs", "destroy", "-r", d.dataset(vol, false))
+		if errDelete != nil {
+			// Handle clones.
+			clones, err := d.getClones(d.dataset(vol, false))
+			if err != nil {
+				return err
+			}
 
-		// Move to the deleted path.
-		_, err = subprocess.RunCommand("zfs", "rename", d.dataset(vol, false), d.dataset(vol, true))
-		if err != nil {
-			return err
+			if len(clones) == 0 {
+				return errDelete
+			}
+
+			// Move to the deleted path.
+			_, err = subprocess.RunCommand("zfs", "rename", d.dataset(vol, false), d.dataset(vol, true))
+			if err != nil {
+				return err
+			}
 		}
 	}
 
 	// Delete the mountpoint.
-	err := os.Remove(vol.MountPath())
+	err = os.Remove(vol.MountPath())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("Failed to remove '%s': %w", vol.MountPath(), err)
 	}
@@ -3326,9 +3607,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 					return nil, err
 				}
 
-				defer func() {
-					_ = d.setDatasetProperties(dataset, "volmode=none")
-				}()
+				reverter.Add(func() { _ = d.setDatasetProperties(dataset, "volmode=none") })
 
 				// Wait half a second to give udev a chance to kick in.
 				time.Sleep(500 * time.Millisecond)
@@ -3406,7 +3685,86 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 	return cleanup, nil
 }
 
-// UnmountVolume simulates unmounting a volume snapshot.
+// unmountStaleSnapshot unmounts a snapshot left mounted on its snapshot path, typically by an
+// operation interrupted by a daemon restart. A snapshot still in use is reported as an error.
+func (d *zfs) unmountStaleSnapshot(snapVol Volume) error {
+	if snapVol.contentType != ContentTypeFS {
+		return nil
+	}
+
+	mountPath := snapVol.MountPath()
+	if !linux.IsMountPoint(mountPath) {
+		return nil
+	}
+
+	if snapVol.MountInUse() {
+		return fmt.Errorf("Snapshot %q is mounted and in use", snapVol.name)
+	}
+
+	_, err := forceUnmount(mountPath)
+	if err != nil {
+		return err
+	}
+
+	d.logger.Warn("Unmounted stale ZFS snapshot", logger.Ctx{"volName": snapVol.name, "path": mountPath})
+
+	// Block-backed snapshots are mounted through a temporary clone, remove it too.
+	if d.isBlockBacked(snapVol) {
+		parent, snapshotOnlyName, _ := api.GetParentAndSnapshotName(snapVol.Name())
+		parentVol := NewVolume(d, d.Name(), snapVol.volType, snapVol.contentType, parent, snapVol.config, snapVol.poolConfig)
+		dataset := fmt.Sprintf("%s_%s%s", d.dataset(parentVol, false), snapshotOnlyName, tmpVolSuffix)
+
+		exists, err := d.datasetExists(dataset)
+		if err != nil {
+			return err
+		}
+
+		if exists {
+			err = d.deleteDatasetRecursive(dataset)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// unmountStaleSnapshots unmounts any snapshot of the volume left mounted on its snapshot path.
+func (d *zfs) unmountStaleSnapshots(vol Volume) error {
+	if vol.contentType != ContentTypeFS {
+		return nil
+	}
+
+	if vol.IsSnapshot() {
+		return d.unmountStaleSnapshot(vol)
+	}
+
+	entries, err := os.ReadDir(GetVolumeSnapshotDir(d.name, vol.volType, vol.name))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	for _, entry := range entries {
+		snapVol, err := vol.NewSnapshot(entry.Name())
+		if err != nil {
+			return err
+		}
+
+		err = d.unmountStaleSnapshot(snapVol)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// UnmountVolumeSnapshot simulates unmounting a volume snapshot.
 func (d *zfs) UnmountVolumeSnapshot(snapVol Volume, op *operations.Operation) (bool, error) {
 	unlock, err := snapVol.MountLock()
 	if err != nil {
@@ -3479,7 +3837,10 @@ func (d *zfs) UnmountVolumeSnapshot(snapVol Volume, op *operations.Operation) (b
 				return false, ErrInUse
 			}
 
-			err := d.setDatasetProperties(parentDataset, "snapdev=hidden")
+			// The device may never have appeared, in which case there is nothing to wait for.
+			devPath, _ := d.getVolumeDiskPathFromDataset(snapshotDataset)
+
+			err := d.deactivateDevice(parentDataset, "snapdev=hidden", devPath)
 			if err != nil {
 				return false, err
 			}
@@ -3532,12 +3893,8 @@ func (d *zfs) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string, e
 	return snapshots, nil
 }
 
-// RestoreVolume restores a volume from a snapshot.
-func (d *zfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
-	return d.restoreVolume(vol, snapshotName, false, op)
-}
-
-func (d *zfs) restoreVolume(vol Volume, snapshotName string, migration bool, op *operations.Operation) error {
+// CanRestoreVolume restores a volume from a snapshot.
+func (d *zfs) CanRestoreVolume(vol Volume, snapshotName string) error {
 	// Get the list of snapshots.
 	entries, err := d.getDatasets(d.dataset(vol, false), "snapshot")
 	if err != nil {
@@ -3582,6 +3939,20 @@ func (d *zfs) restoreVolume(vol Volume, snapshotName string, migration bool, op 
 		return err
 	}
 
+	return nil
+}
+
+// RestoreVolume restores a volume from a snapshot.
+func (d *zfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error {
+	return d.restoreVolume(vol, snapshotName, false, op)
+}
+
+func (d *zfs) restoreVolume(vol Volume, snapshotName string, isMigration bool, op *operations.Operation) error {
+	err := d.CanRestoreVolume(vol, snapshotName)
+	if err != nil {
+		return err
+	}
+
 	// Restore the snapshot.
 	datasets, err := d.getDatasets(d.dataset(vol, false), "snapshot")
 	if err != nil {
@@ -3620,9 +3991,9 @@ func (d *zfs) restoreVolume(vol Volume, snapshotName string, migration bool, op 
 	}
 
 	// For VM images, restore the associated filesystem dataset too.
-	if !migration && vol.IsVMBlock() {
+	if !isMigration && vol.IsVMBlock() {
 		fsVol := vol.NewVMBlockFilesystemVolume()
-		err := d.restoreVolume(fsVol, snapshotName, migration, op)
+		err := d.restoreVolume(fsVol, snapshotName, isMigration, op)
 		if err != nil {
 			return err
 		}
@@ -3687,9 +4058,9 @@ func (d *zfs) FillVolumeConfig(vol Volume) error {
 	// Copy volume.* configuration options from pool.
 	// If vol has a source, ignore the block mode related config keys from the pool.
 	if vol.hasSource || vol.IsVMBlock() || vol.volType == VolumeTypeCustom && vol.contentType == ContentTypeBlock {
-		excludedKeys = []string{"zfs.block_mode", "block.filesystem", "block.mount_options"}
+		excludedKeys = []string{"zfs.block_mode", "block.filesystem", "block.mount_options", "block.create_options"}
 	} else if vol.volType == VolumeTypeCustom && !vol.IsBlockBacked() {
-		excludedKeys = []string{"block.filesystem", "block.mount_options"}
+		excludedKeys = []string{"block.filesystem", "block.mount_options", "block.create_options"}
 	}
 
 	err := d.fillVolumeConfig(&vol, excludedKeys...)
@@ -3725,6 +4096,11 @@ func (d *zfs) FillVolumeConfig(vol Volume) error {
 			// Unchangeable volume property: Set unconditionally.
 			vol.config["block.mount_options"] = "discard"
 		}
+
+		// Inherit filesystem creation options from pool if not set.
+		if vol.config["block.create_options"] == "" {
+			vol.config["block.create_options"] = d.config["volume.block.create_options"]
+		}
 	}
 
 	return nil
@@ -3732,4 +4108,42 @@ func (d *zfs) FillVolumeConfig(vol Volume) error {
 
 func (d *zfs) isBlockBacked(vol Volume) bool {
 	return util.IsTrue(vol.Config()["zfs.block_mode"])
+}
+
+// ActivateTask allows running a function while the volume is active (but not mounted).
+func (d *zfs) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+	// Prevent concurrent mounting actions.
+	unlock, err := vol.MountLock()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// Activate the volume.
+	activated, err := d.activateVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	if !activated {
+		return errors.New("Volume is already active, can't run exclusive activation task")
+	}
+
+	// Get the device path.
+	volDevPath, err := d.GetVolumeDiskPath(vol)
+	if err != nil {
+		return err
+	}
+
+	// Run the task.
+	taskErr := task(volDevPath, op)
+
+	// Deactivate the volume.
+	_, err = d.deactivateVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	return taskErr
 }

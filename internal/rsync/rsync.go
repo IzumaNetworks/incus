@@ -9,24 +9,60 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/subprocess"
+	"github.com/lxc/incus/v7/internal/linux"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
+
+// xattrFilterArgs restricts rsync to xattrs that can be set without CAP_SYS_ADMIN.
+// It is enforced by the receiver regardless of what the sender provides.
+var xattrFilterArgs = []string{
+	"--filter=+x user.*",
+	"--filter=+x security.capability",
+	"--filter=-x *",
+}
 
 // Debug controls additional debugging in rsync output.
 var Debug bool
 
 // RunWrapper is an optional function that's used to wrap rsync, useful for confinement like AppArmor.
 var RunWrapper func(cmd *exec.Cmd, source string, destination string) (func(), error)
+
+// maxOutput is how much of rsync's output is kept, the tree and the peer decide how much there is.
+const maxOutput = 64 * 1024
+
+// boundedBuffer keeps the beginning of a stream and drops the rest.
+type boundedBuffer struct {
+	// Not embedded, io.Copy would fill the buffer directly.
+	buf bytes.Buffer
+}
+
+// Write keeps up to maxOutput bytes.
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	remaining := maxOutput - b.buf.Len()
+	if remaining > 0 {
+		b.buf.Write(p[:min(len(p), remaining)])
+	}
+
+	return len(p), nil
+}
+
+// readOutput reads a stream to its end, keeping the beginning.
+func readOutput(r io.Reader) ([]byte, error) {
+	var b boundedBuffer
+
+	_, err := io.Copy(&b, r)
+
+	return b.buf.Bytes(), err
+}
 
 // rsync is a wrapper for the rsync command which will respect RunWrapper.
 func rsync(args ...string) (string, error) {
@@ -36,9 +72,9 @@ func rsync(args ...string) (string, error) {
 
 	// Setup the command.
 	cmd := exec.Command("rsync", args...)
-	var stderr bytes.Buffer
+	var stderr boundedBuffer
 	cmd.Stderr = &stderr
-	var stdout bytes.Buffer
+	var stdout boundedBuffer
 	cmd.Stdout = &stdout
 
 	// Call the wrapper if defined.
@@ -57,10 +93,10 @@ func rsync(args ...string) (string, error) {
 	// Run the command.
 	err := cmd.Run()
 	if err != nil {
-		return stdout.String(), subprocess.NewRunError("rsync", args, err, &stdout, &stderr)
+		return stdout.buf.String(), subprocess.NewRunError("rsync", args, err, &stdout.buf, &stderr.buf)
 	}
 
-	return stdout.String(), nil
+	return stdout.buf.String(), nil
 }
 
 // LocalCopy copies a directory using rsync (with the --devices option).
@@ -88,9 +124,7 @@ func LocalCopy(source string, dest string, bwlimit string, xattrs bool, rsyncArg
 
 	if xattrs {
 		args = append(args, "--xattrs")
-		if AtLeast("3.1.3") {
-			args = append(args, "--filter=-x security.selinux")
-		}
+		args = append(args, xattrFilterArgs...)
 	}
 
 	if bwlimit != "" {
@@ -149,7 +183,7 @@ func sendSetup(name string, path string, bwlimit string, execPath string, featur
 		return nil, nil, nil, err
 	}
 
-	defer func() { _ = l.Close() }()
+	defer logger.WarnOnError(l.Close, "Failed to close listener")
 
 	/*
 	 * Here, the path /tmp/foo is ignored. Since we specify localhost,
@@ -212,7 +246,7 @@ func sendSetup(name string, path string, bwlimit string, execPath string, featur
 	chConn := make(chan *net.Conn, 1)
 
 	go func() {
-		conn, err := l.Accept()
+		conn, err := linux.AcceptSameUser(l)
 		if err != nil {
 			chConn <- nil
 			return
@@ -224,14 +258,14 @@ func sendSetup(name string, path string, bwlimit string, execPath string, featur
 	select {
 	case conn = <-chConn:
 		if conn == nil {
-			output, _ := io.ReadAll(stderr)
+			output, _ := readOutput(stderr)
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			return nil, nil, nil, fmt.Errorf("Failed to connect to rsync socket (%s)", string(output))
 		}
 
 	case <-time.After(10 * time.Second):
-		output, _ := io.ReadAll(stderr)
+		output, _ := readOutput(stderr)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, nil, nil, fmt.Errorf("rsync failed to spawn after 10s (%s)", string(output))
@@ -260,7 +294,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 	// Forward from netcat to target.
 	chCopyNetcat := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(conn, readNetcatPipe)
+		_, err := util.SafeCopy(conn, readNetcatPipe)
 		chCopyNetcat <- err
 		_ = readNetcatPipe.Close()
 		_ = netcatConn.Close()
@@ -271,13 +305,13 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 	writeNetcatPipe := io.WriteCloser(netcatConn)
 	chCopyTarget := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(writeNetcatPipe, conn)
+		_, err := util.SafeCopy(writeNetcatPipe, conn)
 		chCopyTarget <- err
 		_ = writeNetcatPipe.Close()
 	}()
 
 	// Wait for rsync to complete.
-	output, err := io.ReadAll(stderr)
+	output, err := readOutput(stderr)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		logger.Errorf("Rsync stderr read failed: %s: %v", path, err)
@@ -311,7 +345,7 @@ func Send(name string, path string, conn io.ReadWriteCloser, tracker *ioprogress
 // Recv sets up the receiving half of the websocket to rsync (the other
 // half set up by rsync.Send), putting the contents in the directory specified
 // by path.
-func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTracker, features []string) error {
+func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTracker, features []string, keepTarget bool) error {
 	args := []string{
 		"--server",
 		"-vlogDtpre.iLsfx",
@@ -329,6 +363,24 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 	}
 
 	args = append(args, []string{".", path}...)
+
+	// The target is the root of the transfer, so rsync applies the sender's owner and mode to it.
+	// Record them to restore afterwards, so the sender can't take ownership of the directory.
+	var target unix.Stat_t
+	if keepTarget {
+		err := unix.Stat(path, &target)
+		if err != nil {
+			return fmt.Errorf("Failed to stat %q: %w", path, err)
+		}
+	}
+
+	// Never follow symlinks under the target so the sender can't redirect writes outside of it.
+	unmount, err := linux.MountNoSymlinkFollow(path)
+	if err != nil {
+		return err
+	}
+
+	defer logger.WarnOnError(unmount, "Failed to unmount rsync target", logger.Ctx{"path": path})
 
 	cmd := exec.Command("rsync", args...)
 
@@ -350,7 +402,7 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 
 	chCopyRsync := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(conn, stdout)
+		_, err := util.SafeCopy(conn, stdout)
 		_ = stdout.Close()
 		_ = conn.Close() // sends barrier message.
 		chCopyRsync <- err
@@ -372,7 +424,7 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 
 	chCopySource := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(stdin, readSourcePipe)
+		_, err := util.SafeCopy(stdin, readSourcePipe)
 		_ = stdin.Close()
 		chCopySource <- err
 	}()
@@ -388,7 +440,7 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 		return err
 	}
 
-	output, err := io.ReadAll(stderr)
+	output, err := readOutput(stderr)
 	if err != nil {
 		logger.Errorf("Rsync stderr read failed: %s: %v", path, err)
 	}
@@ -411,6 +463,19 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
 		}
 	}
 
+	// Restore the target's owner and mode before the mount goes away.
+	if keepTarget {
+		err = unix.Chown(path, int(target.Uid), int(target.Gid))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed to restore owner of %q: %w", path, err))
+		}
+
+		err = unix.Chmod(path, target.Mode&0o7777)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed to restore mode of %q: %w", path, err))
+		}
+	}
+
 	if len(errs) > 0 {
 		return fmt.Errorf("Rsync receive failed: %s: %v (%s)", path, errs, string(output))
 	}
@@ -422,9 +487,7 @@ func rsyncFeatureArgs(features []string) []string {
 	args := []string{}
 	if slices.Contains(features, "xattrs") {
 		args = append(args, "--xattrs")
-		if AtLeast("3.1.3") {
-			args = append(args, "--filter=-x security.selinux")
-		}
+		args = append(args, xattrFilterArgs...)
 	}
 
 	if slices.Contains(features, "delete") {
@@ -437,33 +500,4 @@ func rsyncFeatureArgs(features []string) []string {
 	}
 
 	return args
-}
-
-// AtLeast compares the local version to a minimum version.
-func AtLeast(min string) bool {
-	// Parse the current version.
-	out, err := subprocess.RunCommand("rsync", "--version")
-	if err != nil {
-		return false
-	}
-
-	fields := strings.Split(strings.Split(out, "\n")[0], "  ")
-	if len(fields) < 3 {
-		return false
-	}
-
-	versionStr := strings.TrimPrefix(fields[1], "version ")
-
-	ver, err := version.Parse(versionStr)
-	if err != nil {
-		return false
-	}
-
-	// Load minimum version.
-	minVer, err := version.NewDottedVersion(min)
-	if err != nil {
-		return false
-	}
-
-	return ver.Compare(minVer) >= 0
 }

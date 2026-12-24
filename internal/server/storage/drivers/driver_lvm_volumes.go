@@ -9,22 +9,24 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/linux"
-	"github.com/lxc/incus/v6/internal/rsync"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	"github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/rsync"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // CreateVolume creates an empty volume and can optionally fill it by executing the supplied filler function.
@@ -56,6 +58,30 @@ func (d *lvm) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 		}
 
 		reverter.Add(func() { _ = d.DeleteVolume(fsVol, op) })
+	}
+
+	// Format LV as qcow2 (lvmcluster).
+	if IsQcow2Block(vol) {
+		// Get the device path.
+		devPath, err := d.GetVolumeDiskPath(vol)
+		if err != nil {
+			return err
+		}
+
+		qcow2SizeBytes, err := d.roundedSizeBytesString(vol.ConfigSize())
+		if err != nil {
+			return err
+		}
+
+		err = Qcow2Create(devPath, "", qcow2SizeBytes)
+		if err != nil {
+			return err
+		}
+	} else if vol.IsVMFilesystem() && vol.ExpandedConfig("block.type") == BlockVolumeTypeQcow2 {
+		err = Qcow2CreateConfig(vol, op)
+		if err != nil {
+			return err
+		}
 	}
 
 	err = vol.MountTask(func(mountPath string, op *operations.Operation) error {
@@ -93,8 +119,20 @@ func (d *lvm) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 				return err
 			}
 
-			// Move the GPT alt header to end of disk if needed.
-			if vol.IsVMBlock() {
+			if IsQcow2Block(vol) {
+				qcow2SizeBytes, err := d.roundedSizeBytesString(vol.ConfigSize())
+				if err != nil {
+					return err
+				}
+
+				err = Qcow2Resize(devPath, qcow2SizeBytes)
+				if err != nil {
+					return err
+				}
+			}
+
+			// Move the GPT alt header to end of disk if needed (the device holds a qcow2 container when qcow2).
+			if vol.IsVMBlock() && !IsQcow2Block(vol) {
 				err = d.moveGPTAltHeader(devPath)
 				if err != nil {
 					return err
@@ -122,8 +160,8 @@ func (d *lvm) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 }
 
 // CreateVolumeFromBackup restores a backup tarball onto the storage device.
-func (d *lvm) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
-	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
+func (d *lvm) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
 }
 
 // CreateVolumeFromCopy provides same-pool volume copying functionality.
@@ -157,7 +195,12 @@ func (d *lvm) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 	}
 
 	// Otherwise run the generic copy.
-	return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, false, allowInconsistent, op)
+	err = genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, false, allowInconsistent, op)
+	if err != nil {
+		return err
+	}
+
+	return d.qcow2FixCopiedChain(vol, srcVol, op)
 }
 
 // CreateVolumeFromMigration creates a volume being sent via a migration.
@@ -168,6 +211,19 @@ func (d *lvm) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 			return err
 		}
 
+		reverter := revert.New()
+		defer reverter.Fail()
+
+		// The source keeps using the volume until the live migration completes.
+		if volTargetArgs.Live && d.exclusiveVolume(vol) {
+			err := d.activateVolumeShared(vol)
+			if err != nil {
+				return err
+			}
+
+			reverter.Add(func() { _, _ = d.deactivateVolume(vol) })
+		}
+
 		if vol.IsVMBlock() {
 			fsVol := vol.NewVMBlockFilesystemVolume()
 			err := d.CreateVolumeFromMigration(fsVol, conn, volTargetArgs, preFiller, op)
@@ -176,6 +232,7 @@ func (d *lvm) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 			}
 		}
 
+		reverter.Success()
 		return nil
 	}
 
@@ -190,7 +247,102 @@ func (d *lvm) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 	}
 
 	// Otherwise run the generic copy.
-	return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+	err := genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+	if err != nil {
+		return err
+	}
+
+	return d.qcow2FixCopiedChain(vol, srcVol, op)
+}
+
+// qcow2FixCopiedChain points a copied qcow2 chain at the volume's own snapshots, merging in any layer that wasn't copied.
+func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, op *operations.Operation) error {
+	if !IsQcow2Block(vol) {
+		return nil
+	}
+
+	snapshots, err := d.VolumeSnapshots(vol, op)
+	if err != nil {
+		return err
+	}
+
+	// Backing files refer to the snapshots of the source's parent volume.
+	srcParent := srcVol
+	if srcVol.IsSnapshot() {
+		parentName, _, _ := api.GetParentAndSnapshotName(srcVol.name)
+		srcParent = NewVolume(d, d.name, srcVol.volType, srcVol.contentType, parentName, srcVol.config, srcVol.poolConfig)
+	}
+
+	// Merging a layer reads the source chain.
+	srcSnapshots, err := srcParent.Snapshots(op)
+	if err != nil {
+		return err
+	}
+
+	// Deactivate on return whatever was activated here.
+	activated := []Volume{}
+	defer func() {
+		for _, v := range activated {
+			_, _ = d.deactivateVolume(v)
+		}
+	}()
+
+	for _, srcSnap := range srcSnapshots {
+		ok, err := d.activateVolume(srcSnap)
+		if err != nil {
+			return err
+		}
+
+		if ok {
+			activated = append(activated, srcSnap)
+		}
+	}
+
+	layers := make([]Volume, 0, len(snapshots)+1)
+	for _, snapName := range snapshots {
+		layers = append(layers, NewVolume(d, d.name, vol.volType, vol.contentType, GetSnapshotVolumeName(vol.name, snapName), vol.config, vol.poolConfig))
+	}
+
+	layers = append(layers, vol)
+
+	for _, layer := range layers {
+		ok, err := d.activateVolume(layer)
+		if err != nil {
+			return err
+		}
+
+		if ok {
+			activated = append(activated, layer)
+		}
+
+		layerPath := filepath.Join("/dev", d.lvmPath(d.config["lvm.vg_name"], layer.volType, layer.contentType, layer.name))
+		info, err := Qcow2Info(layerPath)
+		if err != nil {
+			return err
+		}
+
+		// Layers without a backing file or already pointing at our own snapshots are fine.
+		if info.BackingFilename == "" || d.parseLogicalVolumeSnapshot(vol, filepath.Base(info.BackingFilename)) != "" {
+			continue
+		}
+
+		snapName := d.parseLogicalVolumeSnapshot(srcParent, filepath.Base(info.BackingFilename))
+		if snapName == "" {
+			return fmt.Errorf("Unexpected backing file %q for volume %q", info.BackingFilename, layer.name)
+		}
+
+		if slices.Contains(snapshots, snapName) {
+			err = Qcow2Rebase(layerPath, filepath.Join("/dev", d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, GetSnapshotVolumeName(vol.name, snapName))))
+		} else {
+			err = Qcow2Flatten(layerPath)
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // DeleteVolume deletes a volume of the storage device. If any snapshots of the volume remain then this function
@@ -262,9 +414,10 @@ func (d *lvm) HasVolume(vol Volume) (bool, error) {
 // FillVolumeConfig populate volume with default config.
 func (d *lvm) FillVolumeConfig(vol Volume) error {
 	// Copy volume.* configuration options from pool.
-	// Exclude "block.filesystem" and "block.mount_options" as they depend on volume type (handled below).
-	// Exclude "lvm.stripes", "lvm.stripes.size" as they only work on non-thin storage pools (handled below).
-	err := d.fillVolumeConfig(&vol, "block.filesystem", "block.mount_options", "lvm.stripes", "lvm.stripes.size")
+	// Exclude "block.filesystem", "block.mount_options", and "block.create_options" as they depend on volume type (handled below).
+	// Exclude "lvm.stripes", "lvm.stripes.size" and "lvm.snapshots.chunk_size" as they only work on non-thin storage pools (handled below).
+	// Exclude "block.type" as it only applies to block volumes (handled below).
+	err := d.fillVolumeConfig(&vol, "block.filesystem", "block.mount_options", "block.create_options", "lvm.stripes", "lvm.stripes.size", "lvm.snapshots.chunk_size", "block.type")
 	if err != nil {
 		return err
 	}
@@ -293,16 +446,42 @@ func (d *lvm) FillVolumeConfig(vol Volume) error {
 			// Unchangeable volume property: Set unconditionally.
 			vol.config["block.mount_options"] = "discard"
 		}
+
+		// Inherit filesystem creation options from pool if not set.
+		if vol.config["block.create_options"] == "" {
+			vol.config["block.create_options"] = d.config["volume.block.create_options"]
+		}
+	}
+
+	if d.clustered && (vol.IsVMBlock() || vol.IsCustomBlock()) {
+		// Inherit the block type from the pool if not set.
+		if vol.config["block.type"] == "" {
+			vol.config["block.type"] = d.config["volume.block.type"]
+		}
+
+		// Set default block type to qcow2.
+		if vol.config["block.type"] == "" {
+			vol.config["block.type"] = BlockVolumeTypeQcow2
+		}
+
+		// If on qcow2, the block filesystem is btrfs.
+		if vol.config["block.type"] == BlockVolumeTypeQcow2 && vol.IsVMBlock() {
+			vol.config["block.filesystem"] = "btrfs"
+		}
 	}
 
 	// Inherit stripe settings from pool if not set and not using thin pool.
 	if !d.usesThinpool() {
-		if vol.config["lvm.stripes"] == "" {
+		if vol.config["lvm.stripes"] == "" && d.config["volume.lvm.stripes"] != "" {
 			vol.config["lvm.stripes"] = d.config["volume.lvm.stripes"]
 		}
 
-		if vol.config["lvm.stripes.size"] == "" {
-			vol.config["lvm.stripes.size"] = d.config["lvm.stripes.size"]
+		if vol.config["lvm.stripes.size"] == "" && d.config["volume.lvm.stripes.size"] != "" {
+			vol.config["lvm.stripes.size"] = d.config["volume.lvm.stripes.size"]
+		}
+
+		if vol.config["lvm.snapshots.chunk_size"] == "" && d.config["volume.lvm.snapshots.chunk_size"] != "" {
+			vol.config["lvm.snapshots.chunk_size"] = d.config["volume.lvm.snapshots.chunk_size"]
 		}
 	}
 
@@ -311,7 +490,7 @@ func (d *lvm) FillVolumeConfig(vol Volume) error {
 
 // commonVolumeRules returns validation rules which are common for pool and volume.
 func (d *lvm) commonVolumeRules() map[string]func(value string) error {
-	return map[string]func(value string) error{
+	rules := map[string]func(value string) error{
 		// gendoc:generate(entity=storage_volume_lvm, group=common, key=block.mount_options)
 		//
 		// ---
@@ -320,6 +499,15 @@ func (d *lvm) commonVolumeRules() map[string]func(value string) error {
 		//  default: same as `volume.block.mount_options`
 		//  shortdesc: Mount options for block-backed file system volumes
 		"block.mount_options": validate.IsAny,
+
+		// gendoc:generate(entity=storage_volume_lvm, group=common, key=block.create_options)
+		//
+		// ---
+		//  type: string
+		//  condition: block-based volume with content type `filesystem`
+		//  default: same as `volume.block.create_options`
+		//  shortdesc: Additional options to pass to the file system creation tool when formatting the volume
+		"block.create_options": validate.IsAny,
 
 		// gendoc:generate(entity=storage_volume_lvm, group=common, key=block.filesystem)
 		//
@@ -334,7 +522,7 @@ func (d *lvm) commonVolumeRules() map[string]func(value string) error {
 		//
 		// ---
 		//  type: string
-		//  condition: -
+		//  condition: pool not using a thin pool (`lvm.use_thinpool=false` or `lvmcluster` driver)
 		//  default: same as `volume.lvm.stripes`
 		//  shortdesc: Number of stripes to use for new volumes (or thin pool volume)
 		"lvm.stripes": validate.Optional(validate.IsUint32),
@@ -343,11 +531,44 @@ func (d *lvm) commonVolumeRules() map[string]func(value string) error {
 		//
 		// ---
 		//  type: string
-		//  condition: -
+		//  condition: pool not using a thin pool (`lvm.use_thinpool=false` or `lvmcluster` driver)
 		//  default: same as `volume.lvm.stripes.size`
 		//  shortdesc: Size of stripes to use (at least 4096 bytes and multiple of 512 bytes)
 		"lvm.stripes.size": validate.Optional(validate.IsSize),
+
+		// gendoc:generate(entity=storage_volume_lvm, group=common, key=lvm.snapshots.chunk_size)
+		//
+		// ---
+		//  type: string
+		//  condition: pool without a thin pool
+		//  default: same as `volume.lvm.snapshots.chunk_size` or LVM's default (4KiB)
+		//  shortdesc: Copy-on-write chunk size of new snapshots (power of two between 4KiB and 512KiB)
+		"lvm.snapshots.chunk_size": validate.Optional(validateLVMSnapshotChunkSize),
 	}
+
+	if d.clustered {
+		// gendoc:generate(entity=storage_volume_lvm, group=common, key=block.type)
+		// Possible values are `qcow2` and `raw`.
+		// The type cannot be changed after the volume is created.
+		// ---
+		//  type: string
+		//  condition: `lvmcluster` driver, VM or custom volume with content type `block`
+		//  default: same as `volume.block.type` or `qcow2`
+		//  shortdesc: Type of the block volume
+		rules["block.type"] = validate.Optional(validate.IsOneOf(BlockVolumeTypeRaw, BlockVolumeTypeQcow2))
+
+		// gendoc:generate(entity=storage_volume_lvm, group=common, key=lvmcluster.remove_snapshots)
+		// Only the most recent snapshot of a `qcow2` volume can be restored.
+		// When this option is enabled, restoring an older snapshot deletes all the snapshots taken after it.
+		// ---
+		//  type: bool
+		//  condition: `lvmcluster` driver
+		//  default: same as `volume.lvmcluster.remove_snapshots` or `false`
+		//  shortdesc: Remove snapshots as needed
+		rules["lvmcluster.remove_snapshots"] = validate.Optional(validate.IsBool)
+	}
+
+	return rules
 }
 
 // ValidateVolume validates the supplied volume config.
@@ -375,6 +596,14 @@ func (d *lvm) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  condition: custom volume with content type `filesystem`
 	//  default: same as `volume.initial.uid` or `0`
 	//  shortdesc: UID of the volume owner in the instance
+
+	// gendoc:generate(entity=storage_volume_lvm, group=common, key=migration.follow_instance)
+	//
+	// ---
+	//  type: bool
+	//  condition: custom volume
+	//  default: `false`
+	//  shortdesc: Move the volume along with the virtual machine it's attached to when it moves to another cluster member
 
 	// gendoc:generate(entity=storage_volume_lvm, group=common, key=security.shared)
 	//
@@ -409,7 +638,7 @@ func (d *lvm) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: Size/quota of the storage volume
 
 	// gendoc:generate(entity=storage_volume_lvm, group=common, key=snapshots.expiry)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -417,7 +646,7 @@ func (d *lvm) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: {{snapshot_expiry_format}}
 
 	// gendoc:generate(entity=storage_volume_lvm, group=common, key=snapshots.expiry.manual)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -472,6 +701,18 @@ func (d *lvm) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 		return errors.New("lvm.stripes.size cannot be used with thin pool volumes")
 	}
 
+	if d.usesThinpool() && vol.config["lvm.snapshots.chunk_size"] != "" {
+		return errors.New("lvm.snapshots.chunk_size cannot be used with thin pool volumes")
+	}
+
+	if vol.config["block.type"] == BlockVolumeTypeQcow2 && util.IsTrue(vol.config["security.shared"]) {
+		return errors.New("QCOW2 volume type is incompatible with the 'security.shared' option.")
+	}
+
+	if vol.config["block.type"] != "" && !IsContentBlock(vol.contentType) {
+		return errors.New("block.type can only be used with block volumes")
+	}
+
 	return nil
 }
 
@@ -495,7 +736,12 @@ func (d *lvm) UpdateVolume(vol Volume, changedConfig map[string]string) error {
 		return errors.New("lvm.stripes.size cannot be changed")
 	}
 
-	return nil
+	_, changed = changedConfig["block.type"]
+	if changed {
+		return errors.New("block.type cannot be changed after creation")
+	}
+
+	return d.updateVolume(vol, changedConfig)
 }
 
 // GetVolumeUsage returns the disk space used by the volume (this is not currently supported).
@@ -521,7 +767,12 @@ func (d *lvm) GetVolumeUsage(vol Volume) (int64, error) {
 		// For non-snapshot thin pool block volumes we can calculate an approximate usage using the space
 		// allocated to the volume from the thin pool.
 		volPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
-		_, usedSize, err := d.thinPoolVolumeUsage(volPath)
+
+		_, usedSize, ok, err := d.getCachedThinPoolVolumeUsage(volPath)
+		if !ok {
+			_, usedSize, err = d.thinPoolVolumeUsage(volPath)
+		}
+
 		if err != nil {
 			return -1, err
 		}
@@ -540,7 +791,7 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 		return nil
 	}
 
-	sizeBytes, err := d.roundedSizeBytesString(size)
+	sizeBytes, err := d.volumeBackingSizeBytes(vol, size)
 	if err != nil {
 		return err
 	}
@@ -630,7 +881,7 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 			}
 		} else if sizeBytes > oldSizeBytes {
 			// Get exclusive mode if active.
-			release, err := d.acquireExclusive(vol)
+			release, err := d.acquireExclusiveIfActive(vol)
 			if err != nil {
 				return err
 			}
@@ -677,8 +928,8 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 			}
 		}
 
-		// Get exclusive mode.
-		release, err := d.acquireExclusive(vol)
+		// Get exclusive mode if active.
+		release, err := d.acquireExclusiveIfActive(vol)
 		if err != nil {
 			return err
 		}
@@ -691,8 +942,8 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 			return err
 		}
 
-		// On thick pools, discard the blocks in the additional space when the volume is grown.
-		if !d.usesThinpool() && oldSizeBytes < sizeBytes {
+		// On thick pools, discard the blocks in the additional space when a raw volume is grown.
+		if !d.usesThinpool() && !IsQcow2Block(vol) && oldSizeBytes < sizeBytes {
 			// Activate the volume for discarding.
 			activated, err := d.activateVolume(vol)
 			if err != nil {
@@ -719,7 +970,8 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 
 		// Move the VM GPT alt header to end of disk if needed (not needed in unsafe resize mode as it is
 		// expected the caller will do all necessary post resize actions themselves).
-		if vol.IsVMBlock() && !allowUnsafeResize {
+		// The device holds a qcow2 container when qcow2, not the guest disk.
+		if vol.IsVMBlock() && !allowUnsafeResize && !IsQcow2Block(vol) {
 			// Activate the volume for resizing.
 			activated, err := d.activateVolume(vol)
 			if err != nil {
@@ -757,11 +1009,20 @@ func (d *lvm) GetVolumeDiskPath(vol Volume) (string, error) {
 	return "", ErrNotSupported
 }
 
+// GetVolumeDiskSize returns the size in bytes of a block volume without mounting it.
+func (d *lvm) GetVolumeDiskSize(vol Volume) (int64, error) {
+	if vol.IsSnapshot() || IsQcow2Block(vol) || !IsContentBlock(vol.contentType) {
+		return -1, ErrNotSupported
+	}
+
+	return d.logicalVolumeSize(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name))
+}
+
 // ListVolumes returns a list of volumes in storage pool.
 func (d *lvm) ListVolumes() ([]Volume, error) {
 	vols := make(map[string]Volume)
 
-	cmd := exec.Command("lvs", "--noheadings", "-o", "lv_name", d.config["lvm.vg_name"])
+	cmd := exec.Command("lvs", "-qq", "--noheadings", "-o", "lv_name", d.config["lvm.vg_name"])
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -852,12 +1113,73 @@ func (d *lvm) ListVolumes() ([]Volume, error) {
 		return nil, fmt.Errorf("Failed getting volume list: %v: %w", strings.TrimSpace(string(errMsg)), err)
 	}
 
+	// On clustered pools, block volumes can be either raw or qcow2 formatted, detect which is in
+	// use so that the volumes (and their associated filesystem volumes) get handled correctly.
+	if d.clustered {
+		for _, v := range vols {
+			if !v.IsVMBlock() && !v.IsCustomBlock() {
+				continue
+			}
+
+			blockType, err := d.detectBlockVolumeType(v)
+			if err != nil {
+				// The volume may be in exclusive use on another cluster member.
+				d.logger.Warn("Failed detecting block type of volume", logger.Ctx{"volName": v.Name(), "err": err})
+				continue
+			}
+
+			v.config["block.type"] = blockType
+		}
+	}
+
 	volList := make([]Volume, 0, len(vols))
 	for _, v := range vols {
 		volList = append(volList, v)
 	}
 
 	return volList, nil
+}
+
+// ActivateTask allows running a function while the volume is active (but not mounted).
+func (d *lvm) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+	// Prevent concurrent mounting actions.
+	unlock, err := vol.MountLock()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// Setup a reverter.
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Activate the volume.
+	activated, err := d.activateVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	if !activated {
+		return errors.New("Volume is already active, can't run exclusive activation task")
+	}
+
+	// Get the device path.
+	volDevPath, err := d.lvmDevPath(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name))
+	if err != nil {
+		return err
+	}
+
+	// Run the task.
+	taskErr := task(volDevPath, op)
+
+	// Deactivate the volume.
+	_, err = d.deactivateVolume(vol)
+	if err != nil {
+		return err
+	}
+
+	return taskErr
 }
 
 // MountVolume mounts a volume and increments ref counter. Please call UnmountVolume() when done with the volume.
@@ -882,7 +1204,8 @@ func (d *lvm) MountVolume(vol Volume, op *operations.Operation) error {
 		reverter.Add(func() { _, _ = d.deactivateVolume(vol) })
 	}
 
-	if vol.contentType == ContentTypeFS {
+	switch vol.contentType {
+	case ContentTypeFS:
 		// Check if already mounted.
 		mountPath := vol.MountPath()
 		if !linux.IsMountPoint(mountPath) {
@@ -904,7 +1227,16 @@ func (d *lvm) MountVolume(vol Volume, op *operations.Operation) error {
 				return err
 			}
 
+			// VM config volumes are small and unmounted while stopped, so repair them when needed.
+			if vol.volType == VolumeTypeVM && !vol.mountReadOnly {
+				fsckIfErrors(volDevPath, fsType)
+			}
+
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
+			if vol.mountReadOnly {
+				mountFlags |= unix.MS_RDONLY
+			}
+
 			err = TryMount(volDevPath, mountPath, fsType, mountFlags, mountOptions)
 			if err != nil {
 				return fmt.Errorf("Failed to mount LVM logical volume: %w", err)
@@ -912,7 +1244,8 @@ func (d *lvm) MountVolume(vol Volume, op *operations.Operation) error {
 
 			d.logger.Debug("Mounted logical volume", logger.Ctx{"volName": vol.name, "dev": volDevPath, "path": mountPath, "options": mountOptions})
 		}
-	} else if vol.contentType == ContentTypeBlock || vol.contentType == ContentTypeISO {
+
+	case ContentTypeBlock, ContentTypeISO:
 		// For VMs, mount the filesystem volume.
 		if vol.IsVMBlock() {
 			fsVol := vol.NewVMBlockFilesystemVolume()
@@ -988,6 +1321,26 @@ func (d *lvm) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 				return false, ErrInUse
 			}
 
+			// The config volume may be active without being mounted, e.g. after a failed live move.
+			if vol.IsVMBlock() {
+				fsVol := vol.NewVMBlockFilesystemVolume()
+
+				// The config volume can be mounted on its own, e.g. by backup file updates.
+				unlockFs, err := fsVol.MountLock()
+				if err != nil {
+					return false, err
+				}
+
+				if !fsVol.MountInUse() && !linux.IsMountPoint(fsVol.MountPath()) {
+					_, err = d.deactivateVolume(fsVol)
+				}
+
+				unlockFs()
+				if err != nil {
+					return false, err
+				}
+			}
+
 			_, err = d.deactivateVolume(vol)
 			if err != nil {
 				return false, err
@@ -1019,10 +1372,29 @@ func (d *lvm) RenameVolume(vol Volume, newVolName string, op *operations.Operati
 			snapVolPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, snapVolName)
 			newSnapVolName := GetSnapshotVolumeName(newVolName, snapName)
 			newSnapVolPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, newSnapVolName)
-			err = d.renameLogicalVolume(snapVolPath, newSnapVolPath)
+
+			snapVol, err := vol.NewSnapshot(snapName)
 			if err != nil {
 				return err
 			}
+
+			wasActive, err := d.lvActive(snapVol)
+			if err != nil {
+				return err
+			}
+
+			_, err = d.acquireExclusive(snapVol)
+			if err != nil {
+				return err
+			}
+
+			err = d.renameLogicalVolume(snapVolPath, newSnapVolPath)
+			if err != nil {
+				d.restoreActivation(snapVol, wasActive)
+				return err
+			}
+
+			d.restoreActivation(NewVolume(d, d.name, vol.volType, vol.contentType, newSnapVolName, snapVol.config, snapVol.poolConfig), wasActive)
 
 			reverter.Add(func() { _ = d.renameLogicalVolume(newSnapVolPath, snapVolPath) })
 		}
@@ -1076,47 +1448,103 @@ func (d *lvm) RenameVolume(vol Volume, newVolName string, op *operations.Operati
 	}, false, op)
 }
 
+// SetVolumeAccessMode switches the lock of an active volume to the given access mode.
+func (d *lvm) SetVolumeAccessMode(vol Volume, mode VolumeAccessMode) error {
+	// Custom block volumes get switched both ways when their dependent setting changes.
+	if !d.clustered || vol.IsSnapshot() || (vol.volType != VolumeTypeVM && !vol.IsCustomBlock()) {
+		return nil
+	}
+
+	// The caller's devices may be stale, the volume config tells whether it's still dependent.
+	if mode == VolumeAccessModeExclusive && !d.exclusiveVolume(vol) {
+		return nil
+	}
+
+	activation := "ey"
+	revertActivation := "sy"
+	if mode == VolumeAccessModeShared {
+		activation = "sy"
+		revertActivation = "ey"
+	}
+
+	// Switch the VM's config volume before its block volume.
+	vols := []Volume{vol}
+	if vol.IsVMBlock() {
+		vols = []Volume{vol.NewVMBlockFilesystemVolume(), vol}
+	}
+
+	lvmActivation.Lock()
+	defer lvmActivation.Unlock()
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	for _, v := range vols {
+		volPath := d.lvmPath(d.config["lvm.vg_name"], v.volType, v.contentType, v.name)
+		volDevPath, err := d.lvmDevPath(volPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+
+		if volDevPath == "" {
+			continue
+		}
+
+		_, err = subprocess.RunCommand("lvchange", "--activate", activation, "--ignoreactivationskip", volPath)
+		if err != nil {
+			return fmt.Errorf("Failed to switch lock mode of LVM logical volume %q: %w", volPath, err)
+		}
+
+		reverter.Add(func() {
+			_, _ = subprocess.RunCommand("lvchange", "--activate", revertActivation, "--ignoreactivationskip", volPath)
+		})
+	}
+
+	reverter.Success()
+
+	return nil
+}
+
+// IsVolumeLocked checks whether a volume is locked by another cluster member.
+func (d *lvm) IsVolumeLocked(vol Volume) (bool, error) {
+	if !d.clustered {
+		return false, nil
+	}
+
+	vols := []Volume{vol}
+	if vol.IsVMBlock() {
+		vols = append(vols, vol.NewVMBlockFilesystemVolume())
+	}
+
+	lvmActivation.Lock()
+	defer lvmActivation.Unlock()
+
+	for _, v := range vols {
+		volPath := d.lvmPath(d.config["lvm.vg_name"], v.volType, v.contentType, v.name)
+
+		// A local shared activation doesn't tell whether another member also holds the volume.
+		_, err := subprocess.RunCommand("lvchange", "--activate", "ey", "--ignoreactivationskip", volPath)
+		if err != nil {
+			runError, ok := errors.AsType[subprocess.RunError](err)
+			if ok && strings.Contains(runError.StdErr().String(), "locked by other host") {
+				return true, nil
+			}
+
+			return false, fmt.Errorf("Failed to activate LVM logical volume %q: %w", volPath, err)
+		}
+
+		_, err = subprocess.TryRunCommand("lvchange", "--activate", "n", "--ignoreactivationskip", volPath)
+		if err != nil {
+			return false, fmt.Errorf("Failed to deactivate LVM logical volume %q: %w", volPath, err)
+		}
+	}
+
+	return false, nil
+}
+
 // MigrateVolume sends a volume for migration.
 func (d *lvm) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *migration.VolumeSourceArgs, op *operations.Operation) error {
 	if d.clustered && volSrcArgs.ClusterMove && !volSrcArgs.StorageMove {
-		// Ensure the volume allows shared access.
-		if vol.volType == VolumeTypeVM || vol.IsCustomBlock() {
-			lvmActivation.Lock()
-			defer lvmActivation.Unlock()
-
-			// Block volume.
-			volPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.Name())
-			volDevPath, err := d.lvmDevPath(volPath)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-
-			if volDevPath != "" {
-				_, err := subprocess.RunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volPath)
-				if err != nil {
-					return err
-				}
-			}
-
-			// Filesystem volume.
-			if vol.IsVMBlock() {
-				fsVol := vol.NewVMBlockFilesystemVolume()
-
-				volPath := d.lvmPath(d.config["lvm.vg_name"], fsVol.volType, fsVol.contentType, fsVol.Name())
-				volDevPath, err := d.lvmDevPath(volPath)
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-
-				if volDevPath != "" {
-					_, err := subprocess.RunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volPath)
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-
 		return nil // When performing a cluster member move don't do anything on the source member.
 	}
 
@@ -1125,24 +1553,88 @@ func (d *lvm) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *mig
 
 // BackupVolume copies a volume (and optionally its snapshots) to a specified target path.
 // This driver does not support optimized backups.
-func (d *lvm) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, _ bool, snapshots []string, op *operations.Operation) error {
-	return genericVFSBackupVolume(d, vol, writer, snapshots, op)
+func (d *lvm) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, _ bool, snapshots []string, op *operations.Operation) error {
+	return genericVFSBackupVolume(d, vol, writer, basePrefix, snapshots, op)
 }
 
 // CreateVolumeSnapshot creates a snapshot of a volume.
 func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) error {
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	parentName, _, _ := api.GetParentAndSnapshotName(snapVol.name)
 	parentVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, parentName, snapVol.config, snapVol.poolConfig)
 	snapPath := snapVol.MountPath()
 
+	if d.isRemote() && snapVol.ContentType() == ContentTypeBlock {
+		if util.IsTrue(snapVol.ExpandedConfig("security.shared")) {
+			return fmt.Errorf(`Snapshots of shared custom storage volumes aren't supported on "lvmcluster"`)
+		}
+
+		if snapVol.ExpandedConfig("block.type") != BlockVolumeTypeQcow2 {
+			return fmt.Errorf(`Snapshots of raw block volumes aren't supported on "lvmcluster"`)
+		}
+
+		parentVolPath := d.lvmPath(d.config["lvm.vg_name"], parentVol.volType, parentVol.contentType, parentName)
+		snapVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, snapVol.name)
+
+		releaseParent, err := d.acquireExclusive(parentVol)
+		if err != nil {
+			return err
+		}
+
+		defer releaseParent()
+
+		err = d.renameLogicalVolume(parentVolPath, snapVolPath)
+		if err != nil {
+			return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
+		}
+
+		reverter.Add(func() {
+			_, _ = d.acquireExclusive(snapVol)
+			_ = d.renameLogicalVolume(snapVolPath, parentVolPath)
+
+			// acquireExclusive is called on the parent volume to obtain a release function
+			// that switches the volume back to shared mode.
+			releaseParent, err := d.acquireExclusive(parentVol)
+			if err != nil {
+				return
+			}
+
+			releaseParent()
+		})
+
+		releaseSnap, err := d.acquireExclusive(snapVol)
+		if err != nil {
+			return err
+		}
+
+		defer releaseSnap()
+
+		err = d.createLogicalVolume(d.config["lvm.vg_name"], d.thinpoolName(), parentVol, d.usesThinpool())
+		if err != nil {
+			return fmt.Errorf("Error creating LVM logical volume: %w", err)
+		}
+
+		reverter.Add(func() {
+			releaseParent, err := d.acquireExclusive(parentVol)
+			if err != nil {
+				return
+			}
+
+			_ = d.removeLogicalVolume(parentVolPath)
+			releaseParent()
+		})
+
+		reverter.Success()
+		return nil
+	}
+
 	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
+	err := CreateParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
 	if err != nil {
 		return err
 	}
-
-	reverter := revert.New()
-	defer reverter.Fail()
 
 	// Create snapshot directory.
 	err = snapVol.EnsureMountPath(false)
@@ -1251,74 +1743,120 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 		mountVol := snapVol
 		mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(mountVol.ConfigBlockMountOptions(), ","))
 
-		// Regenerate filesystem UUID if needed. This is because some filesystems do not allow mounting
-		// multiple volumes that share the same UUID. As snapshotting a volume will copy its UUID we need
-		// to potentially regenerate the UUID of the snapshot now that we are trying to mount it.
-		// This is done at mount time rather than snapshot time for 2 reasons; firstly snapshots need to be
-		// as fast as possible, and on some filesystems regenerating the UUID is a slow process, secondly
-		// we do not want to modify a snapshot in case it is corrupted for some reason, so at mount time
-		// we take another snapshot of the snapshot, regenerate the temporary snapshot's UUID and then
-		// mount that.
-		regenerateFSUUID := renegerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
-		if regenerateFSUUID {
-			// Instantiate a new volume to be the temporary writable snapshot.
-			tmpVolName := fmt.Sprintf("%s%s", snapVol.name, tmpVolSuffix)
-			tmpVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, tmpVolName, snapVol.config, snapVol.poolConfig)
+		isQcow2 := snapVol.IsVMFilesystem() && snapVol.ExpandedConfig("block.type") == BlockVolumeTypeQcow2
+		if isQcow2 {
+			parentName, _, _ := api.GetParentAndSnapshotName(snapVol.name)
+			mountVol = NewVolume(d, d.name, snapVol.volType, snapVol.contentType, parentName, snapVol.config, snapVol.poolConfig)
 
-			// Create writable snapshot from source snapshot named with a tmpVolSuffix suffix.
-			_, err = d.createLogicalVolumeSnapshot(d.config["lvm.vg_name"], snapVol, tmpVol, false, d.usesThinpool())
+			// Activate volume if needed.
+			_, err = d.activateVolume(mountVol)
 			if err != nil {
-				return fmt.Errorf("Error creating temporary LVM logical volume snapshot: %w", err)
+				return err
 			}
 
-			reverter.Add(func() {
-				_ = d.removeLogicalVolume(d.lvmPath(d.config["lvm.vg_name"], tmpVol.volType, tmpVol.contentType, tmpVol.name))
-			})
+			// Get volume path.
+			volPath := d.lvmPath(d.config["lvm.vg_name"], mountVol.volType, mountVol.contentType, mountVol.name)
 
-			// We are going to mount the temporary volume instead.
-			mountVol = tmpVol
-		}
+			volDevPath, err := d.lvmDevPath(volPath)
+			if err != nil {
+				return err
+			}
 
-		// Activate volume if needed.
-		_, err = d.activateVolume(mountVol)
-		if err != nil {
-			return err
-		}
+			// Finally attempt to mount the volume that needs mounting.
+			err = TryMount(volDevPath, mountPath, mountVol.ConfigBlockFilesystem(), mountFlags|unix.MS_RDONLY, mountOptions)
+			if err != nil {
+				// If the config subvolume is somehow missing, create an empty one.
+				_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
+				subvolName := fmt.Sprintf("%s-%s", Qcow2ConfigVolumeBase, snapName)
 
-		// Get volume path.
-		volPath := d.lvmPath(d.config["lvm.vg_name"], mountVol.volType, mountVol.contentType, mountVol.name)
-
-		volDevPath, err := d.lvmDevPath(volPath)
-		if err != nil {
-			return err
-		}
-
-		if regenerateFSUUID {
-			tmpVolFsType := mountVol.ConfigBlockFilesystem()
-
-			// When mounting XFS filesystems temporarily we can use the nouuid option rather than fully
-			// regenerating the filesystem UUID.
-			if tmpVolFsType == "xfs" {
-				idx := strings.Index(mountOptions, "nouuid")
-				if idx < 0 {
-					mountOptions += ",nouuid"
+				created, createErr := d.qcow2CreateMissingConfigSubvolume(volDevPath, subvolName)
+				if createErr != nil {
+					return fmt.Errorf("Failed to create missing config subvolume for LVM snapshot volume: %w", createErr)
 				}
-			} else {
-				d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volPath, "fs": tmpVolFsType})
-				err = regenerateFilesystemUUID(mountVol.ConfigBlockFilesystem(), volDevPath)
+
+				if !created {
+					return fmt.Errorf("Failed to mount LVM snapshot volume: %w", err)
+				}
+
+				d.logger.Warn("Created missing config subvolume for snapshot", logger.Ctx{"volName": snapVol.name, "subvol": subvolName})
+
+				err = TryMount(volDevPath, mountPath, mountVol.ConfigBlockFilesystem(), mountFlags|unix.MS_RDONLY, mountOptions)
 				if err != nil {
-					return err
+					return fmt.Errorf("Failed to mount LVM snapshot volume: %w", err)
 				}
 			}
-		}
 
-		// Finally attempt to mount the volume that needs mounting.
-		err = TryMount(volDevPath, mountPath, mountVol.ConfigBlockFilesystem(), mountFlags|unix.MS_RDONLY, mountOptions)
-		if err != nil {
-			return fmt.Errorf("Failed to mount LVM snapshot volume: %w", err)
-		}
+			d.logger.Debug("Mounted logical volume snapshot", logger.Ctx{"dev": volPath, "path": mountPath, "options": mountOptions})
+		} else {
+			// Regenerate filesystem UUID if needed. This is because some filesystems do not allow mounting
+			// multiple volumes that share the same UUID. As snapshotting a volume will copy its UUID we need
+			// to potentially regenerate the UUID of the snapshot now that we are trying to mount it.
+			// This is done at mount time rather than snapshot time for 2 reasons; firstly snapshots need to be
+			// as fast as possible, and on some filesystems regenerating the UUID is a slow process, secondly
+			// we do not want to modify a snapshot in case it is corrupted for some reason, so at mount time
+			// we take another snapshot of the snapshot, regenerate the temporary snapshot's UUID and then
+			// mount that.
+			regenerateFSUUID := renegerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
+			if regenerateFSUUID {
+				// Instantiate a new volume to be the temporary writable snapshot.
+				tmpVolName := fmt.Sprintf("%s%s", snapVol.name, tmpVolSuffix)
+				tmpVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, tmpVolName, snapVol.config, snapVol.poolConfig)
 
-		d.logger.Debug("Mounted logical volume snapshot", logger.Ctx{"dev": volPath, "path": mountPath, "options": mountOptions})
+				// Create writable snapshot from source snapshot named with a tmpVolSuffix suffix.
+				_, err = d.createLogicalVolumeSnapshot(d.config["lvm.vg_name"], snapVol, tmpVol, false, d.usesThinpool())
+				if err != nil {
+					return fmt.Errorf("Error creating temporary LVM logical volume snapshot: %w", err)
+				}
+
+				reverter.Add(func() {
+					_ = d.removeLogicalVolume(d.lvmPath(d.config["lvm.vg_name"], tmpVol.volType, tmpVol.contentType, tmpVol.name))
+				})
+
+				// We are going to mount the temporary volume instead.
+				mountVol = tmpVol
+			}
+
+			// Activate volume if needed.
+			_, err = d.activateVolume(mountVol)
+			if err != nil {
+				return err
+			}
+
+			// Get volume path.
+			volPath := d.lvmPath(d.config["lvm.vg_name"], mountVol.volType, mountVol.contentType, mountVol.name)
+
+			volDevPath, err := d.lvmDevPath(volPath)
+			if err != nil {
+				return err
+			}
+
+			if regenerateFSUUID {
+				tmpVolFsType := mountVol.ConfigBlockFilesystem()
+
+				// When mounting XFS filesystems temporarily we can use the nouuid option rather than fully
+				// regenerating the filesystem UUID.
+				if tmpVolFsType == "xfs" {
+					idx := strings.Index(mountOptions, "nouuid")
+					if idx < 0 {
+						mountOptions += ",nouuid"
+					}
+				} else {
+					d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volPath, "fs": tmpVolFsType})
+					err = regenerateFilesystemUUID(mountVol.ConfigBlockFilesystem(), volDevPath)
+					if err != nil {
+						return err
+					}
+				}
+			}
+
+			// Finally attempt to mount the volume that needs mounting.
+			err = TryMount(volDevPath, mountPath, mountVol.ConfigBlockFilesystem(), mountFlags|unix.MS_RDONLY, mountOptions)
+			if err != nil {
+				return fmt.Errorf("Failed to mount LVM snapshot volume: %w", err)
+			}
+
+			d.logger.Debug("Mounted logical volume snapshot", logger.Ctx{"dev": volPath, "path": mountPath, "options": mountOptions})
+		}
 	} else if snapVol.contentType == ContentTypeBlock {
 		// Activate volume if needed.
 		_, err = d.activateVolume(snapVol)
@@ -1339,6 +1877,51 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 	snapVol.MountRefCountIncrement() // From here on it is up to caller to call UnmountVolumeSnapshot() when done.
 	reverter.Success()
 	return nil
+}
+
+// qcow2CreateMissingConfigSubvolume creates an empty subvolume in the btrfs config filesystem if it's missing.
+// It returns true if the subvolume was created.
+func (d *lvm) qcow2CreateMissingConfigSubvolume(devPath string, subvolName string) (bool, error) {
+	tmpMountPath, err := os.MkdirTemp("", "incus_config_")
+	if err != nil {
+		return false, err
+	}
+
+	err = TryMount(devPath, tmpMountPath, "btrfs", 0, "")
+	if err != nil {
+		_ = os.Remove(tmpMountPath)
+		return false, err
+	}
+
+	// Only remove the directory once unmounted as it otherwise holds the config filesystem.
+	defer func() {
+		err := TryUnmount(tmpMountPath, 0)
+		if err != nil {
+			d.logger.Warn("Failed unmounting temporary config filesystem mount", logger.Ctx{"path": tmpMountPath, "err": err})
+			return
+		}
+
+		_ = os.Remove(tmpMountPath)
+	}()
+
+	path := filepath.Join(tmpMountPath, subvolName)
+
+	// Nothing to do if the subvolume already exists.
+	if util.PathExists(path) {
+		return false, nil
+	}
+
+	_, err = subprocess.RunCommand("btrfs", "subvolume", "create", path)
+	if err != nil {
+		return false, err
+	}
+
+	_, err = subprocess.RunCommand("btrfs", "filesystem", "sync", tmpMountPath)
+	if err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // UnmountVolumeSnapshot removes the read-only mount placed on top of a snapshot.
@@ -1433,7 +2016,7 @@ func (d *lvm) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string, e
 	// property of an LVM snapshot can be removed/changed when restoring snapshots, such that they are no
 	// marked as origin of the parent volume. Instead we use prefix matching on the volume names to find the
 	// snapshot volumes.
-	cmd := exec.Command("lvs", "--noheadings", "-o", "lv_name", d.config["lvm.vg_name"])
+	cmd := exec.Command("lvs", "-qq", "--noheadings", "-o", "lv_name", d.config["lvm.vg_name"])
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -1488,66 +2071,96 @@ func (d *lvm) RestoreVolume(vol Volume, snapshotName string, op *operations.Oper
 	// 1. Rename the original volume to a temporary name (so we can revert later if needed).
 	// 2. Create a writable snapshot with the original name from the snapshot being restored.
 	// 3. Delete the renamed original volume.
+	// For VMs both the block and filesystem volumes go through steps 1 and 2 before any original is deleted.
 	if d.usesThinpool() {
-		_, err = d.UnmountVolume(vol, false, op)
-		if err != nil {
-			return fmt.Errorf("Error unmounting LVM logical volume: %w", err)
+		vols := []Volume{vol}
+		if vol.IsVMBlock() {
+			vols = append(vols, vol.NewVMBlockFilesystemVolume())
 		}
 
-		originalVolPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
-		tmpVolName := fmt.Sprintf("%s%s", vol.name, tmpVolSuffix)
-		tmpVolPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, tmpVolName)
-
-		// Rename original logical volume to temporary new name so we can revert if needed.
-		err = d.renameLogicalVolume(originalVolPath, tmpVolPath)
-		if err != nil {
-			return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
-		}
-
-		reverter.Add(func() {
-			// Rename the original volume back to the original name.
-			_ = d.renameLogicalVolume(tmpVolPath, originalVolPath)
-		})
-
-		// Create writable snapshot from source snapshot named as target volume.
-		_, err = d.createLogicalVolumeSnapshot(d.config["lvm.vg_name"], snapVol, vol, false, true)
-		if err != nil {
-			return fmt.Errorf("Error restoring LVM logical volume snapshot: %w", err)
-		}
-
-		volPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
-
-		reverter.Add(func() {
-			_ = d.removeLogicalVolume(volPath)
-		})
-
-		// If the volume's filesystem needs to have its UUID regenerated to allow mount then do so now.
-		if vol.contentType == ContentTypeFS && renegerateFilesystemUUIDNeeded(vol.ConfigBlockFilesystem()) {
-			_, err = d.activateVolume(vol)
+		// Check that every snapshot volume exists before touching the original volumes.
+		for _, v := range vols {
+			snapVolPath := d.lvmPath(d.config["lvm.vg_name"], v.volType, v.contentType, snapVol.name)
+			exists, err := d.logicalVolumeExists(snapVolPath)
 			if err != nil {
 				return err
 			}
 
-			d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volPath, "fs": vol.ConfigBlockFilesystem()})
+			if !exists {
+				return fmt.Errorf("Snapshot LVM logical volume %q not found", snapVolPath)
+			}
+		}
 
-			volDevPath, err := d.lvmDevPath(volPath)
+		tmpVolPaths := []string{}
+		for _, v := range vols {
+			_, err = d.UnmountVolume(v, false, op)
+			if err != nil {
+				return fmt.Errorf("Error unmounting LVM logical volume: %w", err)
+			}
+
+			originalVolPath := d.lvmPath(d.config["lvm.vg_name"], v.volType, v.contentType, v.name)
+			tmpVolPath := d.lvmPath(d.config["lvm.vg_name"], v.volType, v.contentType, fmt.Sprintf("%s%s", v.name, tmpVolSuffix))
+
+			// Rename original logical volume to temporary new name so we can revert if needed.
+			err = d.renameLogicalVolume(originalVolPath, tmpVolPath)
+			if err != nil {
+				return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
+			}
+
+			reverter.Add(func() {
+				// Rename the original volume back to the original name.
+				_ = d.renameLogicalVolume(tmpVolPath, originalVolPath)
+			})
+
+			tmpVolPaths = append(tmpVolPaths, tmpVolPath)
+
+			// Create writable snapshot from source snapshot named as target volume.
+			vSnapVol, err := v.NewSnapshot(snapshotName)
 			if err != nil {
 				return err
 			}
 
-			err = regenerateFilesystemUUID(vol.ConfigBlockFilesystem(), volDevPath)
+			_, err = d.createLogicalVolumeSnapshot(d.config["lvm.vg_name"], vSnapVol, v, false, true)
 			if err != nil {
-				return err
+				return fmt.Errorf("Error restoring LVM logical volume snapshot: %w", err)
+			}
+
+			reverter.Add(func() {
+				_ = d.removeLogicalVolume(originalVolPath)
+			})
+
+			// If the volume's filesystem needs to have its UUID regenerated to allow mount then do so now.
+			if v.contentType == ContentTypeFS && renegerateFilesystemUUIDNeeded(v.ConfigBlockFilesystem()) {
+				_, err = d.activateVolume(v)
+				if err != nil {
+					return err
+				}
+
+				d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": originalVolPath, "fs": v.ConfigBlockFilesystem()})
+
+				volDevPath, err := d.lvmDevPath(originalVolPath)
+				if err != nil {
+					return err
+				}
+
+				err = regenerateFilesystemUUID(v.ConfigBlockFilesystem(), volDevPath)
+				if err != nil {
+					return err
+				}
 			}
 		}
 
-		// Finally remove the original logical volume. Should always be the last step to allow revert.
-		err = d.removeLogicalVolume(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, tmpVolName))
-		if err != nil {
-			return fmt.Errorf("Error removing original LVM logical volume: %w", err)
-		}
-
+		// The restore is complete, a leftover temporary volume is preferable to reverting from here.
 		reverter.Success()
+
+		// Finally remove the original logical volumes.
+		for _, tmpVolPath := range tmpVolPaths {
+			err = d.removeLogicalVolume(tmpVolPath)
+			if err != nil {
+				return fmt.Errorf("Error removing original LVM logical volume: %w", err)
+			}
+		}
+
 		return nil
 	}
 
@@ -1575,17 +2188,33 @@ func (d *lvm) RestoreVolume(vol Volume, snapshotName string, op *operations.Oper
 	// as newer snapshots are taken at using the "100%ORIGIN" size). Confusing isn't it.
 	if snapVol.IsVMBlock() || snapVol.contentType == ContentTypeFS {
 		snapLVPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, ContentTypeFS, snapVol.name)
-		_, err = subprocess.TryRunCommand("lvresize", "-l", "+100%ORIGIN", "-f", snapLVPath)
+		needsGrow, err := d.snapshotNeedsCoWGrow(snapLVPath)
 		if err != nil {
 			return err
+		}
+
+		// Only resize when needed as newer LVM fails to grow snapshots already at full CoW capacity.
+		if needsGrow {
+			_, err = lvmTryRunCommand("lvresize", "-l", "+100%ORIGIN", "-f", snapLVPath)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
 	if snapVol.IsVMBlock() || (snapVol.contentType == ContentTypeBlock && snapVol.volType == VolumeTypeCustom) {
 		snapLVPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, ContentTypeBlock, snapVol.name)
-		_, err = subprocess.TryRunCommand("lvresize", "-l", "+100%ORIGIN", "-f", snapLVPath)
+		needsGrow, err := d.snapshotNeedsCoWGrow(snapLVPath)
 		if err != nil {
 			return err
+		}
+
+		// Only resize when needed as newer LVM fails to grow snapshots already at full CoW capacity.
+		if needsGrow {
+			_, err = lvmTryRunCommand("lvresize", "-l", "+100%ORIGIN", "-f", snapLVPath)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1614,7 +2243,8 @@ func (d *lvm) RestoreVolume(vol Volume, snapshotName string, op *operations.Oper
 				}
 
 				d.Logger().Debug("Copying block volume", logger.Ctx{"srcDevPath": srcDevPath, "targetPath": targetDevPath})
-				err = copyDevice(srcDevPath, targetDevPath)
+				// The target holds data, so zeroes must be written too.
+				err = copyDevice(srcDevPath, targetDevPath, false)
 				if err != nil {
 					return err
 				}
@@ -1650,17 +2280,117 @@ func (d *lvm) RenameVolumeSnapshot(snapVol Volume, newSnapshotName string, op *o
 	parentName, _, _ := api.GetParentAndSnapshotName(snapVol.name)
 	newSnapVolName := GetSnapshotVolumeName(parentName, newSnapshotName)
 	newVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, newSnapVolName)
-	err := d.renameLogicalVolume(volPath, newVolPath)
+
+	wasActive, err := d.lvActive(snapVol)
+	if err != nil {
+		return err
+	}
+
+	_, err = d.acquireExclusive(snapVol)
+	if err != nil {
+		return err
+	}
+
+	// The lock is released under whichever name the volume ends up with.
+	lockedVol := snapVol
+	defer func() { d.restoreActivation(lockedVol, wasActive) }()
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	err = d.renameLogicalVolume(volPath, newVolPath)
 	if err != nil {
 		return fmt.Errorf("Error renaming LVM logical volume: %w", err)
 	}
 
+	lockedVol = NewVolume(d, d.name, snapVol.volType, snapVol.contentType, newSnapVolName, snapVol.config, snapVol.poolConfig)
+	reverter.Add(func() {
+		_ = d.renameLogicalVolume(newVolPath, volPath)
+		lockedVol = snapVol
+	})
+
 	oldPath := snapVol.MountPath()
 	newPath := GetVolumeMountPath(d.name, snapVol.volType, newSnapVolName)
-	err = os.Rename(oldPath, newPath)
-	if err != nil {
-		return fmt.Errorf("Error renaming snapshot mount path from %q to %q: %w", oldPath, newPath, err)
+
+	if util.PathExists(oldPath) {
+		err = os.Rename(oldPath, newPath)
+		if err != nil {
+			return fmt.Errorf("Error renaming snapshot mount path from %q to %q: %w", oldPath, newPath, err)
+		}
+
+		reverter.Add(func() { _ = os.Rename(newPath, oldPath) })
 	}
 
+	// For VMs, also rename the snapshot filesystem volume (qcow2 snapshots have none, their config is a subvolume of the parent's).
+	if snapVol.IsVMBlock() {
+		fsVol := snapVol.NewVMBlockFilesystemVolume()
+		fsVolExists, err := d.logicalVolumeExists(d.lvmPath(d.config["lvm.vg_name"], fsVol.volType, fsVol.contentType, fsVol.name))
+		if err != nil {
+			return err
+		}
+
+		if fsVolExists {
+			err = d.RenameVolumeSnapshot(fsVol, newSnapshotName, op)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	reverter.Success()
 	return nil
+}
+
+// GetQcow2BackingFilePath generates the backing file path for the specified volume.
+func (d *lvm) GetQcow2BackingFilePath(vol Volume) (string, error) {
+	pathName := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
+	return filepath.Join("/dev", pathName), nil
+}
+
+// Qcow2DeletionCleanup performs post block-commit cleanup of qcow2 snapshot artifacts.
+func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
+	childVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, childName)
+	snapVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, snapVol.name)
+	childVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, childName, snapVol.config, snapVol.poolConfig)
+
+	// Activate volume if needed.
+	activated, err := d.activateVolume(childVol)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		// Deactivate volume if was not active before operation.
+		if activated {
+			_, _ = d.deactivateVolume(childVol)
+		}
+	}()
+
+	_, err = d.acquireExclusive(snapVol)
+	if err != nil {
+		return err
+	}
+
+	_ = d.removeLogicalVolume(childVolPath)
+
+	err = d.renameLogicalVolume(snapVolPath, childVolPath)
+	if err != nil {
+		return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
+	}
+
+	releaseParent, err := d.acquireExclusive(childVol)
+	if err != nil {
+		return err
+	}
+
+	releaseParent()
+
+	return nil
+}
+
+// IsImageCloneSourceReady checks if the image clone source is ready if clustered LVM is used.
+func (d *lvm) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	// TODO: Further implementation required
+	// This will only be hit, if using clustered lvm
+	return true, nil
 }

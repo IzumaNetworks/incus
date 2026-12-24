@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/osarch"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
 // Products represents the base of download.json.
@@ -54,6 +54,7 @@ type ProductVersionItem struct {
 	CombinedSha256RootXz      string `json:"combined_rootxz_sha256,omitempty"`
 	CombinedSha256            string `json:"combined_sha256,omitempty"`
 	CombinedSha256SquashFs    string `json:"combined_squashfs_sha256,omitempty"`
+	CombinedType              string `json:"combined_type,omitempty"`
 	FileType                  string `json:"ftype"`
 	HashMd5                   string `json:"md5,omitempty"`
 	Path                      string `json:"path"`
@@ -152,6 +153,10 @@ func (s *Products) ToAPI() ([]api.Image, map[string][][]string) {
 
 				// Generate the actual image entry
 				description := fmt.Sprintf("%s %s %s", product.OperatingSystem, product.ReleaseTitle, product.Architecture)
+				if product.Variant != "" && product.Variant != "default" {
+					description = fmt.Sprintf("%s (%s)", description, product.Variant)
+				}
+
 				if version.Label != "" {
 					description = fmt.Sprintf("%s (%s)", description, version.Label)
 				}
@@ -193,6 +198,9 @@ func (s *Products) ToAPI() ([]api.Image, map[string][][]string) {
 					}
 				} else {
 					image.Properties["type"] = "tar.gz"
+					if meta.CombinedType == "virtual-machine" {
+						image.Type = "virtual-machine"
+					}
 				}
 
 				// Clear unset properties
@@ -205,7 +213,7 @@ func (s *Products) ToAPI() ([]api.Image, map[string][][]string) {
 				// Add the provided aliases
 				if product.Aliases != "" {
 					image.Aliases = []api.ImageAlias{}
-					for _, entry := range strings.Split(product.Aliases, ",") {
+					for entry := range strings.SplitSeq(product.Aliases, ",") {
 						image.Aliases = append(image.Aliases, api.ImageAlias{Name: entry})
 					}
 				}

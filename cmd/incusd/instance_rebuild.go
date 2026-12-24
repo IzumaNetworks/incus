@@ -6,20 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 
-	"github.com/gorilla/mux"
-
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/operationtype"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
 )
 
 // swagger:operation POST /1.0/instances/{name}/rebuild instances instance_rebuild_post
@@ -33,11 +31,16 @@ import (
 //	produces:
 //	  - application/json
 //	parameters:
+//	  - in: path
+//	    name: name
+//	    description: Instance name
+//	    type: string
+//	    required: true
 //	  - in: query
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: body
 //	    name: instance
 //	    description: InstanceRebuild request
@@ -45,8 +48,6 @@ import (
 //	    schema:
 //	      $ref: "#/definitions/InstanceRebuildPost"
 //	responses:
-//	  "200":
-//	    $ref: "#/responses/EmptySyncResponse"
 //	  "202":
 //	    $ref: "#/responses/Operation"
 //	  "400":
@@ -55,6 +56,8 @@ import (
 //	    $ref: "#/responses/Forbidden"
 //	  "404":
 //	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
@@ -62,7 +65,7 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 
 	targetProjectName := request.ProjectParam(r)
 
-	name, err := url.PathUnescape(mux.Vars(r)["name"])
+	name, err := pathVar(r, "name")
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -95,6 +98,10 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), targetProjectName)
 		if err != nil {
+			if api.StatusErrorCheck(err) {
+				return err
+			}
+
 			return fmt.Errorf("Failed loading project: %w", err)
 		}
 
@@ -105,6 +112,10 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 
 		dbInst, err := dbCluster.GetInstance(ctx, tx.Tx(), targetProject.Name, name)
 		if err != nil {
+			if api.StatusErrorCheck(err) {
+				return err
+			}
+
 			return fmt.Errorf("Failed loading instance: %w", err)
 		}
 
@@ -121,6 +132,14 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// A local image may only be used by a caller allowed to view it.
+	if sourceImage != nil && req.Source.Server == "" {
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectImage(targetProject.Name, sourceImage.Fingerprint), auth.EntitlementCanView)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	inst, err = instance.LoadByProjectAndName(s, targetProject.Name, name)
 	if err != nil {
 		return response.SmartError(err)
@@ -131,22 +150,40 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	run := func(op *operations.Operation) error {
-		if req.Source.Type == "none" {
-			return instanceRebuildFromEmpty(inst, op)
-		}
-
-		if req.Source.Server != "" {
+		if req.Source.Type != "none" && req.Source.Server != "" {
 			sourceImage, err = ensureDownloadedImageFitWithinBudget(context.TODO(), s, r, op, *targetProject, sourceImageRef, req.Source, inst.Type().String())
 			if err != nil {
 				return err
 			}
 		}
 
+		// Prevent concurrent operations on the instance while its root volume is replaced.
+		instOp, err := inst.LockExclusive()
+		if err != nil {
+			return fmt.Errorf("Failed getting exclusive access to instance: %w", err)
+		}
+
+		defer instOp.Done(nil)
+
+		// Reload the instance as it may have changed since the request was received.
+		inst, err = instance.LoadByProjectAndName(s, targetProject.Name, name)
+		if err != nil {
+			return err
+		}
+
+		if inst.IsRunning() {
+			return errors.New("Instance must be stopped to be rebuilt")
+		}
+
+		if req.Source.Type == "none" {
+			return instanceRebuildFromEmpty(inst, op)
+		}
+
 		if sourceImage == nil {
 			return errors.New("Image not provided for instance rebuild")
 		}
 
-		return instanceRebuildFromImage(context.TODO(), s, r, inst, sourceImage, op)
+		return instanceRebuildFromImage(context.TODO(), s, r, inst, sourceImage, instOp, op)
 	}
 
 	resources := map[string][]api.URL{}

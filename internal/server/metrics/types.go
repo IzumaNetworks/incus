@@ -17,8 +17,10 @@ type MetricSet struct {
 type MetricType int
 
 const (
+	// BootTimeSeconds represents Unix time when the instance booted.
+	BootTimeSeconds MetricType = iota
 	// CPUSecondsTotal represents the total CPU seconds used.
-	CPUSecondsTotal MetricType = iota
+	CPUSecondsTotal
 	// CPUs represents the total number of effective CPUs.
 	CPUs
 	// DiskReadBytesTotal represents the read bytes for a disk.
@@ -93,13 +95,25 @@ const (
 	NetworkTransmitPacketsTotal
 	// ProcsTotal represents the number of running processes.
 	ProcsTotal
+	// TimeSeconds represents current Unix time on the instance.
+	TimeSeconds
 	// OperationsTotal represents the number of running operations.
 	OperationsTotal
 	// WarningsTotal represents the number of active warnings.
 	WarningsTotal
 	// UptimeSeconds represents the daemon uptime in seconds.
 	UptimeSeconds
-	// GoGoroutines represents the number of goroutines that currently exist..
+	// ProjectResourcesTotal represents the current resource count in a project.
+	ProjectResourcesTotal
+	// ProjectLimit represents the current project resource limit.
+	ProjectLimit
+	// ProjectUsage represents the current project resource usage.
+	ProjectUsage
+	// StoragePoolUsedBytes represents the used space in bytes on a storage pool.
+	StoragePoolUsedBytes
+	// StoragePoolSizeBytes represents the total space in bytes on a storage pool.
+	StoragePoolSizeBytes
+	// GoGoroutines represents the number of goroutines that currently exist.
 	GoGoroutines
 	// GoAllocBytes represents the number of bytes allocated and still in use.
 	GoAllocBytes
@@ -145,10 +159,23 @@ const (
 	GoOtherSysBytes
 	// GoNextGCBytes represents the number of heap bytes when next garbage collection will take place.
 	GoNextGCBytes
+	// ClusterMemberInfo represents static information about a cluster member.
+	ClusterMemberInfo
+	// ClusterMemberStatus represents the status of a cluster member.
+	ClusterMemberStatus
+	// ClusterMemberRole represents the roles of a cluster member.
+	ClusterMemberRole
+	// ClusterMemberGroup represents the groups of a cluster member.
+	ClusterMemberGroup
 )
 
 // MetricNames associates a metric type to its name.
 var MetricNames = map[MetricType]string{
+	BootTimeSeconds:             "incus_boot_time_seconds",
+	ClusterMemberGroup:          "incus_cluster_member_group",
+	ClusterMemberInfo:           "incus_cluster_member",
+	ClusterMemberRole:           "incus_cluster_member_role",
+	ClusterMemberStatus:         "incus_cluster_member_status",
 	CPUSecondsTotal:             "incus_cpu_seconds_total",
 	CPUs:                        "incus_cpu_effective_total",
 	DiskReadBytesTotal:          "incus_disk_read_bytes_total",
@@ -211,12 +238,23 @@ var MetricNames = map[MetricType]string{
 	NetworkTransmitPacketsTotal: "incus_network_transmit_packets_total",
 	OperationsTotal:             "incus_operations_total",
 	ProcsTotal:                  "incus_procs_total",
+	ProjectLimit:                "incus_project_limit",
+	ProjectResourcesTotal:       "incus_project_resources_total",
+	ProjectUsage:                "incus_project_usage",
+	StoragePoolUsedBytes:        "incus_storage_pool_used_bytes",
+	StoragePoolSizeBytes:        "incus_storage_pool_size_bytes",
+	TimeSeconds:                 "incus_time_seconds",
 	UptimeSeconds:               "incus_uptime_seconds",
 	WarningsTotal:               "incus_warnings_total",
 }
 
 // MetricHeaders represents the metric headers which contain help messages as specified by OpenMetrics.
 var MetricHeaders = map[MetricType]string{
+	BootTimeSeconds:             "# HELP incus_boot_time_seconds The unix epoch at the time of the instance start.",
+	ClusterMemberGroup:          "# HELP incus_cluster_member_group Whether a cluster member belongs to a given group.",
+	ClusterMemberInfo:           "# HELP incus_cluster_member Information about a cluster member.",
+	ClusterMemberRole:           "# HELP incus_cluster_member_role Whether a cluster member holds a given role.",
+	ClusterMemberStatus:         "# HELP incus_cluster_member_status Whether a cluster member is in a given status.",
 	CPUSecondsTotal:             "# HELP incus_cpu_seconds_total The total number of CPU time used in seconds.",
 	CPUs:                        "# HELP incus_cpu_effective_total The total number of effective CPUs.",
 	DiskReadBytesTotal:          "# HELP incus_disk_read_bytes_total The total number of bytes read.",
@@ -279,6 +317,12 @@ var MetricHeaders = map[MetricType]string{
 	NetworkTransmitPacketsTotal: "# HELP incus_network_transmit_packets_total The amount of transmitted packets on a given interface.",
 	OperationsTotal:             "# HELP incus_operations_total The number of running operations",
 	ProcsTotal:                  "# HELP incus_procs_total The number of running processes.",
+	ProjectLimit:                "# HELP incus_project_limit Current project resource limit.",
+	ProjectResourcesTotal:       "# HELP incus_project_resources_total Current resource count in a project.",
+	ProjectUsage:                "# HELP incus_project_usage Current project resource usage.",
+	StoragePoolUsedBytes:        "# HELP incus_storage_pool_used_bytes The used space in bytes on a storage pool.",
+	StoragePoolSizeBytes:        "# HELP incus_storage_pool_size_bytes The total space in bytes on a storage pool.",
+	TimeSeconds:                 "# HELP incus_time_seconds The current unix epoch.",
 	UptimeSeconds:               "# HELP incus_uptime_seconds The daemon uptime in seconds.",
 	WarningsTotal:               "# HELP incus_warnings_total The number of active warnings.",
 }

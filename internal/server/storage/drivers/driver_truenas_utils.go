@@ -12,16 +12,15 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 const (
 	tnToolName            = "truenas_incus_ctl"
-	tnMinVersion          = "0.7.2" // deactivate --wait with sync functionality
 	tnDefaultVolblockSize = 16 * 1024
 )
 
@@ -177,9 +176,9 @@ func (d *truenas) objectsExist(objects []string, optType string) (map[string]boo
 	// unlike zfs, `list` will return nfs and other objects for all.
 	switch optType {
 	case "":
-		t = "fs,vol,snap"
+		t = "filesystem,volume,snapshot"
 	case "dataset":
-		t = "fs,vol"
+		t = "filesystem,volume"
 	default:
 		t = optType
 	}
@@ -197,8 +196,8 @@ func (d *truenas) objectsExist(objects []string, optType string) (map[string]boo
 		existsMap[str] = false
 	}
 
-	lines := strings.Split(out, "\n")
-	for _, l := range lines {
+	lines := strings.SplitSeq(out, "\n")
+	for l := range lines {
 		if l == "" || l == "-" {
 			continue
 		}
@@ -218,8 +217,8 @@ func (d *truenas) initialDatasets() []string {
 
 	// Iterate over the listed supported volume types.
 	for _, volType := range d.Info().VolumeTypes {
-		entries = append(entries, BaseDirectories[volType][0])
-		entries = append(entries, filepath.Join("deleted", BaseDirectories[volType][0]))
+		entries = append(entries, BaseDirectories[volType].Paths[0])
+		entries = append(entries, filepath.Join("deleted", BaseDirectories[volType].Paths[0]))
 	}
 
 	return entries
@@ -237,7 +236,7 @@ func (d *truenas) getDatasets(dataset string, types string) ([]string, error) {
 	}
 
 	children := []string{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == dataset || line == "" {
 			continue
@@ -456,9 +455,20 @@ func (d *truenas) locateOrActivateIscsiDataset(dataset string) (bool, string, er
 	reverter := revert.New()
 	defer reverter.Fail()
 
-	statusPath, err := d.runIscsiCmd("locate", "--create", "--parsable", dataset) // --create implies activate
-	if err != nil {
-		return false, "", err
+	var statusPath string
+	for range 5 {
+		var err error
+
+		statusPath, err = d.runIscsiCmd("locate", "--create", "--parsable", dataset) // --create implies activate
+		if err != nil {
+			return false, "", err
+		}
+
+		if statusPath != "" {
+			break
+		}
+
+		time.Sleep(time.Second)
 	}
 
 	reverter.Add(func() { _ = d.deactivateIscsiDataset(dataset) })
@@ -540,6 +550,16 @@ func (d *truenas) deactivateIscsiDataset(dataset string) error {
 	return nil
 }
 
+// refreshIscsiBus refreshes the iscsi bus.
+func (d *truenas) refreshIscsiBus() error {
+	_, err := d.runTool("share", "iscsi", "refresh")
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (d *truenas) deleteSnapshot(snapshot string, recursive bool, options ...string) error {
 	if strings.Count(snapshot, "@") != 1 {
 		return fmt.Errorf("invalid snapshot name: %s", snapshot)
@@ -600,9 +620,14 @@ func (d *truenas) deleteDataset(dataset string, recursive bool, options ...strin
 }
 
 func (d *truenas) getDatasetProperty(dataset string, key string) (string, error) {
-	output, err := d.runTool(d.getDatasetOrSnapshot(dataset), "list", "--no-headers", "--parsable", "-o", key, dataset)
-	if err != nil {
-		return "", err
+	output, ok := d.getCachedProperty(dataset, key)
+	if !ok {
+		var err error
+
+		output, err = d.runTool(d.getDatasetOrSnapshot(dataset), "list", "--no-headers", "--parsable", "-o", key, dataset)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	return strings.TrimSpace(output), nil
@@ -812,7 +837,7 @@ func (d *truenas) getClones(dataset string) ([]string, error) {
 	}
 
 	clones := []string{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == dataset || line == "" || line == "-" {
 			continue

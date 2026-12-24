@@ -7,13 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/fsmonitor/drivers"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/fsmonitor/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // unixIsOurDeviceType checks that device file type matches what we are expecting in the config.
@@ -40,7 +40,7 @@ func (d *unixCommon) isRequired() bool {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
+func (d *unixCommon) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container) {
 		return ErrUnsupportedDevType
 	}
@@ -54,6 +54,11 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		"source": func(value string) error {
 			if value == "" {
 				return nil
+			}
+
+			err := validateInstancePath(value)
+			if err != nil {
+				return err
 			}
 
 			if strings.HasPrefix(value, d.state.DevMonitor.PrefixPath()) {
@@ -100,7 +105,7 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		// ---
 		//  type: string
 		//  shortdesc: Path inside the instance (one of `source` and `path` must be set)
-		"path": validate.IsAny,
+		"path": validateInstancePath,
 
 		// gendoc:generate(entity=devices, group=unix-char-block, key=required)
 		//
@@ -109,6 +114,20 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 		//  default: true
 		//  shortdesc: Whether this device is required to start the instance
 		"required": validate.Optional(validate.IsBool),
+
+		// gendoc:generate(entity=devices, group=unix-char-block, key=limits.read)
+		//
+		// ---
+		//  type: string
+		//  shortdesc: I/O limit in byte/s and/or IOPS (comma separated) for read operations
+		"limits.read": validate.IsAny,
+
+		// gendoc:generate(entity=devices, group=unix-char-block, key=limits.write)
+		//
+		// ---
+		//  type: string
+		//  shortdesc: I/O limit in byte/s and/or IOPS (comma separated) for write operations
+		"limits.write": validate.IsAny,
 
 		// gendoc:generate(entity=devices, group=unix-char-block, key=uid)
 		//
@@ -126,6 +145,15 @@ func (d *unixCommon) validateConfig(instConf instance.ConfigReader) error {
 
 	if d.config["source"] == "" && d.config["path"] == "" {
 		return errors.New("Unix device entry is missing the required \"source\" or \"path\" property")
+	}
+
+	if d.config["type"] != "unix-block" && (d.config["limits.read"] != "" || d.config["limits.write"] != "") {
+		return errors.New("I/O limits are only supported for unix-block devices")
+	}
+
+	err = unixBlockLimitValidate(d.config)
+	if err != nil {
+		return err
 	}
 
 	return nil
@@ -160,7 +188,8 @@ func (d *unixCommon) Register() error {
 
 		runConf := deviceConfig.RunConfig{}
 
-		if e.Action == "add" {
+		switch e.Action {
+		case "add":
 			// Skip if host side instance device file already exists.
 			if util.PathExists(devPath) {
 				return nil, nil
@@ -186,13 +215,24 @@ func (d *unixCommon) Register() error {
 			if err != nil {
 				return nil, err
 			}
-		} else if e.Action == "remove" {
+
+			err = unixBlockLimitApply(&runConf, devPath, devConfig)
+			if err != nil {
+				return nil, err
+			}
+
+		case "remove":
 			// Skip if host side instance device file doesn't exist.
 			if !util.PathExists(devPath) {
 				return nil, nil
 			}
 
-			err := unixDeviceRemove(devicesPath, "unix", deviceName, relativeDestPath, &runConf)
+			err := unixBlockLimitClear(&runConf, devPath, devConfig)
+			if err != nil {
+				return nil, err
+			}
+
+			err = unixDeviceRemove(devicesPath, "unix", deviceName, relativeDestPath, &runConf)
 			if err != nil {
 				return nil, err
 			}
@@ -228,6 +268,7 @@ func (d *unixCommon) Start() (*deviceConfig.RunConfig, error) {
 	srcPath := unixDeviceSourcePath(d.config)
 
 	// If device file already exists on system, proceed to add it whether its required or not.
+	created := false
 	dType, _, _, err := unixDeviceAttributes(srcPath)
 	if err == nil {
 		// Ensure device type matches what the device config is expecting.
@@ -239,6 +280,8 @@ func (d *unixCommon) Start() (*deviceConfig.RunConfig, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		created = true
 	} else {
 		// If the device file doesn't exist on the system, but major & minor numbers have
 		// been provided in the config then we can go ahead and create the device anyway.
@@ -247,9 +290,18 @@ func (d *unixCommon) Start() (*deviceConfig.RunConfig, error) {
 			if err != nil {
 				return nil, err
 			}
+
+			created = true
 		} else if d.isRequired() {
 			// If the file is missing and the device is required then we cannot proceed.
 			return nil, errors.New("The required device path doesn't exist and the major and minor settings are not specified")
+		}
+	}
+
+	if created {
+		err = unixBlockLimitApply(&runConf, unixBlockDevicePath(d.inst.DevicesPath(), d.name, d.config), d.config)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -266,6 +318,11 @@ func (d *unixCommon) Stop() (*deviceConfig.RunConfig, error) {
 
 	runConf := deviceConfig.RunConfig{
 		PostHooks: []func() error{d.postStop},
+	}
+
+	err = unixBlockLimitClear(&runConf, unixBlockDevicePath(d.inst.DevicesPath(), d.name, d.config), d.config)
+	if err != nil {
+		return nil, err
 	}
 
 	err = unixDeviceRemove(d.inst.DevicesPath(), "unix", d.name, "", &runConf)

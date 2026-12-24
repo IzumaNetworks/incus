@@ -25,9 +25,10 @@ test_openfga() {
     OPENFGA_STORE_ID="$(fga store create --name "test" | jq -r '.store.id')"
 
     # Configure OpenFGA in Incus.
-    incus config set openfga.api.url "$(fga_address)"
-    incus config set openfga.api.token "$(fga_token)"
-    incus config set openfga.store.id "${OPENFGA_STORE_ID}"
+    incus config set "authorization.openfga.api.url=$(fga_address)"
+    incus config set "authorization.openfga.api.token=$(fga_token)"
+    incus config set "authorization.openfga.store.id=${OPENFGA_STORE_ID}"
+    incus config set "authorization.client.oidc=openfga"
 
     # Wait for initial connection to OpenFGA.
     sleep 1s
@@ -77,6 +78,15 @@ test_openfga() {
     user_is_not_server_operator
     user_is_not_project_admin
     user_is_project_operator
+    user_can_view_inherited_storage_volume
+    user_cannot_read_bucket_keys
+
+    # Shared networks need OVN for features.networks projects.
+    if command -v ovn-nbctl > /dev/null 2>&1 && ovn-nbctl --timeout=10 show > /dev/null 2>&1; then
+        user_can_view_shared_network
+    else
+        echo "==> SKIP: OVN not available, skipping shared network test"
+    fi
 
     # Create an instance for testing the "instance -> user" relation.
     incus launch testimage user-foo
@@ -94,13 +104,67 @@ test_openfga() {
     user_is_not_project_admin
     user_is_not_project_operator
 
+    echo "==> Checking security tags..."
+    fga_tuple_count() {
+        fga tuple read --store-id "${OPENFGA_STORE_ID}" "${@}" | jq '.tuples | length'
+    }
+
+    # Invalid tags are rejected.
+    ! incus init testimage tagged-foo -c security.tags="Bad Tag" || false
+    ! incus init testimage tagged-foo -c security.tags="foo,foo" || false
+
+    # Tags are exposed on creation.
+    incus init testimage tagged-foo -c security.tags=foo,bar
+    [ "$(fga_tuple_count --object instance:default/tagged-foo --relation tag)" = "2" ]
+    [ "$(fga_tuple_count --user security_tag:foo --relation tag --object instance:default/tagged-foo)" = "1" ]
+    [ "$(fga_tuple_count --user security_tag:bar --relation tag --object instance:default/tagged-foo)" = "1" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:foo)" = "1" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:bar)" = "1" ]
+
+    # Tags are updated and unused ones pruned.
+    incus config set tagged-foo security.tags=foo,baz
+    [ "$(fga_tuple_count --object instance:default/tagged-foo --relation tag)" = "2" ]
+    [ "$(fga_tuple_count --user security_tag:bar --relation tag --object instance:default/tagged-foo)" = "0" ]
+    [ "$(fga_tuple_count --user security_tag:baz --relation tag --object instance:default/tagged-foo)" = "1" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:bar)" = "0" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:baz)" = "1" ]
+
+    # Tags follow renames.
+    incus rename tagged-foo tagged-bar
+    [ "$(fga_tuple_count --object instance:default/tagged-foo --relation tag)" = "0" ]
+    [ "$(fga_tuple_count --object instance:default/tagged-bar --relation tag)" = "2" ]
+
+    # Tags are removed on unset.
+    incus config unset tagged-bar security.tags
+    [ "$(fga_tuple_count --object instance:default/tagged-bar --relation tag)" = "0" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:foo)" = "0" ]
+
+    # Tags coming from profiles are included and follow profile updates.
+    incus profile create tagged
+    incus profile set tagged security.tags=prof
+    incus profile add tagged-bar tagged
+    [ "$(fga_tuple_count --user security_tag:prof --relation tag --object instance:default/tagged-bar)" = "1" ]
+    incus profile set tagged security.tags=prof2
+    [ "$(fga_tuple_count --user security_tag:prof --relation tag --object instance:default/tagged-bar)" = "0" ]
+    [ "$(fga_tuple_count --user security_tag:prof2 --relation tag --object instance:default/tagged-bar)" = "1" ]
+    incus profile remove tagged-bar tagged
+    [ "$(fga_tuple_count --object instance:default/tagged-bar --relation tag)" = "0" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:prof2)" = "0" ]
+    incus profile delete tagged
+
+    # Tags are removed on deletion.
+    incus config set tagged-bar security.tags=foo
+    incus delete tagged-bar
+    [ "$(fga_tuple_count --object instance:default/tagged-bar --relation tag)" = "0" ]
+    [ "$(fga_tuple_count --user server:incus --relation server --object security_tag:foo)" = "0" ]
+
     # Unset config keys.
     kill_oidc
     incus config unset oidc.issuer
     incus config unset oidc.client.id
-    incus config unset openfga.api.url
-    incus config unset openfga.api.token
-    incus config unset openfga.store.id
+    incus config unset authorization.openfga.api.url
+    incus config unset authorization.openfga.api.token
+    incus config unset authorization.openfga.store.id
     incus remote remove oidc-openfga
 
     shutdown_openfga
@@ -200,6 +264,111 @@ user_is_project_operator() {
     incus launch testimage oidc-openfga:operator-foo
     INC_LOCAL='' incus_remote exec oidc-openfga:operator-foo -- echo "bar"
     incus delete oidc-openfga:operator-foo --force
+}
+
+user_can_view_inherited_storage_volume() {
+    project_name="openfga-inherited-volume"
+    pool_name="$(incus storage list oidc-openfga: -f csv | cut -d, -f1)"
+    volume_name="openfga-inherited-volume"
+
+    incus project create "${project_name}" -c features.storage.volumes=false
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 operator "project:${project_name}"
+    incus storage volume create "oidc-openfga:${pool_name}" "${volume_name}"
+
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 operator project:default
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 viewer project:default
+    incus storage volume show "oidc-openfga:${pool_name}" "${volume_name}" --project "${project_name}"
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 viewer project:default
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 operator project:default
+
+    incus storage volume delete "oidc-openfga:${pool_name}" "${volume_name}"
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 operator "project:${project_name}"
+    incus project delete "${project_name}"
+}
+
+# GHSA-x8gj-2q73-qr6j and GHSA-pf5w-m8m6-5265: a client that can view a bucket but
+# not edit it must not learn the bucket's S3 keys, neither from the key endpoints
+# nor embedded in a recursive bucket response. Needs a fine-grained authorizer, so
+# it lives here rather than in the TLS-only security_regression suite.
+user_cannot_read_bucket_keys() {
+    bucket_pool="openfga-bucket-pool"
+    bucket_name="openfga-bucket"
+    bucket_key="openfga-key"
+    bucket_secret="openfgabucketsecretkey00"
+
+    # Buckets need a real filesystem, so back a dir pool with a loop device + ext4.
+    loop_file_1=""
+    loop_device_1=""
+    configure_loop_device loop_file_1 loop_device_1
+    mkfs.ext4 "${loop_device_1}"
+    bucket_mnt="${TEST_DIR}/openfga-bucket-mnt"
+    mkdir "${bucket_mnt}"
+    mount "${loop_device_1}" "${bucket_mnt}"
+    losetup -d "${loop_device_1}"
+    mkdir "${bucket_mnt}/s3"
+    incus storage create "${bucket_pool}" dir "source=${bucket_mnt}/s3"
+    incus config set core.storage_buckets_address "127.0.0.1:$(local_tcp_port)"
+
+    incus storage bucket create "${bucket_pool}" "${bucket_name}"
+    incus storage bucket key create "${bucket_pool}" "${bucket_name}" "${bucket_key}" --secret-key="${bucket_secret}" > /dev/null
+
+    # Make user1 a project viewer: can_view but not can_edit on the bucket.
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 operator project:default
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 viewer project:default
+
+    # The viewer can see the bucket itself...
+    incus storage bucket show "oidc-openfga:${bucket_pool}" "${bucket_name}" > /dev/null
+
+    # ...but GHSA-x8gj-2q73-qr6j: the key endpoints require can_edit and are refused.
+    ! incus query "oidc-openfga:/1.0/storage-pools/${bucket_pool}/buckets/${bucket_name}/keys?recursion=1" > /dev/null 2>&1 || false
+    ! incus query "oidc-openfga:/1.0/storage-pools/${bucket_pool}/buckets/${bucket_name}/keys/${bucket_key}" > /dev/null 2>&1 || false
+
+    # ...and GHSA-pf5w-m8m6-5265: the recursive bucket view no longer embeds the S3
+    # keys for a non-editor, so the secret key must be absent from it.
+    ! incus query "oidc-openfga:/1.0/storage-pools/${bucket_pool}/buckets/${bucket_name}?recursion=1" | grep -qF "${bucket_secret}" || false
+
+    # Sanity: an operator (can_edit) does receive the key through recursion, proving
+    # the above is the credential being withheld and not an unrelated failure.
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 viewer project:default
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 operator project:default
+    incus query "oidc-openfga:/1.0/storage-pools/${bucket_pool}/buckets/${bucket_name}?recursion=1" | grep -qF "${bucket_secret}"
+
+    incus storage bucket delete "${bucket_pool}" "${bucket_name}"
+    incus config unset core.storage_buckets_address
+    incus storage delete "${bucket_pool}"
+    umount "${bucket_mnt}"
+    deconfigure_loop_device "${loop_file_1}" "${loop_device_1}"
+}
+
+user_can_view_shared_network() {
+    project_name="openfga-shared-network"
+    network_name="openfga-net"
+
+    # Create the network and a restricted project sharing it.
+    incus network create "${network_name}"
+    incus project create "${project_name}" -c features.networks=true -c restricted=true -c "restricted.networks.access=${network_name}"
+
+    # Make the user an operator of the new project with no access to the default project.
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 operator "project:${project_name}"
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 operator project:default
+
+    # Shared network is visible but read-only.
+    [ "$(fga query check --store-id "${OPENFGA_STORE_ID}" user:user1 can_view "network:default/${network_name}" | jq -r '.allowed')" = "true" ]
+    [ "$(fga query check --store-id "${OPENFGA_STORE_ID}" user:user1 can_edit "network:default/${network_name}" | jq -r '.allowed')" = "false" ]
+    incus network list oidc-openfga: --project "${project_name}" -f csv | grep -F "${network_name}"
+    incus network show "oidc-openfga:${network_name}" --project "${project_name}"
+    ! incus network set "oidc-openfga:${network_name}" --project "${project_name}" user.foo=bar || false
+    ! incus network delete "oidc-openfga:${network_name}" --project "${project_name}" || false
+
+    # Removing the share also removes visibility.
+    incus project unset "${project_name}" restricted.networks.access
+    [ "$(fga query check --store-id "${OPENFGA_STORE_ID}" user:user1 can_view "network:default/${network_name}" | jq -r '.allowed')" = "false" ]
+    ! incus network show "oidc-openfga:${network_name}" --project "${project_name}" || false
+
+    fga tuple write --store-id "${OPENFGA_STORE_ID}" user:user1 operator project:default
+    fga tuple delete --store-id "${OPENFGA_STORE_ID}" user:user1 operator "project:${project_name}"
+    incus project delete "${project_name}"
+    incus network delete "${network_name}"
 }
 
 user_is_not_project_operator() {

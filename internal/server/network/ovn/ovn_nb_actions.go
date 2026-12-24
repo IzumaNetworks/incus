@@ -14,10 +14,11 @@ import (
 	ovsModel "github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
-	"github.com/lxc/incus/v6/internal/iprange"
-	ovnNB "github.com/lxc/incus/v6/internal/server/network/ovn/schema/ovn-nb"
-	ovnSB "github.com/lxc/incus/v6/internal/server/network/ovn/schema/ovn-sb"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/iprange"
+	ovnNB "github.com/lxc/incus/v7/internal/server/network/ovn/schema/ovn-nb"
+	ovnSB "github.com/lxc/incus/v7/internal/server/network/ovn/schema/ovn-sb"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // OVNRouter OVN router name.
@@ -135,6 +136,7 @@ type OVNSwitchPortOpts struct {
 	Location     string             // Optional, use to indicate the name of the server this port is bound to.
 	RouterPort   OVNRouterPort      // Optional, the name of the associated logical router port.
 	Promiscuous  bool               // Optional, controls whether to allow unknown traffic on the port.
+	Enabled      *bool              // Optional, if set controls the administrative state of the port.
 }
 
 // OVNACLRule represents an ACL rule that can be added to a logical switch or port group.
@@ -145,6 +147,15 @@ type OVNACLRule struct {
 	Priority  int    // Priority (between 0 and 32767, inclusive). Higher values take precedence.
 	Log       bool   // Whether or not to log matched packets.
 	LogName   string // Log label name (requires Log be true).
+}
+
+// OVNQoSRule represents a QoS rule that can be added to a logical switch.
+type OVNQoSRule struct {
+	Direction string
+	Action    map[string]int // Not settable, but ovn includes it in the db model
+	Bandwidth map[string]int
+	Match     string
+	Priority  int
 }
 
 // OVNLoadBalancerTarget represents an OVN load balancer Virtual IP target.
@@ -310,19 +321,78 @@ func (o *NB) GetLogicalRouter(ctx context.Context, routerName OVNRouter) (*ovnNB
 	return logicalRouter, nil
 }
 
+// UpdateLogicalRouterMulticastRelay sets the multicast relay option on the logical router.
+func (o *NB) UpdateLogicalRouterMulticastRelay(ctx context.Context, routerName OVNRouter, relay bool) error {
+	logicalRouter, err := o.GetLogicalRouter(ctx, routerName)
+	if err != nil {
+		return err
+	}
+
+	if logicalRouter.Options == nil {
+		logicalRouter.Options = map[string]string{}
+	}
+
+	logicalRouter.Options["mcast_relay"] = fmt.Sprintf("%v", relay)
+
+	operations, err := o.client.Where(logicalRouter).Update(logicalRouter)
+	if err != nil {
+		return err
+	}
+
+	// Apply the database changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// GetLogicalRouterNATs returns the NAT rules of a logical router.
+func (o *NB) GetLogicalRouterNATs(ctx context.Context, routerName OVNRouter) ([]ovnNB.NAT, error) {
+	// Get the logical router.
+	logicalRouter, err := o.GetLogicalRouter(ctx, routerName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Get the NAT rules.
+	natRules := make([]ovnNB.NAT, 0, len(logicalRouter.Nat))
+	for _, natUUID := range logicalRouter.Nat {
+		natRule := ovnNB.NAT{
+			UUID: natUUID,
+		}
+
+		err = o.get(ctx, &natRule)
+		if err != nil {
+			return nil, err
+		}
+
+		natRules = append(natRules, natRule)
+	}
+
+	return natRules, nil
+}
+
 // CreateLogicalRouterNAT adds an SNAT or DNAT rule to a logical router to translate packets from intNet to extIP.
 func (o *NB) CreateLogicalRouterNAT(ctx context.Context, routerName OVNRouter, natType string, intNet *net.IPNet, extIP net.IP, intIP net.IP, stateless bool, mayExist bool) error {
 	// Prepare the addresses.
 	var logicalIP string
 	var externalIP string
 
-	if natType == "snat" {
+	switch natType {
+	case "snat":
 		logicalIP = intNet.String()
 		externalIP = extIP.String()
-	} else if natType == "dnat_and_snat" {
+	case "dnat", "dnat_and_snat":
 		logicalIP = intIP.String()
 		externalIP = extIP.String()
-	} else {
+	default:
 		return fmt.Errorf("Invalid NAT rule type %q", natType)
 	}
 
@@ -332,7 +402,9 @@ func (o *NB) CreateLogicalRouterNAT(ctx context.Context, routerName OVNRouter, n
 		return err
 	}
 
-	// Check if the rule already exists.
+	// Check if the rule already exists, and collect any stale rules
+	// for the same logical IP so they can be replaced.
+	staleOperations := []ovsdb.Operation{}
 	for _, natUUID := range logicalRouter.Nat {
 		natRule := ovnNB.NAT{
 			UUID: natUUID,
@@ -349,12 +421,38 @@ func (o *NB) CreateLogicalRouterNAT(ctx context.Context, routerName OVNRouter, n
 		}
 
 		// Check if matching our new rule.
-		if natRule.LogicalIP == logicalIP && natRule.ExternalIP == externalIP {
-			if mayExist {
-				return nil
+		if natRule.LogicalIP == logicalIP {
+			if natRule.ExternalIP == externalIP {
+				if mayExist {
+					return nil
+				}
+
+				return ErrExists
 			}
 
-			return ErrExists
+			// Only SNAT rules are unique per logical IP, DNAT rules may
+			// translate multiple external addresses to the same target.
+			if natType != "snat" {
+				continue
+			}
+
+			deleteOps, err := o.client.Where(&natRule).Delete()
+			if err != nil {
+				return err
+			}
+
+			staleOperations = append(staleOperations, deleteOps...)
+
+			deleteOps, err = o.client.Where(logicalRouter).Mutate(logicalRouter, ovsModel.Mutation{
+				Field:   &logicalRouter.Nat,
+				Mutator: ovsdb.MutateOperationDelete,
+				Value:   []string{natRule.UUID},
+			})
+			if err != nil {
+				return err
+			}
+
+			staleOperations = append(staleOperations, deleteOps...)
 		}
 	}
 
@@ -366,7 +464,7 @@ func (o *NB) CreateLogicalRouterNAT(ctx context.Context, routerName OVNRouter, n
 		ExternalIP: externalIP,
 	}
 
-	operations := []ovsdb.Operation{}
+	operations := staleOperations
 
 	createOps, err := o.client.Create(&natRule)
 	if err != nil {
@@ -408,6 +506,40 @@ func (o *NB) DeleteLogicalRouterNAT(ctx context.Context, routerName OVNRouter, n
 		return errors.New("Can't ask for all NAT rules to be deleted and specify specific addresses")
 	}
 
+	return o.deleteLogicalRouterNAT(ctx, routerName, natType, func(natRule ovnNB.NAT) bool {
+		if all {
+			return true
+		}
+
+		for _, extIP := range extIPs {
+			if natRule.ExternalIP == extIP.String() {
+				return true
+			}
+		}
+
+		return false
+	})
+}
+
+// DeleteLogicalRouterNATByLogicalIP deletes NAT rules of the given type whose logical IP matches the supplied networks.
+func (o *NB) DeleteLogicalRouterNATByLogicalIP(ctx context.Context, routerName OVNRouter, natType string, logicalIPs ...*net.IPNet) error {
+	if len(logicalIPs) == 0 {
+		return nil
+	}
+
+	return o.deleteLogicalRouterNAT(ctx, routerName, natType, func(natRule ovnNB.NAT) bool {
+		for _, logicalIP := range logicalIPs {
+			if logicalIP != nil && natRule.LogicalIP == logicalIP.String() {
+				return true
+			}
+		}
+
+		return false
+	})
+}
+
+// deleteLogicalRouterNAT deletes the NAT rules of the given type for which the supplied filter returns true.
+func (o *NB) deleteLogicalRouterNAT(ctx context.Context, routerName OVNRouter, natType string, filter func(natRule ovnNB.NAT) bool) error {
 	// Get the logical router.
 	logicalRouter, err := o.GetLogicalRouter(ctx, routerName)
 	if err != nil {
@@ -432,19 +564,8 @@ func (o *NB) DeleteLogicalRouterNAT(ctx context.Context, routerName OVNRouter, n
 			continue
 		}
 
-		// Check if the address matches.
-		if !all {
-			found := false
-			for _, extIP := range extIPs {
-				if natRule.ExternalIP == extIP.String() {
-					found = true
-					break
-				}
-			}
-
-			if !found {
-				continue
-			}
+		if !filter(natRule) {
+			continue
 		}
 
 		// Delete the rule.
@@ -520,6 +641,9 @@ func (o *NB) CreateStaticMACBinding(ctx context.Context, portName OVNRouterPort,
 			return err
 		}
 	} else {
+		binding.LogicalPort = string(portName)
+		binding.IP = ip.String()
+		binding.MAC = mac.String()
 		operations, err = o.client.Where(&binding).Update(&binding)
 		if err != nil {
 			return err
@@ -1221,7 +1345,41 @@ func (o *NB) UpdateLogicalSwitchIPAllocation(ctx context.Context, switchName OVN
 		delete(logicalSwitch.OtherConfig, "exclude_ips")
 	}
 
-	operations, err := o.client.Where(logicalSwitch).Update(logicalSwitch)
+	operations, err := o.client.Where(logicalSwitch).Update(logicalSwitch, &logicalSwitch.OtherConfig)
+	if err != nil {
+		return err
+	}
+
+	// Apply the database changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// UpdateLogicalSwitchMulticastSnooping sets the multicast snooping config on the logical switch.
+func (o *NB) UpdateLogicalSwitchMulticastSnooping(ctx context.Context, switchName OVNSwitch, snoop bool) error {
+	// Get the logical switch.
+	logicalSwitch, err := o.GetLogicalSwitch(ctx, switchName)
+	if err != nil {
+		return err
+	}
+
+	// Update the configuration.
+	if logicalSwitch.OtherConfig == nil {
+		logicalSwitch.OtherConfig = map[string]string{}
+	}
+
+	logicalSwitch.OtherConfig["mcast_snoop"] = fmt.Sprintf("%v", snoop)
+
+	operations, err := o.client.Where(logicalSwitch).Update(logicalSwitch, &logicalSwitch.OtherConfig)
 	if err != nil {
 		return err
 	}
@@ -1264,7 +1422,7 @@ func (o *NB) UpdateLogicalSwitchDHCPv4Revervations(ctx context.Context, switchNa
 		delete(logicalSwitch.OtherConfig, "exclude_ips")
 	}
 
-	operations, err := o.client.Where(logicalSwitch).Update(logicalSwitch)
+	operations, err := o.client.Where(logicalSwitch).Update(logicalSwitch, &logicalSwitch.OtherConfig)
 	if err != nil {
 		return err
 	}
@@ -1655,6 +1813,25 @@ func (o *NB) UpdateLogicalSwitchACLRules(ctx context.Context, switchName OVNSwit
 	return nil
 }
 
+// logicalSwitchPortQoSRules returns the QoS rule UUIDs belonging to a logical switch port.
+func (o *NB) logicalSwitchPortQoSRules(ctx context.Context, portName OVNSwitchPort) ([]string, error) {
+	var qosRules []ovnNB.QoS
+
+	err := o.client.WhereCache(func(qosRule *ovnNB.QoS) bool {
+		return qosRule.ExternalIDs != nil && qosRule.ExternalIDs[ovnExtIDIncusSwitchPort] == string(portName)
+	}).List(ctx, &qosRules)
+	if err != nil {
+		return nil, err
+	}
+
+	var ruleUUIDs []string
+	for _, qosRule := range qosRules {
+		ruleUUIDs = append(ruleUUIDs, qosRule.UUID)
+	}
+
+	return ruleUUIDs, nil
+}
+
 // logicalSwitchPortACLRules returns the ACL rule UUIDs belonging to a logical switch port.
 func (o *NB) logicalSwitchPortACLRules(ctx context.Context, portName OVNSwitchPort) ([]string, error) {
 	acls := []ovnNB.ACL{}
@@ -1693,6 +1870,36 @@ func (o *NB) GetLogicalSwitchPorts(ctx context.Context, switchName OVNSwitch) (m
 		err := o.get(ctx, &lsp)
 		if err != nil {
 			return nil, err
+		}
+
+		ports[OVNSwitchPort(lsp.Name)] = OVNSwitchPortUUID(lsp.UUID)
+	}
+
+	return ports, nil
+}
+
+// GetLogicalSwitchActivePorts returns a map of enabled logical switch ports (name and UUID) for a switch.
+func (o *NB) GetLogicalSwitchActivePorts(ctx context.Context, switchName OVNSwitch) (map[OVNSwitchPort]OVNSwitchPortUUID, error) {
+	// Get the logical switch.
+	logicalSwitch, err := o.GetLogicalSwitch(ctx, switchName)
+	if err != nil {
+		return nil, err
+	}
+
+	ports := make(map[OVNSwitchPort]OVNSwitchPortUUID, len(logicalSwitch.Ports))
+	for _, portUUID := range logicalSwitch.Ports {
+		// Get the logical switch port.
+		lsp := ovnNB.LogicalSwitchPort{
+			UUID: portUUID,
+		}
+
+		err := o.get(ctx, &lsp)
+		if err != nil {
+			return nil, err
+		}
+
+		if lsp.Enabled != nil && !*lsp.Enabled {
+			continue
 		}
 
 		ports[OVNSwitchPort(lsp.Name)] = OVNSwitchPortUUID(lsp.UUID)
@@ -1788,7 +1995,7 @@ func (o *NB) CreateLogicalSwitchPort(ctx context.Context, switchName OVNSwitch, 
 			tag := int(opts.VLAN)
 
 			logicalSwitchPort.ParentName = &parentName
-			logicalSwitchPort.Tag = &tag
+			logicalSwitchPort.TagRequest = &tag
 		}
 
 		if opts.RouterPort != "" {
@@ -1841,6 +2048,10 @@ func (o *NB) CreateLogicalSwitchPort(ctx context.Context, switchName OVNSwitch, 
 
 		if opts.Location != "" {
 			logicalSwitchPort.ExternalIDs[ovnExtIDIncusLocation] = opts.Location
+		}
+
+		if opts.Enabled != nil {
+			logicalSwitchPort.Enabled = opts.Enabled
 		}
 	}
 
@@ -1909,7 +2120,7 @@ func (o *NB) GetLogicalSwitchPortIPs(ctx context.Context, portName OVNSwitchPort
 
 	addresses := []net.IP{}
 	for _, address := range lsp.Addresses {
-		for _, entry := range strings.Split(address, " ") {
+		for entry := range strings.SplitSeq(address, " ") {
 			ip := net.ParseIP(entry)
 			if ip != nil {
 				addresses = append(addresses, ip)
@@ -1918,7 +2129,7 @@ func (o *NB) GetLogicalSwitchPortIPs(ctx context.Context, portName OVNSwitchPort
 	}
 
 	if lsp.DynamicAddresses != nil {
-		for _, entry := range strings.Split(*lsp.DynamicAddresses, " ") {
+		for entry := range strings.SplitSeq(*lsp.DynamicAddresses, " ") {
 			ip := net.ParseIP(entry)
 			if ip != nil {
 				addresses = append(addresses, ip)
@@ -2062,6 +2273,78 @@ func (o *NB) UpdateLogicalSwitchPortOptions(ctx context.Context, portName OVNSwi
 	return nil
 }
 
+// UpdateLogicalSwitchPortEnabled sets the administrative state of a logical switch port.
+func (o *NB) UpdateLogicalSwitchPortEnabled(ctx context.Context, portName OVNSwitchPort, enabled bool) error {
+	// Get the logical switch port.
+	lsp := ovnNB.LogicalSwitchPort{
+		Name: string(portName),
+	}
+
+	err := o.get(ctx, &lsp)
+	if err != nil {
+		return err
+	}
+
+	lsp.Enabled = &enabled
+
+	// Update the record.
+	operations, err := o.client.Where(&lsp).Update(&lsp)
+	if err != nil {
+		return err
+	}
+
+	// Apply the changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// UpdateLogicalSwitchPortSecurity sets the port security addresses of a logical switch port (empty clears them).
+func (o *NB) UpdateLogicalSwitchPortSecurity(ctx context.Context, portName OVNSwitchPort, portSecurity []string) error {
+	// Get the logical switch port.
+	lsp := ovnNB.LogicalSwitchPort{
+		Name: string(portName),
+	}
+
+	err := o.get(ctx, &lsp)
+	if err != nil {
+		return err
+	}
+
+	if slices.Equal(lsp.PortSecurity, portSecurity) {
+		return nil
+	}
+
+	lsp.PortSecurity = portSecurity
+
+	// Name the column explicitly so that an empty value clears it.
+	operations, err := o.client.Where(&lsp).Update(&lsp, &lsp.PortSecurity)
+	if err != nil {
+		return err
+	}
+
+	// Apply the changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // UpdateLogicalSwitchPortDNS sets up the switch port DNS records for the DNS name.
 // Returns the DNS record UUID, IPv4 and IPv6 addresses used for DNS records.
 func (o *NB) UpdateLogicalSwitchPortDNS(ctx context.Context, switchName OVNSwitch, portName OVNSwitchPort, dnsName string, dnsIPs []net.IP) (OVNDNSUUID, error) {
@@ -2112,6 +2395,7 @@ func (o *NB) UpdateLogicalSwitchPortDNS(ctx context.Context, switchName OVNSwitc
 			}
 
 			dnsIPsStr.WriteString(dnsIP.String())
+			dnsRecord.Records[strings.TrimSuffix(localUtil.ReverseDNS(dnsIP), ".")] = strings.ToLower(dnsName)
 		}
 
 		dnsRecord.Records[strings.ToLower(dnsName)] = dnsIPsStr.String()
@@ -2186,17 +2470,13 @@ func (o *NB) GetLogicalSwitchPortDNS(ctx context.Context, portName OVNSwitchPort
 		return "", "", nil, nil
 	}
 
-	if len(dnsRecords[0].Records) > 1 {
-		return "", "", nil, errors.New("More than one DNS record found for logical switch port")
-	}
-
 	var ips []net.IP
 	var dnsName string
 
 	for key, value := range dnsRecords[0].Records {
 		dnsName = key
 
-		for _, ipPart := range strings.Split(value, " ") {
+		for ipPart := range strings.SplitSeq(value, " ") {
 			ip := net.ParseIP(strings.TrimSpace(ipPart))
 			if ip != nil {
 				ips = append(ips, ip)
@@ -2369,6 +2649,18 @@ func (o *NB) CleanupLogicalSwitchPort(ctx context.Context, portName OVNSwitchPor
 
 	operations = append(operations, deleteOps...)
 
+	removeQoSRuleUUIDs, err := o.logicalSwitchPortQoSRules(ctx, portName)
+	if err != nil {
+		return err
+	}
+
+	deleteOps, err = o.qosRuleDeleteOperations(ctx, "logical_switch", string(switchName), removeQoSRuleUUIDs)
+	if err != nil {
+		return err
+	}
+
+	operations = append(operations, deleteOps...)
+
 	// Remove logical switch port.
 	deleteOps, err = o.logicalSwitchPortDeleteOperations(ctx, switchName, portName)
 	if err != nil {
@@ -2422,6 +2714,114 @@ func (o *NB) UpdateLogicalSwitchPortLinkRouter(ctx context.Context, switchPortNa
 
 	lsp.Options["nat-addresses"] = "router"
 	lsp.Options["router-port"] = string(routerPortName)
+
+	// Update the record.
+	operations, err := o.client.Where(&lsp).Update(&lsp)
+	if err != nil {
+		return err
+	}
+
+	// Apply the changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// UpdateLogicalSwitchPortARPProxy adds and removes entries from a logical switch port's arp_proxy option.
+func (o *NB) UpdateLogicalSwitchPortARPProxy(ctx context.Context, switchPortName OVNSwitchPort, addIPNets []net.IPNet, removeIPNets []net.IPNet) error {
+	// Get the logical switch port.
+	lsp := ovnNB.LogicalSwitchPort{
+		Name: string(switchPortName),
+	}
+
+	err := o.get(ctx, &lsp)
+	if err != nil {
+		return err
+	}
+
+	// Get the current entries.
+	entries := strings.Fields(lsp.Options["arp_proxy"])
+
+	// Apply the requested changes.
+	for _, ipNet := range removeIPNets {
+		entry := ipNet.String()
+		entries = slices.DeleteFunc(entries, func(e string) bool { return e == entry })
+	}
+
+	for _, ipNet := range addIPNets {
+		entry := ipNet.String()
+		if !slices.Contains(entries, entry) {
+			entries = append(entries, entry)
+		}
+	}
+
+	slices.Sort(entries)
+
+	// Check if anything changed.
+	newValue := strings.Join(entries, " ")
+	if newValue == lsp.Options["arp_proxy"] {
+		return nil
+	}
+
+	// Update the fields.
+	if lsp.Options == nil {
+		lsp.Options = map[string]string{}
+	}
+
+	if newValue != "" {
+		lsp.Options["arp_proxy"] = newValue
+	} else {
+		delete(lsp.Options, "arp_proxy")
+	}
+
+	// Update the record.
+	operations, err := o.client.Where(&lsp).Update(&lsp)
+	if err != nil {
+		return err
+	}
+
+	// Apply the changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// ClearLogicalSwitchPortARPProxy removes the arp_proxy option from a logical switch port.
+func (o *NB) ClearLogicalSwitchPortARPProxy(ctx context.Context, switchPortName OVNSwitchPort) error {
+	// Get the logical switch port.
+	lsp := ovnNB.LogicalSwitchPort{
+		Name: string(switchPortName),
+	}
+
+	err := o.get(ctx, &lsp)
+	if err != nil {
+		return err
+	}
+
+	// Check if there's anything to clear.
+	_, found := lsp.Options["arp_proxy"]
+	if !found {
+		return nil
+	}
+
+	// Update the fields.
+	delete(lsp.Options, "arp_proxy")
 
 	// Update the record.
 	operations, err := o.client.Where(&lsp).Update(&lsp)
@@ -2654,6 +3054,11 @@ func (o *NB) SetChassisGroupPriority(ctx context.Context, haChassisGroupName OVN
 		operations = append(operations, updateOps...)
 	}
 
+	// Skip the transaction if nothing changed.
+	if len(operations) == 0 {
+		return nil
+	}
+
 	// Apply the changes.
 	resp, err := o.client.Transact(ctx, operations...)
 	if err != nil {
@@ -2736,12 +3141,18 @@ func (o *NB) CreatePortGroup(ctx context.Context, projectID int64, portGroupName
 
 	// Apply the changes.
 	resp, err := o.client.Transact(ctx, operations...)
-	if err != nil {
-		return err
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(resp, operations)
 	}
 
-	_, err = ovsdb.CheckOperationResults(resp, operations)
 	if err != nil {
+		// A concurrent creation of the same port group makes the transaction fail.
+		existing := ovnNB.PortGroup{Name: string(portGroupName)}
+		getErr := o.get(ctx, &existing)
+		if getErr == nil {
+			return ErrExists
+		}
+
 		return err
 	}
 
@@ -2798,6 +3209,25 @@ func (o *NB) GetPortGroupsByProject(ctx context.Context, projectID int64) ([]OVN
 
 	err := o.client.WhereCache(func(pg *ovnNB.PortGroup) bool {
 		return pg.ExternalIDs != nil && pg.ExternalIDs[ovnExtIDIncusProjectID] == fmt.Sprintf("%d", projectID)
+	}).List(ctx, &portGroups)
+	if err != nil {
+		return nil, err
+	}
+
+	pgNames := make([]OVNPortGroup, 0, len(portGroups))
+	for _, portGroup := range portGroups {
+		pgNames = append(pgNames, OVNPortGroup(portGroup.Name))
+	}
+
+	return pgNames, nil
+}
+
+// GetPortGroupsByPort returns the names of all port groups that contain the given port UUID as a member.
+func (o *NB) GetPortGroupsByPort(ctx context.Context, portUUID OVNSwitchPortUUID) ([]OVNPortGroup, error) {
+	portGroups := []ovnNB.PortGroup{}
+
+	err := o.client.WhereCache(func(pg *ovnNB.PortGroup) bool {
+		return slices.Contains(pg.Ports, string(portUUID))
 	}).List(ctx, &portGroups)
 	if err != nil {
 		return nil, err
@@ -2926,6 +3356,148 @@ func (o *NB) UpdatePortGroupACLRules(ctx context.Context, portGroupName OVNPortG
 	return nil
 }
 
+// SetLogicalSwitchQoSRules replaces the set of QoS rules assigned to the specified logical switch port.
+func (o *NB) SetLogicalSwitchQoSRules(ctx context.Context, switchName OVNSwitch, switchPortName OVNSwitchPort, qosRules ...OVNQoSRule) error {
+	var operations []ovsdb.Operation
+
+	// Remove any existing rules for the port.
+	removeQoSRuleUUIDs, err := o.logicalSwitchPortQoSRules(ctx, switchPortName)
+	if err != nil {
+		return err
+	}
+
+	deleteOps, err := o.qosRuleDeleteOperations(ctx, "logical_switch", string(switchName), removeQoSRuleUUIDs)
+	if err != nil {
+		return err
+	}
+
+	operations = append(operations, deleteOps...)
+
+	// Add new rules.
+	externalIDs := map[string]string{
+		ovnExtIDIncusSwitch:     string(switchName),
+		ovnExtIDIncusSwitchPort: string(switchPortName),
+	}
+
+	createOps, err := o.qosRuleAddOperations(ctx, "logical_switch", string(switchName), externalIDs, nil, qosRules...)
+	if err != nil {
+		return err
+	}
+
+	operations = append(operations, createOps...)
+
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (o *NB) qosRuleAddOperations(ctx context.Context, entityTable string, entityName string, externalIDs map[string]string, matchReplace map[string]string, qosRules ...OVNQoSRule) ([]ovsdb.Operation, error) {
+	operations := []ovsdb.Operation{}
+
+	for i, rule := range qosRules {
+		// Perform any replacements requested on the Match string.
+		for find, replace := range matchReplace {
+			rule.Match = strings.ReplaceAll(rule.Match, find, replace)
+		}
+
+		// Add new QoS.
+		qos := ovnNB.QoS{
+			UUID:        fmt.Sprintf("qos%d", i),
+			Action:      rule.Action,
+			Direction:   rule.Direction,
+			Bandwidth:   rule.Bandwidth,
+			Priority:    rule.Priority,
+			Match:       rule.Match,
+			ExternalIDs: map[string]string{},
+		}
+
+		maps.Copy(qos.ExternalIDs, externalIDs)
+
+		createOps, err := o.client.Create(&qos)
+		if err != nil {
+			return nil, err
+		}
+
+		operations = append(operations, createOps...)
+
+		if entityTable != "logical_switch" {
+			return nil, fmt.Errorf("Unsupported entity table %q", entityTable)
+		}
+
+		ls := ovnNB.LogicalSwitch{
+			Name: entityName,
+		}
+
+		// Add QOS rule to entity.
+		updateOps, err := o.client.Where(&ls).Mutate(&ls, ovsModel.Mutation{
+			Field:   &ls.QOSRules,
+			Mutator: ovsdb.MutateOperationInsert,
+			Value:   []string{qos.UUID},
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		operations = append(operations, updateOps...)
+	}
+
+	return operations, nil
+}
+
+func (o *NB) qosRuleDeleteOperations(ctx context.Context, entityTable string, entityName string, qosRuleUUIDs []string) ([]ovsdb.Operation, error) {
+	var operations []ovsdb.Operation
+
+	for _, qosRuleUUID := range qosRuleUUIDs {
+		// Get the QOS.
+		qos := ovnNB.QoS{
+			UUID: qosRuleUUID,
+		}
+
+		err := o.get(ctx, &qos)
+		if err != nil {
+			return nil, err
+		}
+
+		// Delete the QOS.
+		deleteOps, err := o.client.Where(&qos).Delete()
+		if err != nil {
+			return nil, err
+		}
+
+		operations = append(operations, deleteOps...)
+
+		if entityTable != "logical_switch" {
+			return nil, fmt.Errorf("Unsupported entity table %q", entityTable)
+		}
+
+		ls := ovnNB.LogicalSwitch{
+			Name: entityName,
+		}
+
+		// Remove QOS rule from entity.
+		updateOps, err := o.client.Where(&ls).Mutate(&ls, ovsModel.Mutation{
+			Field:   &ls.QOSRules,
+			Mutator: ovsdb.MutateOperationDelete,
+			Value:   []string{qos.UUID},
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		operations = append(operations, updateOps...)
+	}
+
+	return operations, nil
+}
+
 // aclRuleAddOperations returns the operations to add the provided ACL rules to the specified OVN entity.
 func (o *NB) aclRuleAddOperations(ctx context.Context, entityTable string, entityName string, externalIDs map[string]string, matchReplace map[string]string, aclRules ...OVNACLRule) ([]ovsdb.Operation, error) {
 	operations := []ovsdb.Operation{}
@@ -2965,7 +3537,8 @@ func (o *NB) aclRuleAddOperations(ctx context.Context, entityTable string, entit
 		operations = append(operations, createOps...)
 
 		// Add ACL rule to entity.
-		if entityTable == "logical_switch" {
+		switch entityTable {
+		case "logical_switch":
 			ls := ovnNB.LogicalSwitch{
 				Name: entityName,
 			}
@@ -2980,7 +3553,7 @@ func (o *NB) aclRuleAddOperations(ctx context.Context, entityTable string, entit
 			}
 
 			operations = append(operations, updateOps...)
-		} else if entityTable == "port_group" {
+		case "port_group":
 			pg := ovnNB.PortGroup{
 				Name: entityName,
 			}
@@ -2995,7 +3568,7 @@ func (o *NB) aclRuleAddOperations(ctx context.Context, entityTable string, entit
 			}
 
 			operations = append(operations, updateOps...)
-		} else {
+		default:
 			return nil, fmt.Errorf("Unsupported entity table %q", entityTable)
 		}
 	}
@@ -3027,7 +3600,8 @@ func (o *NB) aclRuleDeleteOperations(ctx context.Context, entityTable string, en
 		operations = append(operations, deleteOps...)
 
 		// Remove ACL rule from entity.
-		if entityTable == "logical_switch" {
+		switch entityTable {
+		case "logical_switch":
 			ls := ovnNB.LogicalSwitch{
 				Name: entityName,
 			}
@@ -3042,7 +3616,7 @@ func (o *NB) aclRuleDeleteOperations(ctx context.Context, entityTable string, en
 			}
 
 			operations = append(operations, updateOps...)
-		} else if entityTable == "port_group" {
+		case "port_group":
 			pg := ovnNB.PortGroup{
 				Name: entityName,
 			}
@@ -3057,7 +3631,7 @@ func (o *NB) aclRuleDeleteOperations(ctx context.Context, entityTable string, en
 			}
 
 			operations = append(operations, updateOps...)
-		} else {
+		default:
 			return nil, fmt.Errorf("Unsupported entity table %q", entityTable)
 		}
 	}
@@ -3137,44 +3711,99 @@ func (o *NB) ClearPortGroupPortACLRules(ctx context.Context, portGroupName OVNPo
 	return nil
 }
 
+// ipToString wraps IPv6 addresses in square brackets.
+func ipToString(ip net.IP) string {
+	if ip.To4() == nil {
+		return fmt.Sprintf("[%s]", ip.String())
+	}
+
+	return ip.String()
+}
+
+// transact applies the operations and checks the results.
+func (o *NB) transact(ctx context.Context, operations []ovsdb.Operation) error {
+	if len(operations) == 0 {
+		return nil
+	}
+
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// loadBalancerDeleteOps returns the operations deleting the named load balancers.
+func (o *NB) loadBalancerDeleteOps(ctx context.Context, names ...string) ([]ovsdb.Operation, error) {
+	operations := []ovsdb.Operation{}
+	for _, name := range names {
+		err := o.get(ctx, &ovnNB.LoadBalancer{Name: name})
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil && !errors.Is(err, ErrTooMany) {
+			return nil, err
+		}
+
+		// Delete by name in case there are duplicates.
+		deleteOps, err := o.client.Where(&ovnNB.LoadBalancer{Name: name}).Delete()
+		if err != nil {
+			return nil, err
+		}
+
+		operations = append(operations, deleteOps...)
+	}
+
+	return operations, nil
+}
+
+// loadBalancerCreateOps returns the operations creating a load balancer on the switch and, if set, the router.
+func (o *NB) loadBalancerCreateOps(lb *ovnNB.LoadBalancer, lr *ovnNB.LogicalRouter, ls *ovnNB.LogicalSwitch) ([]ovsdb.Operation, error) {
+	operations, err := o.client.Create(lb)
+	if err != nil {
+		return nil, err
+	}
+
+	if lr != nil {
+		updateOps, err := o.client.Where(lr).Mutate(lr, ovsModel.Mutation{
+			Field:   &lr.LoadBalancer,
+			Mutator: ovsdb.MutateOperationInsert,
+			Value:   []string{lb.UUID},
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		operations = append(operations, updateOps...)
+	}
+
+	updateOps, err := o.client.Where(ls).Mutate(ls, ovsModel.Mutation{
+		Field:   &ls.LoadBalancer,
+		Mutator: ovsdb.MutateOperationInsert,
+		Value:   []string{lb.UUID},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return append(operations, updateOps...), nil
+}
+
 // CreateLoadBalancer creates a new load balancer (if doesn't exist) on the specified router and switch.
 // Providing an empty set of vips will delete the load balancer.
 func (o *NB) CreateLoadBalancer(ctx context.Context, loadBalancerName OVNLoadBalancer, routerName OVNRouter, switchName OVNSwitch, vips ...OVNLoadBalancerVIP) error {
 	lbTCPName := fmt.Sprintf("%s-tcp", loadBalancerName)
 	lbUDPName := fmt.Sprintf("%s-udp", loadBalancerName)
-	operations := []ovsdb.Operation{}
-
-	// ipToString wraps IPv6 addresses in square brackets.
-	ipToString := func(ip net.IP) string {
-		if ip.To4() == nil {
-			return fmt.Sprintf("[%s]", ip.String())
-		}
-
-		return ip.String()
-	}
 
 	// Remove existing load balancers if they exist.
-	for _, name := range []string{lbTCPName, lbUDPName} {
-		lb := ovnNB.LoadBalancer{
-			Name: name,
-		}
-
-		err := o.get(ctx, &lb)
-		if err == nil || errors.Is(err, ErrTooMany) {
-			// Delete the load balancer (by name in case there are duplicates).
-			lb := ovnNB.LoadBalancer{
-				Name: name,
-			}
-
-			deleteOps, err := o.client.Where(&lb).Delete()
-			if err != nil {
-				return err
-			}
-
-			operations = append(operations, deleteOps...)
-		} else if !errors.Is(err, ErrNotFound) {
-			return err
-		}
+	operations, err := o.loadBalancerDeleteOps(ctx, lbTCPName, lbUDPName)
+	if err != nil {
+		return err
 	}
 
 	// Get the logical router.
@@ -3319,7 +3948,7 @@ func (o *NB) CreateLoadBalancer(ctx context.Context, loadBalancerName OVNLoadBal
 			lb.HealthCheck = append(lb.HealthCheck, lbhc.UUID)
 
 			// Set up the port bindings.
-			for _, target := range strings.Split(targets, ",") {
+			for target := range strings.SplitSeq(targets, ",") {
 				// Split host and port.
 				host, _, err := net.SplitHostPort(target)
 				if err == nil {
@@ -3327,7 +3956,7 @@ func (o *NB) CreateLoadBalancer(ctx context.Context, loadBalancerName OVNLoadBal
 				}
 
 				// Skip existing entries.
-				_, ok := lb.IPPortMappings[target]
+				_, ok := lb.IPPortMappings[ipToString(net.ParseIP(target))]
 				if ok {
 					continue
 				}
@@ -3392,116 +4021,72 @@ func (o *NB) CreateLoadBalancer(ctx context.Context, loadBalancerName OVNLoadBal
 			lbhcCount++
 		}
 
-		// Create the record.
-		createOps, err := o.client.Create(lb)
+		createOps, err := o.loadBalancerCreateOps(lb, lr, ls)
 		if err != nil {
 			return err
 		}
 
 		operations = append(operations, createOps...)
-
-		// Add to the router.
-		updateOps, err := o.client.Where(lr).Mutate(lr, ovsModel.Mutation{
-			Field:   &lr.LoadBalancer,
-			Mutator: ovsdb.MutateOperationInsert,
-			Value:   []string{lb.UUID},
-		})
-		if err != nil {
-			return err
-		}
-
-		operations = append(operations, updateOps...)
-
-		// Add to the switch.
-		updateOps, err = o.client.Where(ls).Mutate(ls, ovsModel.Mutation{
-			Field:   &ls.LoadBalancer,
-			Mutator: ovsdb.MutateOperationInsert,
-			Value:   []string{lb.UUID},
-		})
-		if err != nil {
-			return err
-		}
-
-		operations = append(operations, updateOps...)
 	}
 
-	// Check if anything to delete.
-	if len(operations) == 0 {
-		return nil
-	}
+	return o.transact(ctx, operations)
+}
 
-	// Apply the changes.
-	resp, err := o.client.Transact(ctx, operations...)
+// CreateSwitchLoadBalancer creates a switch-only, all-ports and protocols load balancer for hairpin SNAT.
+func (o *NB) CreateSwitchLoadBalancer(ctx context.Context, loadBalancerName OVNLoadBalancer, switchName OVNSwitch, listenAddress net.IP, targetAddress net.IP) error {
+	lbName := fmt.Sprintf("%s-hairpin", loadBalancerName)
+
+	operations, err := o.loadBalancerDeleteOps(ctx, lbName)
 	if err != nil {
 		return err
 	}
 
-	_, err = ovsdb.CheckOperationResults(resp, operations)
+	ls, err := o.GetLogicalSwitch(ctx, switchName)
 	if err != nil {
 		return err
 	}
 
-	return nil
+	// No protocol is set so the portless VIP matches all traffic.
+	lb := &ovnNB.LoadBalancer{
+		UUID: "lbhairpin",
+		Name: lbName,
+		Vips: map[string]string{ipToString(listenAddress): ipToString(targetAddress)},
+	}
+
+	createOps, err := o.loadBalancerCreateOps(lb, nil, ls)
+	if err != nil {
+		return err
+	}
+
+	return o.transact(ctx, append(operations, createOps...))
+}
+
+// DeleteSwitchLoadBalancer deletes the switch-only hairpin load balancer.
+func (o *NB) DeleteSwitchLoadBalancer(ctx context.Context, loadBalancerName OVNLoadBalancer) error {
+	operations, err := o.loadBalancerDeleteOps(ctx, fmt.Sprintf("%s-hairpin", loadBalancerName))
+	if err != nil {
+		return err
+	}
+
+	return o.transact(ctx, operations)
 }
 
 // DeleteLoadBalancer deletes the specified load balancer(s).
 func (o *NB) DeleteLoadBalancer(ctx context.Context, loadBalancerNames ...OVNLoadBalancer) error {
-	operations := []ovsdb.Operation{}
+	names := make([]string, 0, len(loadBalancerNames)*3)
 	for _, loadBalancerName := range loadBalancerNames {
-		// Check for a TCP load-balancer.
-		lb := ovnNB.LoadBalancer{
-			Name: fmt.Sprintf("%s-tcp", loadBalancerName),
-		}
-
-		err := o.get(ctx, &lb)
-		if err == nil {
-			// Delete the load balancer.
-			deleteOps, err := o.client.Where(&lb).Delete()
-			if err != nil {
-				return err
-			}
-
-			operations = append(operations, deleteOps...)
-		} else if !errors.Is(err, ErrNotFound) {
-			return err
-		}
-
-		// Check for a UDP load-balancer.
-		lb = ovnNB.LoadBalancer{
-			Name: fmt.Sprintf("%s-udp", loadBalancerName),
-		}
-
-		err = o.get(ctx, &lb)
-		if err == nil {
-			// Delete the load balancer.
-			deleteOps, err := o.client.Where(&lb).Delete()
-			if err != nil {
-				return err
-			}
-
-			operations = append(operations, deleteOps...)
-		} else if !errors.Is(err, ErrNotFound) {
-			return err
+		// Check for TCP, UDP and hairpin load-balancers.
+		for _, suffix := range []string{"tcp", "udp", "hairpin"} {
+			names = append(names, fmt.Sprintf("%s-%s", loadBalancerName, suffix))
 		}
 	}
 
-	// Check if anything to delete.
-	if len(operations) == 0 {
-		return nil
-	}
-
-	// Apply the changes.
-	resp, err := o.client.Transact(ctx, operations...)
+	operations, err := o.loadBalancerDeleteOps(ctx, names...)
 	if err != nil {
 		return err
 	}
 
-	_, err = ovsdb.CheckOperationResults(resp, operations)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return o.transact(ctx, operations)
 }
 
 // GetLoadBalancer gets the OVN database record for the load balancer.
@@ -3530,8 +4115,14 @@ func (o *NB) GetLoadBalancersByStatusUpdate(ctx context.Context, mon ovnSB.Servi
 			return false
 		}
 
+		// IPv6 addresses are stored bracketed in the mappings but not in the service monitor.
 		for k, v := range lb.IPPortMappings {
-			if k == mon.IP && v == fmt.Sprintf("%s:%s", mon.LogicalPort, mon.SrcIP) {
+			if strings.Trim(k, "[]") != mon.IP {
+				continue
+			}
+
+			port, srcIP, ok := strings.Cut(v, ":")
+			if ok && port == mon.LogicalPort && strings.Trim(srcIP, "[]") == mon.SrcIP {
 				return true
 			}
 		}
@@ -3993,6 +4584,9 @@ func (o *NB) GetLogicalRouterRoutes(ctx context.Context, routerName OVNRouter) (
 
 		routerRoute.Prefix = *prefix
 		routerRoute.NextHop = net.ParseIP(route.Nexthop)
+		if route.Nexthop == "discard" {
+			routerRoute.Discard = true
+		}
 
 		if route.OutputPort != nil {
 			routerRoute.Port = OVNRouterPort(*route.OutputPort)

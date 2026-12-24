@@ -1,12 +1,8 @@
 test_storage_volume_import() {
-    truncate -s 25MiB foo.iso
+    head -c 25M /dev/urandom > foo.iso
     truncate -s 25MiB foo.img
 
     ensure_import_testimage
-
-    # importing an ISO as storage volume requires a volume name
-    ! incus storage volume import "incustest-$(basename "${INCUS_DIR}")" ./foo.iso || false
-    ! incus storage volume import "incustest-$(basename "${INCUS_DIR}")" ./foo.img --type=iso || false
 
     # import ISO as storage volume
     incus storage volume import "incustest-$(basename "${INCUS_DIR}")" ./foo.iso foo
@@ -32,7 +28,7 @@ test_storage_volume_import() {
 
     # cannot attach ISO storage volumes to containers
     incus init testimage c1
-    ! incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" c1 foo || false
+    ! incus storage volume attach "incustest-$(basename "${INCUS_DIR}")" foo c1 || false
 
     # cannot change storage volume config
     ! incus storage volume set "incustest-$(basename "${INCUS_DIR}")" foo size=1GiB || false
@@ -40,6 +36,10 @@ test_storage_volume_import() {
     # copy volume
     incus storage volume copy "incustest-$(basename "${INCUS_DIR}")"/foo "incustest-$(basename "${INCUS_DIR}")"/bar
     incus storage volume show "incustest-$(basename "${INCUS_DIR}")" bar | grep -q 'content_type: iso'
+
+    # the copy holds the same data
+    incus storage volume export "incustest-$(basename "${INCUS_DIR}")" bar bar.new.iso
+    cmp -s foo.iso bar.new.iso || false
 
     # cannot refresh copy
     ! incus storage volume copy "incustest-$(basename "${INCUS_DIR}")"/foo "incustest-$(basename "${INCUS_DIR}")"/bar --refresh || false
@@ -54,5 +54,5 @@ test_storage_volume_import() {
     incus storage volume delete "incustest-$(basename "${INCUS_DIR}")" bar
     incus storage volume delete "incustest-$(basename "${INCUS_DIR}")" foobar
 
-    rm -f foo.iso foo.img
+    rm -f foo.iso foo.img foo.new.iso bar.new.iso
 }

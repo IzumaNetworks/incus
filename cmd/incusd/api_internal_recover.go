@@ -8,25 +8,25 @@ import (
 	"net/http"
 	"slices"
 
-	internalInstance "github.com/lxc/incus/v6/internal/instance"
-	internalRecover "github.com/lxc/incus/v6/internal/recover"
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	backupConfig "github.com/lxc/incus/v6/internal/server/backup/config"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/revert"
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	internalRecover "github.com/lxc/incus/v7/internal/recover"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 // Define API endpoints for recover actions.
@@ -137,42 +137,55 @@ func internalRecoverScan(ctx context.Context, s *state.State, userPools []api.St
 	// Used to store a handle to each pool containing user supplied config.
 	pools := make(map[string]storagePools.Pool)
 
+	// Track temporarily mounted pools to unmount when the function has finished.
+	// This way if we are dealing with an existing pool or have successfully created the DB record then
+	// we won't unmount it. As we should leave successfully imported pools mounted.
+	var mountedPoolNames []string
+	defer func() {
+		for _, poolName := range mountedPoolNames {
+			cleanupPool := pools[poolName]
+			if cleanupPool != nil && cleanupPool.ID() == storagePools.PoolIDTemporary {
+				_, _ = cleanupPool.Unmount()
+			}
+		}
+	}()
+
 	// Iterate the pools finding unknown volumes and perform validation.
 	for _, p := range userPools {
 		pool, err := storagePools.LoadByName(s, p.Name)
 		if err != nil {
-			if response.IsNotFoundError(err) {
-				// If the pool DB record doesn't exist, and we are clustered, then don't proceed
-				// any further as we do not support pool DB record recovery when clustered.
-				if s.ServerClustered {
-					return response.BadRequest(errors.New("Storage pool recovery not supported when clustered"))
-				}
-
-				// If pool doesn't exist in DB, initialize a temporary pool with the supplied info.
-				poolInfo := api.StoragePool{
-					Name:           p.Name,
-					Driver:         p.Driver,
-					StoragePoolPut: p.StoragePoolPut,
-					Status:         api.StoragePoolStatusCreated,
-				}
-
-				pool, err = storagePools.NewTemporary(s, &poolInfo)
-				if err != nil {
-					return response.SmartError(fmt.Errorf("Failed to initialize unknown pool %q: %w", p.Name, err))
-				}
-
-				// Populate configuration with default values.
-				err := pool.Driver().FillConfig()
-				if err != nil {
-					return response.SmartError(fmt.Errorf("Failed to evaluate the default configuration values for unknown pool %q: %w", p.Name, err))
-				}
-
-				err = pool.Driver().Validate(poolInfo.Config)
-				if err != nil {
-					return response.SmartError(fmt.Errorf("Failed config validation for unknown pool %q: %w", p.Name, err))
-				}
-			} else {
+			if !response.IsNotFoundError(err) {
 				return response.SmartError(fmt.Errorf("Failed loading existing pool %q: %w", p.Name, err))
+			}
+
+			// If pool doesn't exist in DB, initialize a temporary pool with the supplied info.
+			poolInfo := api.StoragePool{
+				Name:           p.Name,
+				Driver:         p.Driver,
+				StoragePoolPut: p.StoragePoolPut,
+				Status:         api.StoragePoolStatusCreated,
+			}
+
+			pool, err = storagePools.NewTemporary(s, &poolInfo)
+			if err != nil {
+				return response.SmartError(fmt.Errorf("Failed to initialize unknown pool %q: %w", p.Name, err))
+			}
+
+			// When clustered, we don't support per-member pool DB record recovery,
+			// so only allow shared storage pools to be recovered.
+			if s.ServerClustered && !pool.Driver().Info().Remote {
+				return response.BadRequest(fmt.Errorf("Only shared storage pools can be recovered when clustered, pool %q isn't shared", p.Name))
+			}
+
+			// Populate configuration with default values.
+			err := pool.Driver().FillConfig()
+			if err != nil {
+				return response.SmartError(fmt.Errorf("Failed to evaluate the default configuration values for unknown pool %q: %w", p.Name, err))
+			}
+
+			err = pool.Driver().Validate(poolInfo.Config)
+			if err != nil {
+				return response.SmartError(fmt.Errorf("Failed config validation for unknown pool %q: %w", p.Name, err))
 			}
 		}
 
@@ -185,16 +198,9 @@ func internalRecoverScan(ctx context.Context, s *state.State, userPools []api.St
 			return response.SmartError(fmt.Errorf("Failed mounting pool %q: %w", pool.Name(), err))
 		}
 
-		// Unmount pool when done if not existing in DB after function has finished.
-		// This way if we are dealing with an existing pool or have successfully created the DB record then
-		// we won't unmount it. As we should leave successfully imported pools mounted.
+		// Record the pool to be unmounted when the function has finished.
 		if ourMount {
-			defer func() {
-				cleanupPool := pools[pool.Name()]
-				if cleanupPool != nil && cleanupPool.ID() == storagePools.PoolIDTemporary {
-					_, _ = cleanupPool.Unmount()
-				}
-			}()
+			mountedPoolNames = append(mountedPoolNames, pool.Name())
 
 			reverter.Add(func() {
 				cleanupPool := pools[pool.Name()]
@@ -222,15 +228,13 @@ func internalRecoverScan(ctx context.Context, s *state.State, userPools []api.St
 
 			// Look up effective project names for profiles and networks.
 			var profileProjectname string
-			var networkProjectName string
 
-			if projectInfo != nil {
-				profileProjectname = project.ProfileProjectFromRecord(projectInfo)
-				networkProjectName = project.NetworkProjectFromRecord(projectInfo)
-			} else {
+			if projectInfo == nil {
 				addDependencyError(fmt.Errorf("Project %q", projectName))
 				continue // Skip further validation if project is missing.
 			}
+
+			profileProjectname = project.ProfileProjectFromRecord(projectInfo)
 
 			for _, poolVol := range poolVols {
 				if poolVol.Container == nil {
@@ -261,8 +265,11 @@ func internalRecoverScan(ctx context.Context, s *state.State, userPools []api.St
 						continue
 					}
 
+					// Get the effective network project of the NIC (accounts for shared networks).
+					devNetworkProject := project.NetworkProjectForNameFromRecord(projectInfo, devConfig["network"])
+
 					foundNetwork := false
-					for _, n := range projectNetworks[networkProjectName] {
+					for _, n := range projectNetworks[devNetworkProject] {
 						if n.Name == devConfig["network"] {
 							foundNetwork = true
 							break
@@ -339,28 +346,74 @@ func internalRecoverScan(ctx context.Context, s *state.State, userPools []api.St
 				}
 			}
 
+			var poolName, poolDescription, poolDriverName string
+			var poolConfig map[string]string
+
 			if instPoolVol != nil {
 				// Create storage pool DB record from config in the instance.
-				logger.Info("Creating storage pool DB record from instance config", logger.Ctx{"name": instPoolVol.Pool.Name, "description": instPoolVol.Pool.Description, "driver": instPoolVol.Pool.Driver, "config": instPoolVol.Pool.Config})
-				poolID, err = dbStoragePoolCreateAndUpdateCache(ctx, s, instPoolVol.Pool.Name, instPoolVol.Pool.Description, instPoolVol.Pool.Driver, instPoolVol.Pool.Config)
-				if err != nil {
-					return response.SmartError(fmt.Errorf("Failed creating storage pool %q database entry: %w", pool.Name(), err))
-				}
+				poolName = instPoolVol.Pool.Name
+				poolDescription = instPoolVol.Pool.Description
+				poolDriverName = instPoolVol.Pool.Driver
+				poolConfig = instPoolVol.Pool.Config
+				logger.Info("Creating storage pool DB record from instance config", logger.Ctx{"name": poolName, "description": poolDescription, "driver": poolDriverName, "config": poolConfig})
 			} else {
 				// Create storage pool DB record from config supplied by user if not
 				// instance volume pool config found.
-				poolDriverName := pool.Driver().Info().Name
-				poolDriverConfig := pool.Driver().Config()
-				logger.Info("Creating storage pool DB record from user config", logger.Ctx{"name": pool.Name(), "driver": poolDriverName, "config": poolDriverConfig})
-				poolID, err = dbStoragePoolCreateAndUpdateCache(ctx, s, pool.Name(), "", poolDriverName, poolDriverConfig)
-				if err != nil {
-					return response.SmartError(fmt.Errorf("Failed creating storage pool %q database entry: %w", pool.Name(), err))
-				}
+				poolName = pool.Name()
+				poolDriverName = pool.Driver().Info().Name
+				poolConfig = pool.Driver().Config()
+				logger.Info("Creating storage pool DB record from user config", logger.Ctx{"name": poolName, "driver": poolDriverName, "config": poolConfig})
+			}
+
+			poolID, err = dbStoragePoolCreateAndUpdateCache(ctx, s, poolName, poolDescription, poolDriverName, poolConfig)
+			if err != nil {
+				return response.SmartError(fmt.Errorf("Failed creating storage pool %q database entry: %w", pool.Name(), err))
 			}
 
 			reverter.Add(func() {
 				_ = dbStoragePoolDeleteAndUpdateCache(context.Background(), s, pool.Name())
 			})
+
+			// When clustered, add the pool to the other cluster members.
+			// This is only reached for shared storage pools which use the same
+			// member-specific config on every member.
+			if s.ServerClustered {
+				err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					members, err := tx.GetNodes(ctx)
+					if err != nil {
+						return err
+					}
+
+					// Extract the member-specific config keys.
+					memberConfig := map[string]string{}
+					for _, key := range db.NodeSpecificStorageConfig(poolDriverName) {
+						if poolConfig[key] != "" {
+							memberConfig[key] = poolConfig[key]
+						}
+					}
+
+					for _, member := range members {
+						if member.ID == tx.GetNodeID() {
+							continue
+						}
+
+						err = tx.UpdateStoragePoolAfterNodeJoin(poolID, member.ID)
+						if err != nil {
+							return err
+						}
+
+						err = tx.CreateStoragePoolConfig(poolID, member.ID, memberConfig)
+						if err != nil {
+							return err
+						}
+					}
+
+					return nil
+				})
+				if err != nil {
+					return response.SmartError(fmt.Errorf("Failed adding storage pool %q to cluster members: %w", pool.Name(), err))
+				}
+			}
 
 			// Set storage pool node to storagePoolCreated.
 			// Must come before storage pool is loaded from the database.
@@ -537,7 +590,7 @@ func internalRecoverImportInstance(s *state.State, pool storagePools.Pool, proje
 		return nil, nil, errors.New("Invalid instance type")
 	}
 
-	inst, instOp, cleanup, err := instance.CreateInternal(s, *dbInst, nil, false, true)
+	inst, instOp, cleanup, err := instance.CreateInternal(s, *dbInst, nil, false, true, true)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed creating instance record: %w", err)
 	}
@@ -589,7 +642,7 @@ func internalRecoverImportInstanceSnapshot(s *state.State, pool storagePools.Poo
 		Name:         poolVol.Container.Name + internalInstance.SnapshotDelimiter + snap.Name,
 		Profiles:     profiles,
 		Stateful:     snap.Stateful,
-	}, nil, false, true)
+	}, nil, false, true, false)
 	if err != nil {
 		return nil, fmt.Errorf("Failed creating instance snapshot record %q: %w", snap.Name, err)
 	}

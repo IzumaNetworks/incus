@@ -13,18 +13,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/auth"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	instanceDrivers "github.com/lxc/incus/v6/internal/server/instance/drivers"
-	"github.com/lxc/incus/v6/internal/server/locking"
-	"github.com/lxc/incus/v6/internal/server/metrics"
-	"github.com/lxc/incus/v6/internal/server/request"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/server/auth"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	"github.com/lxc/incus/v7/internal/server/metrics"
+	projecthelpers "github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 type metricsCacheEntry struct {
@@ -67,20 +70,26 @@ func allowMetrics(d *Daemon, r *http.Request) response.Response {
 //	    name: project
 //	    description: Project name
 //	    type: string
-//	    example: default
+//	    x-example: default
 //	  - in: query
 //	    name: target
 //	    description: Cluster member name
 //	    type: string
-//	    example: server01
+//	    x-example: server01
 //	responses:
 //	  "200":
 //	    description: Metrics
 //	    schema:
 //	      type: string
 //	      description: Instance metrics
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
 //	  "403":
 //	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "409":
+//	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
 func metricsGet(d *Daemon, r *http.Request) response.Response {
@@ -102,12 +111,21 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 	metricSet := metrics.NewMetricSet(nil)
 
 	var projectNames []string
+	var poolNames []string
 	var intMetrics *metrics.MetricSet
 
 	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Figure out the projects to retrieve.
 		if projectName != "" {
-			projectNames = []string{projectName}
+			// Only existing projects get a cache entry.
+			exists, err := dbCluster.ProjectExists(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
+
+			if exists {
+				projectNames = []string{projectName}
+			}
 		} else {
 			// Get all project names if no specific project requested.
 			projects, err := dbCluster.GetProjects(ctx, tx.Tx())
@@ -121,6 +139,14 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 
+		// Get the storage pool names.
+		var err error
+
+		poolNames, err = tx.GetCreatedStoragePoolNames(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pools: %w", err)
+		}
+
 		// Add internal metrics.
 		intMetrics = internalMetrics(ctx, s, tx)
 
@@ -128,6 +154,33 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 	})
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// Add storage pool metrics (outside of the transaction as it loads the pools).
+	for _, poolName := range poolNames {
+		pool, err := storagePools.LoadByName(s, poolName)
+		if err != nil {
+			logger.Warn("Failed loading storage pool", logger.Ctx{"pool": poolName, "err": err})
+			continue
+		}
+
+		res, err := pool.GetResources()
+		if err != nil {
+			logger.Warn("Failed getting storage pool resources", logger.Ctx{"pool": poolName, "err": err})
+			continue
+		}
+
+		labels := map[string]string{"pool": poolName, "driver": pool.Driver().Info().Name}
+		intMetrics.AddSamples(metrics.StoragePoolUsedBytes, metrics.Sample{Labels: labels, Value: float64(res.Space.Used)})
+		intMetrics.AddSamples(metrics.StoragePoolSizeBytes, metrics.Sample{Labels: labels, Value: float64(res.Space.Total)})
+	}
+
+	// Add cluster member metrics.
+	if s.ServerClustered {
+		err = clusterMemberMetrics(r.Context(), s, intMetrics)
+		if err != nil {
+			logger.Warn("Failed getting cluster member metrics", logger.Ctx{"err": err})
+		}
 	}
 
 	// invalidProjectFilters returns project filters which are either not in cache or have expired.
@@ -196,9 +249,6 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 		return getFilteredMetrics(s, r, compress, metricSet)
 	}
 
-	// Gather information about host interfaces once.
-	hostInterfaces, _ := net.Interfaces()
-
 	var instances []instance.Instance
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return tx.InstanceList(ctx, func(dbInst db.InstanceArgs, p api.Project) error {
@@ -234,7 +284,7 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 		go func(instMetricsCh <-chan instance.Instance) {
 			for inst := range instMetricsCh {
 				projectName := inst.Project().Name
-				instanceMetrics, err := inst.Metrics(hostInterfaces)
+				instanceMetrics, err := inst.Metrics()
 				if err != nil {
 					// Ignore stopped instances.
 					if !errors.Is(err, instanceDrivers.ErrInstanceIsStopped) {
@@ -273,6 +323,13 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 
 	if metricsCache == nil {
 		metricsCache = map[string]metricsCacheEntry{}
+	}
+
+	// Drop the entries of projects that aren't scraped anymore.
+	for project, entry := range metricsCache {
+		if entry.expiry.Before(time.Now()) {
+			delete(metricsCache, project)
+		}
 	}
 
 	updatedProjects := []string{}
@@ -322,6 +379,106 @@ func getFilteredMetrics(s *state.State, r *http.Request, compress bool, metricSe
 	return response.SyncResponsePlain(true, compress, metricSet.String())
 }
 
+// clusterMemberMetrics adds info, status and role metrics for every cluster member.
+func clusterMemberMetrics(ctx context.Context, s *state.State, out *metrics.MetricSet) error {
+	// Without a known leader, still report the members but without a leader role.
+	leaderAddress, err := s.Cluster.LeaderAddress()
+	if err != nil {
+		leaderAddress = ""
+	}
+
+	var raftNodes []db.RaftNode
+	err = s.DB.Node.Transaction(ctx, func(ctx context.Context, tx *db.NodeTx) error {
+		raftNodes, err = tx.GetRaftNodes(ctx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	var members []api.ClusterMember
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		failureDomains, err := tx.GetFailureDomainsNames(ctx)
+		if err != nil {
+			return err
+		}
+
+		memberFailureDomains, err := tx.GetNodesFailureDomains(ctx)
+		if err != nil {
+			return err
+		}
+
+		nodes, err := tx.GetNodes(ctx)
+		if err != nil {
+			return err
+		}
+
+		maxVersion, err := tx.GetNodeMaxVersion(ctx)
+		if err != nil {
+			return err
+		}
+
+		args := db.NodeInfoArgs{
+			LeaderAddress:        leaderAddress,
+			FailureDomains:       failureDomains,
+			MemberFailureDomains: memberFailureDomains,
+			OfflineThreshold:     s.GlobalConfig.OfflineThreshold(),
+			MaxMemberVersion:     maxVersion,
+			RaftNodes:            raftNodes,
+		}
+
+		members = make([]api.ClusterMember, 0, len(nodes))
+		for _, node := range nodes {
+			member, err := db.APINodeInfo{NodeInfo: node}.ToAPI(ctx, tx, args)
+			if err != nil {
+				return err
+			}
+
+			members = append(members, *member)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, member := range members {
+		out.AddSamples(metrics.ClusterMemberInfo, metrics.Sample{
+			Labels: map[string]string{"member": member.ServerName, "architecture": member.Architecture, "failure_domain": member.FailureDomain},
+			Value:  1,
+		})
+
+		for _, status := range []string{"online", "offline", "blocked", "evacuated", "evacuating", "restoring"} {
+			value := float64(0)
+			if strings.EqualFold(member.Status, status) {
+				value = 1
+			}
+
+			out.AddSamples(metrics.ClusterMemberStatus, metrics.Sample{
+				Labels: map[string]string{"member": member.ServerName, "status": status},
+				Value:  value,
+			})
+		}
+
+		for _, role := range member.Roles {
+			out.AddSamples(metrics.ClusterMemberRole, metrics.Sample{
+				Labels: map[string]string{"member": member.ServerName, "role": role},
+				Value:  1,
+			})
+		}
+
+		for _, group := range member.Groups {
+			out.AddSamples(metrics.ClusterMemberGroup, metrics.Sample{
+				Labels: map[string]string{"member": member.ServerName, "group": group},
+				Value:  1,
+			})
+		}
+	}
+
+	return nil
+}
+
 func internalMetrics(ctx context.Context, s *state.State, tx *db.ClusterTx) *metrics.MetricSet {
 	out := metrics.NewMetricSet(nil)
 
@@ -339,6 +496,110 @@ func internalMetrics(ctx context.Context, s *state.State, tx *db.ClusterTx) *met
 	} else {
 		// Total number of operations
 		out.AddSamples(metrics.OperationsTotal, metrics.Sample{Value: float64(len(operations))})
+	}
+
+	// Project metrics.
+	projects, err := dbCluster.GetProjects(ctx, tx.Tx())
+	if err != nil {
+		logger.Warn("Failed to get projects", logger.Ctx{"err": err})
+	} else {
+		for _, p := range projects {
+			project, err := p.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				logger.Warn("Failed to convert project", logger.Ctx{"project": p.Name, "err": err})
+				continue
+			}
+
+			containerType := instancetype.Container
+			containers, err := dbCluster.GetInstances(ctx, tx.Tx(), dbCluster.InstanceFilter{Project: &p.Name, Type: &containerType})
+			if err != nil {
+				logger.Warn("Failed to get container count", logger.Ctx{"project": p.Name, "err": err})
+			} else {
+				out.AddSamples(metrics.ProjectResourcesTotal, metrics.Sample{
+					Labels: map[string]string{"project": p.Name, "resource": "containers"},
+					Value:  float64(len(containers)),
+				})
+			}
+
+			vmType := instancetype.VM
+			vms, err := dbCluster.GetInstances(ctx, tx.Tx(), dbCluster.InstanceFilter{Project: &p.Name, Type: &vmType})
+			if err != nil {
+				logger.Warn("Failed to get VM count", logger.Ctx{"project": p.Name, "err": err})
+			} else {
+				out.AddSamples(metrics.ProjectResourcesTotal, metrics.Sample{
+					Labels: map[string]string{"project": p.Name, "resource": "virtual-machines"},
+					Value:  float64(len(vms)),
+				})
+			}
+
+			images, err := dbCluster.GetImages(ctx, tx.Tx(), dbCluster.ImageFilter{Project: &p.Name})
+			if err != nil {
+				logger.Warn("Failed to get image count", logger.Ctx{"project": p.Name, "err": err})
+			} else {
+				out.AddSamples(metrics.ProjectResourcesTotal, metrics.Sample{
+					Labels: map[string]string{"project": p.Name, "resource": "images"},
+					Value:  float64(len(images)),
+				})
+			}
+
+			profiles, err := dbCluster.GetProfiles(ctx, tx.Tx(), dbCluster.ProfileFilter{Project: &p.Name})
+			if err != nil {
+				logger.Warn("Failed to get profile count", logger.Ctx{"project": p.Name, "err": err})
+			} else {
+				out.AddSamples(metrics.ProjectResourcesTotal, metrics.Sample{
+					Labels: map[string]string{"project": p.Name, "resource": "profiles"},
+					Value:  float64(len(profiles)),
+				})
+			}
+
+			networks, err := tx.GetNetworks(ctx, p.Name)
+			if err != nil {
+				logger.Warn("Failed to get network count", logger.Ctx{"project": p.Name, "err": err})
+			} else {
+				out.AddSamples(metrics.ProjectResourcesTotal, metrics.Sample{
+					Labels: map[string]string{"project": p.Name, "resource": "networks"},
+					Value:  float64(len(networks)),
+				})
+			}
+
+			volumes, err := tx.GetCustomVolumesInProject(ctx, p.Name)
+			if err != nil {
+				logger.Warn("Failed to get storage volume count", logger.Ctx{"project": p.Name, "err": err})
+			} else {
+				out.AddSamples(metrics.ProjectResourcesTotal, metrics.Sample{
+					Labels: map[string]string{"project": p.Name, "resource": "storage-volumes"},
+					Value:  float64(len(volumes)),
+				})
+			}
+
+			hasLimits := false
+			for limitKey := range project.Config {
+				if strings.HasPrefix(limitKey, "limits.") {
+					hasLimits = true
+					break
+				}
+			}
+
+			if hasLimits {
+				allocations, err := projecthelpers.GetCurrentAllocations(ctx, tx, p.Name)
+				if err != nil {
+					logger.Warn("Failed to get project allocations", logger.Ctx{"project": p.Name, "err": err})
+					continue
+				}
+
+				for resource, alloc := range allocations {
+					out.AddSamples(metrics.ProjectLimit, metrics.Sample{
+						Labels: map[string]string{"project": p.Name, "resource": resource},
+						Value:  float64(alloc.Limit),
+					})
+
+					out.AddSamples(metrics.ProjectUsage, metrics.Sample{
+						Labels: map[string]string{"project": p.Name, "resource": resource},
+						Value:  float64(alloc.Usage),
+					})
+				}
+			}
+		}
 	}
 
 	// Daemon uptime
@@ -383,13 +644,13 @@ func internalMetrics(ctx context.Context, s *state.State, tx *db.ClusterTx) *met
 				return net.DialTimeout("tcp", "127.0.0.1:9100", 50*time.Millisecond)
 			},
 			DisableKeepAlives:     true,
-			ExpectContinueTimeout: time.Second * 3,
-			ResponseHeaderTimeout: time.Second * 3,
+			ExpectContinueTimeout: time.Second * 5,
+			ResponseHeaderTimeout: time.Second * 5,
 		}
 
 		resp, err := client.Get("http://incus-os/metrics")
 		if err == nil {
-			defer resp.Body.Close()
+			defer logger.WarnOnError(resp.Body.Close, "Failed to close response body")
 
 			osMetrics, err := io.ReadAll(resp.Body)
 			if err == nil {

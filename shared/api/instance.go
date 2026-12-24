@@ -85,6 +85,12 @@ type InstancePost struct {
 	// Example: false
 	Live bool `json:"live" yaml:"live"`
 
+	// Whether to transfer a running instance incrementally
+	// Example: false
+	//
+	// API extension: instance_refresh_migration
+	Refresh bool `json:"refresh" yaml:"refresh"`
+
 	// Whether snapshots should be discarded (migration only)
 	// Example: false
 	InstanceOnly bool `json:"instance_only" yaml:"instance_only"`
@@ -114,19 +120,25 @@ type InstancePost struct {
 	// Example: {"security.nesting": "true"}
 	//
 	// API extension: instance_move_config
-	Config ConfigMap
+	Config ConfigMap `json:"config" yaml:"config"`
 
 	// Instance devices.
 	// Example: {"root": {"type": "disk", "pool": "default", "path": "/"}}
 	//
 	// API extension: instance_move_config
-	Devices map[string]map[string]string
+	Devices DevicesMap `json:"devices" yaml:"devices"`
 
 	// List of profiles applied to the instance.
 	// Example: ["default"]
 	//
 	// API extension: instance_move_config
-	Profiles []string
+	Profiles []string `json:"profiles" yaml:"profiles"`
+
+	// Whether to leave the instance paused on the source once a live migration completes (migration only)
+	// Example: false
+	//
+	// API extension: instance_migration_keep_paused
+	KeepPaused bool `json:"keep_paused,omitempty" yaml:"keep_paused,omitempty"`
 }
 
 // InstancePostTarget represents the migration target host and operation.
@@ -164,7 +176,7 @@ type InstancePut struct {
 
 	// Instance devices (see doc/instances.md)
 	// Example: {"root": {"type": "disk", "pool": "default", "path": "/"}}
-	Devices map[string]map[string]string `json:"devices" yaml:"devices"`
+	Devices DevicesMap `json:"devices" yaml:"devices"`
 
 	// Whether the instance is ephemeral (deleted on shutdown)
 	// Example: false
@@ -177,6 +189,10 @@ type InstancePut struct {
 	// If set, instance will be restored to the provided snapshot name
 	// Example: snap0
 	Restore string `json:"restore,omitempty" yaml:"restore,omitempty"`
+
+	// Whether only the instances disk should be restored
+	// Example: false
+	DiskOnly bool `json:"disk_only,omitempty" yaml:"disk_only,omitempty"`
 
 	// Whether the instance currently has saved state on disk
 	// Example: false
@@ -226,7 +242,7 @@ type Instance struct {
 
 	// Expanded devices (all profiles and local devices merged)
 	// Example: {"root": {"type": "disk", "pool": "default", "path": "/"}}
-	ExpandedDevices map[string]map[string]string `json:"expanded_devices,omitempty" yaml:"expanded_devices,omitempty"`
+	ExpandedDevices DevicesMap `json:"expanded_devices,omitempty" yaml:"expanded_devices,omitempty"`
 
 	// Instance name
 	// Example: foo

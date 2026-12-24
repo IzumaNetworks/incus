@@ -2,16 +2,14 @@ package main
 
 import (
 	"errors"
-	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
 
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/shared/api"
-	config "github.com/lxc/incus/v6/shared/cliconfig"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
 )
 
 // Rebuild.
@@ -21,63 +19,35 @@ type cmdRebuild struct {
 	flagForce bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdRebuild) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("rebuild", i18n.G("[<remote>:]<image> [<remote>:]<instance>"))
-	cmd.Short = i18n.G("Rebuild instances")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Wipe the instance root disk and re-initialize with a new image (or empty volume).`))
+var cmdRebuildUsage = u.Usage{u.Either(u.Flag("empty"), u.RemoteImage), u.Instance.Remote()}
 
-	cmd.RunE = c.Run
-	cmd.Flags().BoolVar(&c.flagEmpty, "empty", false, i18n.G("Rebuild as an empty instance"))
-	cmd.Flags().BoolVarP(&c.flagForce, "force", "f", false, i18n.G("If an instance is running, stop it and then rebuild it"))
+func (c *cmdRebuild) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("rebuild", cmdRebuildUsage...)
+	cmd.Short = i18n.G("Rebuild instances")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Wipe the instance root disk and re-initialize with a new image (or empty volume).`,
+	))
+
+	cmd.RunE = c.run
+	cli.AddBoolFlag(cmd.Flags(), &c.flagEmpty, "empty", i18n.G("Rebuild as an empty instance"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("If an instance is running, stop it and then rebuild it"))
 
 	return cmd
 }
 
-func (c *cmdRebuild) rebuild(conf *config.Config, args []string) error {
-	var name, image, remote, iremote string
-	var err error
-
-	if len(args) <= 0 {
-		return errors.New(i18n.G("Missing instance name"))
-	}
-
-	if len(args) == 1 {
-		remote, name, err = conf.ParseRemote(args[0])
-		if err != nil {
-			return err
-		}
-	} else if len(args) == 2 {
-		iremote, image, err = conf.ParseRemote(args[0])
-		if err != nil {
-			return err
-		}
-
-		remote, name, err = conf.ParseRemote(args[1])
-		if err != nil {
-			return err
-		}
-	}
-
-	if c.flagEmpty {
-		if len(args) > 1 {
-			return errors.New(i18n.G("--empty cannot be combined with an image name"))
-		}
-	}
-
-	d, err := conf.GetInstanceServer(remote)
+func (c *cmdRebuild) run(cmd *cobra.Command, args []string) error {
+	conf := c.global.conf
+	parsed, err := c.global.Parse(cmdRebuildUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	// We are not rebuilding just a snapshot but an instance
-	if strings.Contains(name, instance.SnapshotDelimiter) {
-		return fmt.Errorf(i18n.G("Instance snapshots cannot be rebuilt: %s"), name)
-	}
+	d := parsed[1].RemoteServer
+	remoteName := parsed[1].RemoteName
+	instanceName := parsed[1].RemoteObject.String
 
-	current, _, err := d.GetInstance(name)
+	current, _, err := d.GetInstance(instanceName)
 	if err != nil {
 		return err
 	}
@@ -90,7 +60,7 @@ func (c *cmdRebuild) rebuild(conf *config.Config, args []string) error {
 		}
 
 		// Update the instance.
-		op, err := d.UpdateInstanceState(name, req, "")
+		op, err := d.UpdateInstanceState(instanceName, req, "")
 		if err != nil {
 			return err
 		}
@@ -117,24 +87,21 @@ func (c *cmdRebuild) rebuild(conf *config.Config, args []string) error {
 		Source: api.InstanceSource{},
 	}
 
-	if !c.flagEmpty {
-		if image == "" && iremote == "" {
-			return errors.New(i18n.G("You need to specify an image name or use --empty"))
-		}
+	if parsed[0].BranchID == 1 {
+		imgRemoteName := parsed[0].List[0].Get(conf.DefaultRemote)
 
-		iremote, image := guessImage(conf, d, remote, iremote, image)
-		imgRemote, imgInfo, err := getImgInfo(d, conf, iremote, remote, image, &req.Source)
+		imgServer, imgInfo, err := getImgInfo(d, conf, imgRemoteName, remoteName, parsed[0].List[1].String, &req.Source)
 		if err != nil {
 			return err
 		}
 
-		if conf.Remotes[iremote].Protocol == "incus" {
+		if conf.Remotes[imgRemoteName].Protocol == "incus" {
 			if imgInfo.Type != "virtual-machine" && current.Type == "virtual-machine" {
 				return errors.New(i18n.G("Asked for a VM but image is of type container"))
 			}
 		}
 
-		op, err := d.RebuildInstanceFromImage(imgRemote, *imgInfo, name, req)
+		op, err := d.RebuildInstanceFromImage(imgServer, *imgInfo, instanceName, req)
 		if err != nil {
 			return err
 		}
@@ -158,13 +125,8 @@ func (c *cmdRebuild) rebuild(conf *config.Config, args []string) error {
 
 		progress.Done("")
 	} else {
-		// This is a rebuild as an empty instance
-		if image != "" || iremote != "" {
-			return errors.New(i18n.G("Can't use an image with --empty"))
-		}
-
 		req.Source.Type = "none"
-		op, err := d.RebuildInstance(name, req)
+		op, err := d.RebuildInstance(instanceName, req)
 		if err != nil {
 			return err
 		}
@@ -182,7 +144,7 @@ func (c *cmdRebuild) rebuild(conf *config.Config, args []string) error {
 		}
 
 		// Update the instance.
-		op, err := d.UpdateInstanceState(name, req, "")
+		op, err := d.UpdateInstanceState(instanceName, req, "")
 		if err != nil {
 			return err
 		}
@@ -202,22 +164,6 @@ func (c *cmdRebuild) rebuild(conf *config.Config, args []string) error {
 			progress.Done("")
 			return err
 		}
-	}
-
-	return nil
-}
-
-// Run runs the actual command logic.
-func (c *cmdRebuild) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-	if len(args) == 0 {
-		_ = cmd.Usage()
-		return nil
-	}
-
-	err := c.rebuild(conf, args)
-	if err != nil {
-		return err
 	}
 
 	return nil

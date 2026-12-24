@@ -38,12 +38,12 @@ See the following how-to guides for additional information:
 Where the Incus data is stored depends on the configuration and the selected storage driver.
 Depending on the storage driver that is used, Incus can either share the file system with its host or keep its data separate.
 
-| Storage location         | Directory | Btrfs    | LVM (all) | ZFS      | Ceph (all) | LINSTOR  |
-| :---                     | :---      | :---     | :---      | :---     | :---       | :---     |
-| Shared with the host     | &#x2713;  | &#x2713; | -         | &#x2713; | -          | -        |
-| Dedicated disk/partition | -         | &#x2713; | &#x2713;  | &#x2713; | -          | &#x2713; |
-| Loop disk                | -         | &#x2713; | &#x2713;  | &#x2713; | -          | &#x2713; |
-| Remote storage           | -         | -        | &#x2713;  | -        | &#x2713;   | &#x2713; |
+| Storage location         | Directory | Btrfs    | LVM (all) | ZFS      | Ceph (all) | LINSTOR  | TrueNAS  |
+| :---                     | :---      | :---     | :---      | :---     | :---       | :---     | :---     |
+| Shared with the host     | &#x2713;  | &#x2713; | -         | &#x2713; | -          | -        | -        |
+| Dedicated disk/partition | -         | &#x2713; | &#x2713;  | &#x2713; | -          | &#x2713; | -        |
+| Loop disk                | -         | &#x2713; | &#x2713;  | &#x2713; | -          | &#x2713; | -        |
+| Remote storage           | -         | -        | &#x2713;  | -        | &#x2713;   | &#x2713; | &#x2713; |
 
 #### Shared with the host
 
@@ -62,9 +62,19 @@ This option is supported for the `btrfs` driver, the `lvm` driver, the `zfs` dri
 
 Incus can create a loop file on your main drive and have the selected storage driver use that.
 This method is functionally similar to using a disk or partition, but it uses a large file on your main drive instead.
-This means that every write must go through the storage driver and your main drive's file system, which leads to decreased performance.
 
 The loop files reside in `/var/lib/incus/disks/`.
+
+```{note}
+Every write must go through the storage driver and your main drive's
+file system, which leads to decreased performance.
+
+When the host file system is also copy-on-write (`btrfs` or `zfs`),
+every commit inside the loop file has to be committed again by the host
+file system, so synchronous write workloads can issue several times the
+physical writes they would on a dedicated disk or partition. On SSDs,
+this costs endurance, not just throughput.
+```
 
 Loop files usually cannot be shrunk.
 They will grow up to the configured limit, but deleting instances or images will not cause the file to shrink.
@@ -136,6 +146,7 @@ Storage volumes can be of the following types:
 `custom`
 : You can add one or more custom storage volumes to hold data that you want to store separately from your instances.
   Custom storage volumes can be shared between instances, and they are retained until you delete them.
+  The exception are volumes attached to an instance with `dependent=true`, which are deleted together with that instance.
 
   You can also use custom storage volumes to hold your backups or images.
 
@@ -178,6 +189,9 @@ Instead, applications can access a storage bucket directly using its URL.
 Each storage bucket is assigned one or more access keys, which the applications must use to access it.
 
 Storage buckets can be located on local storage (with `dir`, `btrfs`, `lvm` or `zfs` pools) or on remote storage (with `cephobject` pools).
+
+In a cluster, storage buckets on local storage belong to a single cluster member and their data is not replicated.
+See {ref}`howto-storage-buckets-cluster` for more information.
 
 To enable storage buckets for local storage pool drivers and allow applications to access the buckets via the S3 protocol, you must configure the {config:option}`server-core:core.storage_buckets_address` server setting.
 

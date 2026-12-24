@@ -139,13 +139,13 @@ test_config_profiles() {
     # check that various profile application mechanisms work
     incus profile create one
     incus profile create two
-    incus profile assign foo one,two
+    incus profile assign foo one two
     [ "$(incus list -f json foo | jq -r '.[0].profiles | join(" ")')" = "one two" ]
-    incus profile assign foo ""
+    incus profile assign foo --no-profiles
     [ "$(incus list -f json foo | jq -r '.[0].profiles | join(" ")')" = "" ]
     incus profile apply foo one # backwards compat check with `incus profile apply`
     [ "$(incus list -f json foo | jq -r '.[0].profiles | join(" ")')" = "one" ]
-    incus profile assign foo ""
+    incus profile assign foo --no-profiles
     incus profile add foo one
     [ "$(incus list -f json foo | jq -r '.[0].profiles | join(" ")')" = "one" ]
     incus profile remove foo one
@@ -174,7 +174,7 @@ test_config_profiles() {
 
     incus profile set unconfined raw.lxc "lxc.apparmor.profile=unconfined"
 
-    incus profile assign foo onenic,unconfined
+    incus profile assign foo onenic unconfined
 
     # test profile rename
     incus profile create foo
@@ -262,7 +262,7 @@ test_config_profiles() {
     incus delete foo
 
     incus init testimage foo -s "incustest-$(basename "${INCUS_DIR}")"
-    incus profile assign foo onenic,unconfined
+    incus profile assign foo onenic unconfined
     incus start foo
 
     if [ -e /sys/module/apparmor ]; then
@@ -272,6 +272,38 @@ test_config_profiles() {
 
     incus stop foo --force
     incus delete foo
+}
+
+test_config_device_names() {
+    incus init --empty c1
+
+    # Device names are limited to QEMU identifier characters on all instance types and in profiles.
+    incus config device add c1 "a.b-c_d" none
+    ! incus config device add c1 "a:b" none || false
+    ! incus config device add c1 "a,b" none || false
+    incus profile create p1
+    ! incus profile device add p1 "a:b" none || false
+    incus profile delete p1
+
+    # Volatile keys of a device cover neither the instance itself nor a device extending its name.
+    incus config device add c1 foo none
+    incus config device add c1 foo.bar none
+    incus config device add c1 last_state none
+
+    # A device can't take over the volatile keys of another device though.
+    ! incus config device add c1 foo.last_state none || false
+    ! incus config device add c1 foo.last_state.vf none || false
+    ! incus config device add c1 foo.io none || false
+    incus config device add c1 x.last_state none
+    ! incus config device add c1 x none || false
+    incus config device remove c1 x.last_state
+    incus config set c1 volatile.foo.hwaddr=00:16:3e:11:22:33 volatile.foo.bar.hwaddr=00:16:3e:44:55:66 volatile.last_state.power=STOPPED
+    incus config device remove c1 foo last_state
+    [ "$(incus config get c1 volatile.foo.hwaddr)" = "" ]
+    [ "$(incus config get c1 volatile.foo.bar.hwaddr)" = "00:16:3e:44:55:66" ]
+    [ "$(incus config get c1 volatile.last_state.power)" = "STOPPED" ]
+
+    incus delete -f c1
 }
 
 test_config_edit() {
@@ -345,10 +377,10 @@ test_property() {
     # This will create a snapshot named 'snap0'
     incus storage volume snapshot create "${storage_pool}" "${storage_volume}"
 
-    incus storage volume set "${storage_pool}" "${storage_volume}"/snap0 expires_at="2024-03-23T17:38:37.753398689-04:00" --property
-    incus storage volume snapshot show "${storage_pool}" "${storage_volume}/snap0" | grep 'expires_at: 2024-03-23T17:38:37.753398689-04:00'
+    incus storage volume set "${storage_pool}" "${storage_volume}"/snap0 expires_at="2052-03-23T17:38:37.753398689-04:00" --property
+    incus storage volume snapshot show "${storage_pool}" "${storage_volume}" snap0 | grep 'expires_at: 2052-03-23T17:38:37.753398689-04:00'
     incus storage volume unset "${storage_pool}" "${storage_volume}"/snap0 expires_at --property
-    incus storage volume snapshot show "${storage_pool}" "${storage_volume}/snap0" | grep 'expires_at: 0001-01-01T00:00:00Z'
+    incus storage volume snapshot show "${storage_pool}" "${storage_volume}" snap0 | grep 'expires_at: 0001-01-01T00:00:00Z'
 
     incus delete -f c1
     incus storage volume delete "${storage_pool}" "${storage_volume}"
@@ -369,10 +401,10 @@ test_config_edit_container_snapshot_pool_config() {
         incus storage volume edit "$storage_pool" container/c1
     incus storage volume show "$storage_pool" container/c1 | grep -q 'description: bar'
     # edit the container snapshot volume name
-    incus storage volume snapshot show "$storage_pool" container/c1/s1 |
+    incus storage volume snapshot show "$storage_pool" container/c1 s1 |
         sed 's/^description:.*/description: baz/' |
         incus storage volume edit "$storage_pool" container/c1/s1
-    incus storage volume snapshot show "$storage_pool" container/c1/s1 | grep -q 'description: baz'
+    incus storage volume snapshot show "$storage_pool" container/c1 s1 | grep -q 'description: baz'
     incus delete c1
 }
 

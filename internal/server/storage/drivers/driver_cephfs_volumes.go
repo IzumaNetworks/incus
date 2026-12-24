@@ -9,20 +9,23 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/migration"
-	"github.com/lxc/incus/v6/internal/rsync"
-	"github.com/lxc/incus/v6/internal/server/backup"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/units"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/google/uuid"
+
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/linux"
+	"github.com/lxc/incus/v7/internal/migration"
+	"github.com/lxc/incus/v7/internal/rsync"
+	"github.com/lxc/incus/v7/internal/server/backup"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // CreateVolume creates a new storage volume on disk.
@@ -67,8 +70,8 @@ func (d *cephfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.O
 }
 
 // CreateVolumeFromBackup re-creates a volume from its exported state.
-func (d *cephfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
-	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, op)
+func (d *cephfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData io.ReadSeeker, basePrefix string, op *operations.Operation) (VolumePostHook, revert.Hook, error) {
+	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
 }
 
 // CreateVolumeFromCopy copies an existing storage volume (with or without snapshots) into a new volume.
@@ -201,7 +204,7 @@ func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, 
 				wrapper = localMigration.ProgressTracker(op, "fs_progress", snapshot.GetName())
 			}
 
-			err = rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+			err = rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features, false)
 			if err != nil {
 				return err
 			}
@@ -233,7 +236,7 @@ func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, 
 			wrapper = localMigration.ProgressTracker(op, "fs_progress", vol.name)
 		}
 
-		return rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features)
+		return rsync.Recv(path, conn, wrapper, volTargetArgs.MigrationType.Features, false)
 	}, op)
 	if err != nil {
 		return err
@@ -343,7 +346,7 @@ func (d *cephfs) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: Size/quota of the storage volume
 
 	// gendoc:generate(entity=storage_volume_cephfs, group=common, key=snapshots.expiry)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -351,7 +354,7 @@ func (d *cephfs) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 	//  shortdesc: {{snapshot_expiry_format}}
 
 	// gendoc:generate(entity=storage_volume_cephfs, group=common, key=snapshots.expiry.manual)
-	//
+	// {{snapshot_expiry_detail}}
 	// ---
 	//  type: string
 	//  condition: custom volume
@@ -387,7 +390,7 @@ func (d *cephfs) UpdateVolume(vol Volume, changedConfig map[string]string) error
 		}
 	}
 
-	return nil
+	return d.updateVolume(vol, changedConfig)
 }
 
 // GetVolumeUsage returns the disk space usage of a volume.
@@ -397,7 +400,7 @@ func (d *cephfs) GetVolumeUsage(vol Volume) (int64, error) {
 		return -1, ErrNotSupported
 	}
 
-	out, err := subprocess.RunCommand("getfattr", "-n", "ceph.quota.max_bytes", "--only-values", GetVolumeMountPath(d.name, vol.volType, vol.name))
+	out, err := subprocess.RunCommand("getfattr", "-n", "ceph.dir.rbytes", "--only-values", GetVolumeMountPath(d.name, vol.volType, vol.name))
 	if err != nil {
 		return -1, err
 	}
@@ -471,7 +474,7 @@ func (d *cephfs) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Ope
 // RenameVolume renames the volume and all related filesystem entries.
 func (d *cephfs) RenameVolume(vol Volume, newVolName string, op *operations.Operation) error {
 	// Create the parent directory.
-	err := createParentSnapshotDirIfMissing(d.name, vol.volType, newVolName)
+	err := CreateParentSnapshotDirIfMissing(d.name, vol.volType, newVolName)
 	if err != nil {
 		return err
 	}
@@ -570,8 +573,42 @@ func (d *cephfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *
 }
 
 // BackupVolume creates an exported version of a volume.
-func (d *cephfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, optimized bool, snapshots []string, op *operations.Operation) error {
-	return genericVFSBackupVolume(d, vol, writer, snapshots, op)
+func (d *cephfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots []string, op *operations.Operation) error {
+	// Read from a temporary snapshot so the export is consistent while the volume is in use.
+	snapshotPath, cleanup, err := d.readonlySnapshot(vol)
+	if err != nil {
+		// Snapshots can be disabled on the Ceph side, export the live volume then.
+		d.logger.Warn("Failed creating a read-only snapshot, exporting the live volume", logger.Ctx{"volName": vol.name, "err": err})
+	} else {
+		defer cleanup()
+
+		vol.mountCustomPath = snapshotPath
+	}
+
+	return genericVFSBackupVolume(d, vol, writer, basePrefix, snapshots, op)
+}
+
+// readonlySnapshot creates a temporary snapshot of the volume, returning its path and a cleanup function.
+func (d *cephfs) readonlySnapshot(vol Volume) (string, revert.Hook, error) {
+	sourcePath := vol.MountPath()
+	cephSnapPath := filepath.Join(sourcePath, ".snap", fmt.Sprintf("temp_ro-%s", uuid.New().String()))
+
+	// Flush dirty data to the MDS as mksnap doesn't wait for client writeback.
+	_ = linux.SyncFS(sourcePath)
+
+	err := os.Mkdir(cephSnapPath, 0o711)
+	if err != nil {
+		return "", nil, fmt.Errorf("Failed to create directory %q: %w", cephSnapPath, err)
+	}
+
+	cleanup := func() {
+		err := os.Remove(cephSnapPath)
+		if err != nil {
+			d.logger.Warn("Failed deleting read-only snapshot", logger.Ctx{"snapshot": cephSnapPath, "err": err})
+		}
+	}
+
+	return cephSnapPath, cleanup, nil
 }
 
 // CreateVolumeSnapshot creates a new snapshot.
@@ -582,13 +619,16 @@ func (d *cephfs) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) 
 	sourcePath := GetVolumeMountPath(d.name, snapVol.volType, parentName)
 	cephSnapPath := filepath.Join(sourcePath, ".snap", snapName)
 
+	// Flush dirty data to the MDS as mksnap doesn't wait for client writeback.
+	_ = linux.SyncFS(sourcePath)
+
 	err := os.Mkdir(cephSnapPath, 0o711)
 	if err != nil {
 		return fmt.Errorf("Failed to create directory '%s': %w", cephSnapPath, err)
 	}
 
 	// Create the parent directory.
-	err = createParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
+	err = CreateParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
 	if err != nil {
 		return err
 	}
@@ -703,4 +743,10 @@ func (d *cephfs) RenameVolumeSnapshot(snapVol Volume, newSnapshotName string, op
 	}
 
 	return nil
+}
+
+// IsImageCloneSourceReady checks if the image clone source is ready.
+func (d *cephfs) IsImageCloneSourceReady(vol Volume) (bool, error) {
+	// TODO: Further implementation required
+	return true, nil
 }

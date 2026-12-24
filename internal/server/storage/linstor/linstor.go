@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"strings"
+	"net/url"
+	"time"
 
 	linstorClient "github.com/LINBIT/golinstor/client"
 
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Client represents an HTTP Linstor client.
@@ -51,19 +54,20 @@ func (linstorLogger) Warnf(str string, args ...any) {
 func NewClient(controllerConnection, sslCACert, sslClientCert, sslClientKey string) (*Client, error) {
 	logger.Info("Creating new Linstor client", logger.Ctx{"controllerConnection": controllerConnection})
 
-	// Configure the client HTTP transport.
-	httpTransport := &http.Transport{}
+	// Configure the client HTTP transport, bounding the dial so a silent controller fails over to the next one.
+	httpTransport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
 
 	// If a CA cert is provided, use it to validate the server certificates.
 	if sslCACert != "" {
 		rootCAs := x509.NewCertPool()
-		certBlock, _ := pem.Decode([]byte(sslCACert))
-		caCert, err := x509.ParseCertificate(certBlock.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("Failed to create Linstor client: %w", err)
+		ok := rootCAs.AppendCertsFromPEM([]byte(sslCACert))
+		if !ok {
+			return nil, errors.New("Failed to create Linstor client: Invalid CA")
 		}
 
-		rootCAs.AddCert(caCert)
 		httpTransport.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
 	}
 
@@ -77,10 +81,53 @@ func NewClient(controllerConnection, sslCACert, sslClientCert, sslClientKey stri
 		httpTransport.TLSClientConfig.Certificates = []tls.Certificate{clientCert}
 	}
 
-	// Setup the Linstor client.
-	httpClient := &http.Client{Transport: httpTransport}
-	controllerUrls := strings.Split(controllerConnection, ",")
-	c, err := linstorClient.NewClient(linstorClient.Controllers(controllerUrls), linstorClient.HTTPClient(httpClient), linstorClient.Log(linstorLogger{}))
+	// Setup the Linstor client, bounding requests so a stalled controller can't hang callers forever.
+	httpClient := &http.Client{Transport: httpTransport, Timeout: 5 * time.Minute}
+
+	parseConnection := func(connection string) (*url.URL, error) {
+		u, err := url.Parse(connection)
+		if err != nil {
+			_, _, err := net.SplitHostPort(connection)
+			if err != nil {
+				// Assume we only got an IP address or hostname.
+				return url.Parse("http://" + net.JoinHostPort(connection, "3370"))
+			}
+
+			// Assume we got an IP address and port combination.
+			return url.Parse("http://" + connection)
+		}
+
+		// Handle missing scheme.
+		if u.Scheme == "" {
+			u.Scheme = "http"
+		}
+
+		// Handle missing path.
+		if u.Host == "" {
+			u.Host = u.Path
+			u.Path = ""
+		}
+
+		// Add in the port if missing.
+		_, _, err = net.SplitHostPort(u.Host)
+		if err != nil {
+			u.Host = net.JoinHostPort(u.Host, "3370")
+		}
+
+		return u, nil
+	}
+
+	controllerURLs := []*url.URL{}
+	for _, connection := range util.SplitNTrimSpace(controllerConnection, ",", -1, true) {
+		u, err := parseConnection(connection)
+		if err != nil {
+			return nil, fmt.Errorf("Bad URL: %w", err)
+		}
+
+		controllerURLs = append(controllerURLs, u)
+	}
+
+	c, err := linstorClient.NewClient(linstorClient.BaseURL(controllerURLs...), linstorClient.HTTPClient(httpClient), linstorClient.Log(linstorLogger{}))
 	if err != nil {
 		return nil, fmt.Errorf("Failed to create Linstor client: %w", err)
 	}

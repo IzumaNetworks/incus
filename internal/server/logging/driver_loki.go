@@ -17,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/state"
-	"github.com/lxc/incus/v6/shared/api"
-	localtls "github.com/lxc/incus/v6/shared/tls"
+	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	localtls "github.com/lxc/incus/v7/shared/tls"
 )
 
 // This is a modified version of https://github.com/grafana/loki/blob/v1.6.1/pkg/promtail/client/.
@@ -61,6 +63,7 @@ type LokiLogger struct {
 	quit    chan struct{}
 	once    sync.Once
 	entries chan entry
+	dropped atomic.Uint64
 	wg      sync.WaitGroup
 }
 
@@ -112,7 +115,7 @@ func NewLokiLogger(s *state.State, name string) (*LokiLogger, error) {
 		},
 		client:  &http.Client{},
 		ctx:     s.ShutdownCtx,
-		entries: make(chan entry),
+		entries: make(chan entry, 1024), // Queue while a batch is being sent.
 		quit:    make(chan struct{}),
 	}
 
@@ -199,6 +202,11 @@ func (l *LokiLogger) sendBatch(batch *batch) {
 			// Try to send the message.
 			status, err = l.send(l.ctx, buf)
 			if err == nil {
+				dropped := l.dropped.Swap(0)
+				if dropped > 0 {
+					logger.Warn("Dropped log entries as Loki couldn't keep up", logger.Ctx{"logger": l.name, "count": dropped})
+				}
+
 				return
 			}
 
@@ -350,14 +358,14 @@ func (l *LokiLogger) HandleEvent(event api.Event) {
 			}
 		}
 
-		messagePrefix := ""
+		var messagePrefix strings.Builder
 
 		// Add the remaining context as the message prefix.
 		for k, v := range ctx {
-			messagePrefix += fmt.Sprintf("%s=\"%s\" ", k, v)
+			fmt.Fprintf(&messagePrefix, "%s=\"%s\" ", k, v)
 		}
 
-		entry.Line = fmt.Sprintf("%s%s", messagePrefix, lifecycleEvent.Action)
+		entry.Line = fmt.Sprintf("%s%s", messagePrefix.String(), lifecycleEvent.Action)
 	case api.EventTypeLogging, api.EventTypeNetworkACL:
 		logEvent := api.EventLogging{}
 
@@ -402,7 +410,7 @@ func (l *LokiLogger) HandleEvent(event api.Event) {
 
 		// Add the remaining context as the message prefix. The keys are sorted alphabetically.
 		for _, k := range keys {
-			message.WriteString(fmt.Sprintf("%s=%q ", k, ctx[k]))
+			fmt.Fprintf(&message, "%s=%q ", k, ctx[k])
 		}
 
 		message.WriteString(logEvent.Message)
@@ -410,7 +418,12 @@ func (l *LokiLogger) HandleEvent(event api.Event) {
 		entry.Line = message.String()
 	}
 
-	l.entries <- entry
+	// Drop the entry rather than block event delivery when Loki can't keep up.
+	select {
+	case l.entries <- entry:
+	default:
+		l.dropped.Add(1)
+	}
 }
 
 func buildNestedContext(prefix string, m map[string]any) map[string]string {

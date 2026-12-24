@@ -19,30 +19,32 @@ import (
 	"github.com/google/uuid"
 	"github.com/pkg/sftp"
 
-	"github.com/lxc/incus/v6/internal/server/cgroup"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/device"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	k7dctl "github.com/lxc/incus/v6/internal/server/instance/drivers/k7d"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/metrics"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/response"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/revert"
-	localtls "github.com/lxc/incus/v6/shared/tls"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/cgroup"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/device"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	k7dctl "github.com/lxc/incus/v7/internal/server/instance/drivers/k7d"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/metrics"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/osinfo"
+	"github.com/lxc/incus/v7/shared/revert"
+	localtls "github.com/lxc/incus/v7/shared/tls"
+	"github.com/lxc/incus/v7/shared/uefi"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // k7d volatile keys. Incus owns the instance; these map it to its k7d identity.
@@ -144,7 +146,7 @@ func k7dLoad(s *state.State, args db.InstanceArgs, p api.Project) (instance.Inst
 
 // k7dCreate validates a new k7d instance and adds its devices.
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
-func k7dCreate(s *state.State, args db.InstanceArgs, p api.Project, op *operations.Operation) (instance.Instance, revert.Hook, error) {
+func k7dCreate(s *state.State, args db.InstanceArgs, p api.Project, partialDeviceValidation bool, op *operations.Operation) (instance.Instance, revert.Hook, error) {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -231,7 +233,7 @@ func k7dCreate(s *state.State, args db.InstanceArgs, p api.Project, op *operatio
 			}
 		}
 
-		cleanup, err := d.devicesAdd(d, false)
+		cleanup, err := d.devicesAdd(d, false, partialDeviceValidation)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -481,6 +483,13 @@ func (d *k7d) grantDaemonAccess(volPath string, rootDisk string) error {
 		return nil
 	}
 
+	// The pool keeps its VM directory private. The broker needs search access to
+	// reach its own volumes without listing the other instances.
+	_, err = runSetfacl("-m", fmt.Sprintf("u:%d:--x", uid), filepath.Dir(volPath))
+	if err != nil {
+		return err
+	}
+
 	_, err = runSetfacl("-m", fmt.Sprintf("u:%d:rwx", uid), volPath)
 	if err != nil {
 		return err
@@ -603,7 +612,13 @@ func (d *k7d) start(op *operationlock.InstanceOperation, groupNetwork *k7dctl.Ne
 
 	// Build the agent configuration and its read-only disk.
 	q := d.qemuView()
-	err = q.generateConfigShare()
+	// The k7d config disk carries the agent binary because the guest has no 9p agent share.
+	embeddedAgent := ""
+	if dir := os.Getenv("INCUS_AGENT_PATH"); dir != "" {
+		embeddedAgent = filepath.Join(dir, "incus-agent.linux."+d.architectureName)
+	}
+
+	err = q.generateConfigShare(embeddedAgent)
 	if err != nil {
 		return fmt.Errorf("Failed generating agent configuration: %w", err)
 	}
@@ -775,12 +790,12 @@ func (d *k7d) stop(op *operationlock.InstanceOperation) error {
 		}
 	}
 
-	err := d.VolatileSet(map[string]string{
-		k7dKeyVMID:                  "",
-		k7dKeyPaused:                "",
-		"volatile.last_state.power": instance.PowerStateStopped,
-		"volatile.last_state.ready": "false",
-	})
+	volatile := map[string]string{k7dKeyVMID: "", k7dKeyPaused: "", "volatile.last_state.ready": "false"}
+	if d.state.HostShutdownCtx.Err() == nil {
+		volatile["volatile.last_state.power"] = instance.PowerStateStopped
+	}
+
+	err := d.VolatileSet(volatile)
 	if err != nil {
 		d.logger.Error("Failed recording last power state", logger.Ctx{"err": err})
 	}
@@ -799,7 +814,7 @@ func (d *k7d) stop(op *operationlock.InstanceOperation) error {
 	}
 
 	if d.ephemeral && op.Action() == operationlock.ActionStop {
-		return d.delete(true)
+		return d.delete(true, true)
 	}
 
 	return nil
@@ -1021,7 +1036,7 @@ func (d *k7d) LockExclusive() (*operationlock.InstanceOperation, error) {
 }
 
 // Metrics returns the guest agent's metrics.
-func (d *k7d) Metrics(hostInterfaces []net.Interface) (*metrics.MetricSet, error) {
+func (d *k7d) Metrics() (*metrics.MetricSet, error) {
 	if !d.IsRunning() {
 		return nil, ErrInstanceIsStopped
 	}
@@ -1143,7 +1158,7 @@ func (d *k7d) RenderWithUsage() (any, any, error) {
 }
 
 // RenderFull returns all info about the instance.
-func (d *k7d) RenderFull(hostInterfaces []net.Interface) (*api.InstanceFull, any, error) {
+func (d *k7d) RenderFull() (*api.InstanceFull, any, error) {
 	if d.IsSnapshot() {
 		return nil, nil, errors.New("RenderFull doesn't work with snapshots")
 	}
@@ -1164,7 +1179,7 @@ func (d *k7d) RenderFull(hostInterfaces []net.Interface) (*api.InstanceFull, any
 }
 
 // RenderState returns just state info about the instance.
-func (d *k7d) RenderState(hostInterfaces []net.Interface) (*api.InstanceState, error) {
+func (d *k7d) RenderState() (*api.InstanceState, error) {
 	return d.renderState(d.statusCode())
 }
 
@@ -1464,7 +1479,7 @@ func (d *k7d) Update(args db.InstanceArgs, userRequested bool) error {
 }
 
 // Delete deletes the instance and the volumes it owns.
-func (d *k7d) Delete(force bool) error {
+func (d *k7d) Delete(force bool, cleanupDependencies bool) error {
 	if d.localConfig[k7dGroupTree] != "" {
 		return errors.New("Manage this prepared VM through its instance group")
 	}
@@ -1480,11 +1495,11 @@ func (d *k7d) Delete(force bool) error {
 		return api.StatusErrorf(http.StatusBadRequest, "Instance is running")
 	}
 
-	return d.delete(force)
+	return d.delete(force, cleanupDependencies)
 }
 
 // delete deletes the instance without creating an operation lock.
-func (d *k7d) delete(force bool) error {
+func (d *k7d) delete(force bool, cleanupDependencies bool) error {
 	d.logger.Info("Deleting instance")
 
 	if !force && util.IsTrue(d.expandedConfig["security.protection.delete"]) && !d.IsSnapshot() {
@@ -1501,13 +1516,13 @@ func (d *k7d) delete(force bool) error {
 		return err
 	} else if pool != nil {
 		if d.IsSnapshot() {
-			err = pool.DeleteInstanceSnapshot(d, nil)
+			err = pool.DeleteInstanceSnapshot(d, cleanupDependencies, nil)
 			if err != nil {
 				return err
 			}
 		} else {
 			err := d.deleteSnapshots(func(snapInst instance.Instance) error {
-				return snapInst.(*k7d).delete(true)
+				return snapInst.(*k7d).delete(true, cleanupDependencies)
 			})
 			if err != nil {
 				return fmt.Errorf("Failed deleting instance snapshots: %w", err)
@@ -1533,7 +1548,7 @@ func (d *k7d) delete(force bool) error {
 			}
 		}
 
-		d.devicesRemove(d)
+		d.devicesRemove(d, cleanupDependencies)
 
 		_ = os.RemoveAll(d.LogPath())
 		_ = os.RemoveAll(d.RunPath())
@@ -1584,3 +1599,65 @@ var _ instance.VM = (*k7d)(nil)
 
 // Ensure the k7d driver reports the capabilities it lacks before an operation starts.
 var _ instance.CapabilityChecker = (*k7d)(nil)
+
+func (d *k7d) GuestOS() osinfo.OSType {
+	return osinfo.Linux
+}
+
+func (d *k7d) CreateQcow2Snapshot(devPath string, devName string, snapName string, backingFilename string, stateful bool) error {
+	return instance.ErrNotImplemented
+}
+
+func (d *k7d) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
+	return instance.ErrNotImplemented
+}
+
+func (d *k7d) RenameQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
+	return instance.ErrNotImplemented
+}
+
+func (d *k7d) PrepareQcow2Snapshot(diskPath string, devName string) (instance.Qcow2SnapshotSwitch, revert.Hook, error) {
+	return instance.Qcow2SnapshotSwitch{}, nil, instance.ErrNotImplemented
+}
+
+func (d *k7d) SwitchQcow2Snapshots(switches []instance.Qcow2SnapshotSwitch) error {
+	return instance.ErrNotImplemented
+}
+
+func (d *k7d) ExportQcow2Block(diskName string, diskIndex int) (func(), string, error) {
+	return nil, "", instance.ErrNotImplemented
+}
+
+func (d *k7d) ConnectNBD(diskName string, volSize int64, writable bool) (net.Conn, func(), error) {
+	return nil, nil, instance.ErrNotImplemented
+}
+
+func (d *k7d) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
+	return nil, nil, instance.ErrNotImplemented
+}
+
+func (d *k7d) CreateBitmap(deviceNames []string, data api.StorageVolumeBitmapsPost) error {
+	return instance.ErrNotImplemented
+}
+
+func (d *k7d) DeleteBitmap(deviceName string, bitmapName string) error {
+	return instance.ErrNotImplemented
+}
+
+func (d *k7d) GetBitmaps(deviceName string) ([]api.StorageVolumeBitmap, error) {
+	return nil, instance.ErrNotImplemented
+}
+
+func (d *k7d) PortForwardConn(address string, port int) (net.Conn, error) {
+	return nil, errK7dUnsupported("Agent port forwarding")
+}
+func (d *k7d) GetNVRAM() (*uefi.Store, error)   { return nil, errK7dUnsupported("UEFI variables") }
+func (d *k7d) SetNVRAM(store *uefi.Store) error { return errK7dUnsupported("UEFI variables") }
+func (d *k7d) ResetNVRAM() error                { return errK7dUnsupported("UEFI variables") }
+func (d *k7d) QemuArchConfig() (string, string, error) {
+	return "", "", errK7dUnsupported("QEMU machine configuration")
+}
+
+func (d *k7d) RedirectDiskWrites(devNames []string) (func(), error) {
+	return nil, instance.ErrNotImplemented
+}

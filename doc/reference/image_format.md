@@ -25,6 +25,7 @@ templates/
 ```
 
 For both instance types, the `templates/` directory is optional.
+VM images can also include a kernel to boot directly, see {ref}`image_format_kernel`.
 
 ### Metadata
 
@@ -53,8 +54,7 @@ See {ref}`image_format_templates` for information on how to configure templates.
 
 For containers, the `rootfs/` directory contains a full file system tree of the root directory (`/`) in the container.
 
-Virtual machines use a `rootfs.img` `qcow2` file instead of a `rootfs/` directory.
-This file becomes the main disk device.
+Virtual machines use a single `rootfs.img` file instead of a `rootfs/` directory, that file is expected to be `qcow2` formatted.
 
 (image_format_templates)=
 ### Templates (optional)
@@ -113,7 +113,7 @@ The `uid`, `gid` and `mode` keys can be used to control the file ownership and p
 
 #### Template files
 
-Template files use the [Pongo2](https://www.schlachter.tech/solutions/pongo2-template-engine/) format.
+Template files use the [Pongo2](https://pongo2.dev/) format.
 
 They always receive the following context:
 
@@ -129,6 +129,18 @@ They always receive the following context:
 For convenience, the following functions are exported to the Pongo2 templates:
 
 - `config_get("user.foo", "bar")` - Returns the value of `user.foo`, or `"bar"` if not set.
+
+(image_format_kernel)=
+### Kernel (optional)
+
+A VM image can ship a kernel that Incus boots directly, bypassing the boot loader of the root disk.
+The files are placed next to `metadata.yaml` and end up at the root of the configuration volume of the instance:
+
+- `kernel.img` is a kernel booted without UEFI firmware. It can be accompanied by an `initrd.img` file and by a `kernel.cmdline` file holding the kernel command line.
+- `kernel.uki` is a Unified Kernel Image booted by the UEFI firmware. It must be signed with a key trusted by the firmware unless `security.secureboot` is disabled, and it cannot be combined with `kernel.img`, `initrd.img` or `kernel.cmdline`.
+
+In both cases, the `boot.kernel.cmdline` instance configuration key overrides the kernel command line.
+Publishing an instance that boots this way includes those files in the resulting image.
 
 ## Image tarballs
 
@@ -153,7 +165,7 @@ The image identifier for such images is the SHA-256 of the tarball.
 
 A split image consists of two files.
 The first is a tarball containing the metadata and optionally the template files (usually `*.tar.xz`).
-The second can be a tarball, `squashfs` or `qcow2` image containing the actual instance data.
+The second is the root file system (container) or root disk (virtual machine).
 
 For containers, the second file is most commonly a SquashFS-formatted file system tree, though it can also be a tarball of the same tree.
 For virtual machines, the second file is always a `qcow2` formatted disk image.

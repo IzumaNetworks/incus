@@ -14,12 +14,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/query"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/osarch"
+	cowsqldb "github.com/cowsql/go-cowsql/cluster/db"
+
+	"github.com/lxc/incus/v7/internal/server/certificate"
+	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/query"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
 // ClusterRole represents the role of a member in a cluster.
@@ -56,31 +59,19 @@ var ClusterRoles = map[int]ClusterRole{
 
 // Numeric type codes identifying different cluster member states.
 const (
-	ClusterMemberStateCreated   = 0
-	ClusterMemberStatePending   = 1
-	ClusterMemberStateEvacuated = 2
+	ClusterMemberStateCreated    = 0
+	ClusterMemberStatePending    = 1
+	ClusterMemberStateEvacuated  = 2
+	ClusterMemberStateEvacuating = 3
+	ClusterMemberStateRestoring  = 4
 )
 
-// NodeInfo holds information about a single member in a cluster.
-type NodeInfo struct {
-	ID            int64             // Stable node identifier
-	Name          string            // User-assigned name of the node
-	Address       string            // Network address of the node
-	Description   string            // Node description (optional)
-	Schema        int               // Schema version of the daemon running the member
-	APIExtensions int               // Number of API extensions of the daemon running the member
-	Heartbeat     time.Time         // Timestamp of the last heartbeat
-	Roles         []ClusterRole     // List of cluster roles
-	Architecture  int               // Node architecture
-	State         int               // Node state
-	Config        map[string]string // Configuration for the node
-	Groups        []string          // Cluster groups
-}
+// NodeInfo is a convenience to avoid explicitly importing cowsqldb everywhere NodeInfo is used.
+type NodeInfo = cowsqldb.NodeInfo
 
-// IsOffline returns true if the last successful heartbeat time of the node is
-// older than the given threshold.
-func (n NodeInfo) IsOffline(threshold time.Duration) bool {
-	return nodeIsOffline(threshold, n.Heartbeat)
+// APINodeInfo holds information about a single member in a cluster.
+type APINodeInfo struct {
+	NodeInfo
 }
 
 // NodeInfoArgs provides information about the cluster environment for use with NodeInfo.ToAPI().
@@ -94,7 +85,7 @@ type NodeInfoArgs struct {
 }
 
 // ToAPI returns an API entry.
-func (n NodeInfo) ToAPI(ctx context.Context, tx *ClusterTx, args NodeInfoArgs) (*api.ClusterMember, error) {
+func (n APINodeInfo) ToAPI(ctx context.Context, tx *ClusterTx, args NodeInfoArgs) (*api.ClusterMember, error) {
 	var err error
 	var failureDomain string
 
@@ -152,12 +143,21 @@ func (n NodeInfo) ToAPI(ctx context.Context, tx *ClusterTx, args NodeInfoArgs) (
 	result.Status = "Online"
 	result.Message = "Fully operational"
 
-	if n.State == ClusterMemberStateEvacuated {
-		result.Status = "Evacuated"
+	if slices.Contains([]int{ClusterMemberStateEvacuated, ClusterMemberStateEvacuating, ClusterMemberStateRestoring}, n.State) {
 		result.Message = "Unavailable due to maintenance"
+
+		switch n.State {
+		case ClusterMemberStateEvacuated:
+			result.Status = "Evacuated"
+		case ClusterMemberStateEvacuating:
+			result.Status = "Evacuating"
+		case ClusterMemberStateRestoring:
+			result.Status = "Restoring"
+		default:
+		}
 	} else if n.IsOffline(args.OfflineThreshold) {
 		result.Status = "Offline"
-		result.Message = fmt.Sprintf("No heartbeat for %s (%s)", time.Since(n.Heartbeat), n.Heartbeat)
+		result.Message = fmt.Sprintf("No heartbeat for %s (%s)", time.Since(n.Heartbeat).Round(time.Second), n.Heartbeat.Format("2006-01-02 15:04:05 -0700"))
 	} else {
 		// Check for max DB schema and API extensions.
 		maxVersion, err := tx.GetNodeMaxVersion(ctx)
@@ -182,7 +182,7 @@ func (n NodeInfo) ToAPI(ctx context.Context, tx *ClusterTx, args NodeInfoArgs) (
 
 // Version returns the node's version, composed by its schema level and
 // number of extensions.
-func (n NodeInfo) Version() [2]int {
+func (n APINodeInfo) Version() [2]int {
 	return [2]int{n.Schema, n.APIExtensions}
 }
 
@@ -206,14 +206,14 @@ func (c *ClusterTx) GetNodeByAddress(ctx context.Context, address string) (NodeI
 
 // GetNodeMaxVersion returns the highest schema and API versions possible on the cluster.
 func (c *ClusterTx) GetNodeMaxVersion(ctx context.Context) ([2]int, error) {
-	version := [2]int{}
+	ver := [2]int{}
 
 	// Get the maximum DB schema.
 	var maxSchema int
 	row := c.tx.QueryRowContext(ctx, "SELECT MAX(schema) FROM nodes")
 	err := row.Scan(&maxSchema)
 	if err != nil {
-		return version, err
+		return ver, err
 	}
 
 	// Get the maximum API extension.
@@ -221,13 +221,13 @@ func (c *ClusterTx) GetNodeMaxVersion(ctx context.Context) ([2]int, error) {
 	row = c.tx.QueryRowContext(ctx, "SELECT MAX(api_extensions) FROM nodes")
 	err = row.Scan(&maxAPI)
 	if err != nil {
-		return version, err
+		return ver, err
 	}
 
 	// Compute the combined version.
-	version = [2]int{maxSchema, maxAPI}
+	ver = [2]int{maxSchema, maxAPI}
 
-	return version, nil
+	return ver, nil
 }
 
 // GetNodeWithID returns the node with the given ID.
@@ -251,7 +251,7 @@ func (c *ClusterTx) GetNodeWithID(ctx context.Context, nodeID int) (NodeInfo, er
 // GetPendingNodeByAddress returns the pending node with the given network address.
 func (c *ClusterTx) GetPendingNodeByAddress(ctx context.Context, address string) (NodeInfo, error) {
 	null := NodeInfo{}
-	nodes, err := c.nodes(ctx, true /*pending */, "address=?", address)
+	nodes, err := c.nodes(ctx, true /* pending */, "address=?", address)
 	if err != nil {
 		return null, err
 	}
@@ -348,13 +348,13 @@ func (c *ClusterTx) NodeIsOutdated(ctx context.Context) (bool, error) {
 	}
 
 	// Figure our own version.
-	version := [2]int{}
+	ver := [2]int{}
 	for _, node := range nodes {
 		if node.ID == c.nodeID {
-			version = node.Version()
+			ver = APINodeInfo{NodeInfo: node}.Version()
 		}
 	}
-	if version[0] == 0 || version[1] == 0 {
+	if ver[0] == 0 || ver[1] == 0 {
 		return false, errors.New("Inconsistency: local member not found")
 	}
 
@@ -364,7 +364,7 @@ func (c *ClusterTx) NodeIsOutdated(ctx context.Context) (bool, error) {
 			continue
 		}
 
-		n, err := localUtil.CompareVersions(node.Version(), version, true)
+		n, err := localUtil.CompareVersions(APINodeInfo{NodeInfo: node}.Version(), ver, true)
 		if err != nil {
 			return false, fmt.Errorf("Failed to compare with version of member %s: %w", node.Name, err)
 		}
@@ -401,8 +401,8 @@ func (c *ClusterTx) GetNodesCount(ctx context.Context) (int, error) {
 // RenameNode changes the name of an existing node.
 //
 // Return an error if a node with the same name already exists.
-func (c *ClusterTx) RenameNode(ctx context.Context, old string, new string) error {
-	count, err := query.Count(ctx, c.tx, "nodes", "name=?", new)
+func (c *ClusterTx) RenameNode(ctx context.Context, old string, newName string) error {
+	count, err := query.Count(ctx, c.tx, "nodes", "name=?", newName)
 	if err != nil {
 		return fmt.Errorf("failed to check existing nodes: %w", err)
 	}
@@ -412,7 +412,7 @@ func (c *ClusterTx) RenameNode(ctx context.Context, old string, new string) erro
 	}
 
 	stmt := `UPDATE nodes SET name=? WHERE name=?`
-	result, err := c.tx.Exec(stmt, new, old)
+	result, err := c.tx.Exec(stmt, newName, old)
 	if err != nil {
 		return fmt.Errorf("failed to update node name: %w", err)
 	}
@@ -424,6 +424,13 @@ func (c *ClusterTx) RenameNode(ctx context.Context, old string, new string) erro
 
 	if n != 1 {
 		return fmt.Errorf("expected to update one row, not %d", n)
+	}
+
+	// Keep the server certificate in sync as it's tied to the node through its name.
+	stmt = `UPDATE certificates SET name=? WHERE name=? AND type=?`
+	_, err = c.tx.Exec(stmt, newName, old, certificate.TypeServer)
+	if err != nil {
+		return fmt.Errorf("failed to update server certificate name: %w", err)
 	}
 
 	return nil
@@ -452,10 +459,10 @@ func (c *ClusterTx) SetDescription(id int64, description string) error {
 // Nodes returns all members part of the cluster.
 func (c *ClusterTx) nodes(ctx context.Context, pending bool, where string, args ...any) ([]NodeInfo, error) {
 	// Get node roles
-	sql := "SELECT node_id, role FROM nodes_roles"
+	stmt := "SELECT node_id, role FROM nodes_roles"
 
 	nodeRoles := map[int64][]ClusterRole{}
-	err := query.Scan(ctx, c.Tx(), sql, func(scan func(dest ...any) error) error {
+	err := query.Scan(ctx, c.Tx(), stmt, func(scan func(dest ...any) error) error {
 		var nodeID int64
 		var role int
 
@@ -479,11 +486,11 @@ func (c *ClusterTx) nodes(ctx context.Context, pending bool, where string, args 
 	}
 
 	// Get node groups
-	sql = `SELECT node_id, cluster_groups.name FROM nodes_cluster_groups
+	stmt = `SELECT node_id, cluster_groups.name FROM nodes_cluster_groups
 JOIN cluster_groups ON cluster_groups.id = nodes_cluster_groups.group_id`
 	nodeGroups := map[int64][]string{}
 
-	err = query.Scan(ctx, c.Tx(), sql, func(scan func(dest ...any) error) error {
+	err = query.Scan(ctx, c.Tx(), stmt, func(scan func(dest ...any) error) error {
 		var nodeID int64
 		var group string
 
@@ -506,28 +513,41 @@ JOIN cluster_groups ON cluster_groups.id = nodes_cluster_groups.group_id`
 	}
 
 	// Get the node entries
-	sql = "SELECT id, name, address, description, schema, api_extensions, heartbeat, arch, state FROM nodes "
+	stmt = "SELECT id, name, address, description, schema, api_extensions, heartbeat, arch, state FROM nodes "
 
 	if pending {
 		// Include only pending nodes
-		sql += "WHERE state=? "
+		stmt += "WHERE state=? "
 	} else {
 		// Include created and evacuated nodes
-		sql += "WHERE state!=? "
+		stmt += "WHERE state!=? "
 	}
 
 	args = append([]any{ClusterMemberStatePending}, args...)
 
 	if where != "" {
-		sql += fmt.Sprintf("AND %s ", where)
+		stmt += fmt.Sprintf("AND %s ", where)
 	}
 
-	sql += "ORDER BY id"
+	stmt += "ORDER BY id"
 
-	// Process node entries
+	// Process node entries.
+	// refTime anchors the IsOffline check to the time the heartbeat snapshot
+	// was taken (see NodeInfo.heartbeatRefTime).
+	threshold, err := c.GetNodeOfflineThreshold(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to get offline threshold: %w", err)
+	}
+
+	refTime, err := c.heartbeatRefTime(ctx, threshold)
+	if err != nil {
+		return nil, err
+	}
+
 	nodes := []NodeInfo{}
-	err = query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	err = query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		node := NodeInfo{}
+		node.SetHeartbeatRefTime(refTime)
 		err := scan(&node.ID, &node.Name, &node.Address, &node.Description, &node.Schema, &node.APIExtensions, &node.Heartbeat, &node.Architecture, &node.State)
 		if err != nil {
 			return err
@@ -545,7 +565,10 @@ JOIN cluster_groups ON cluster_groups.id = nodes_cluster_groups.group_id`
 	for i, node := range nodes {
 		roles, ok := nodeRoles[node.ID]
 		if ok {
-			nodes[i].Roles = roles
+			nodes[i].Roles = make([]string, 0, len(roles))
+			for _, r := range roles {
+				nodes[i].Roles = append(nodes[i].Roles, string(r))
+			}
 		}
 	}
 
@@ -726,6 +749,21 @@ func (c *ClusterTx) UpdateNodeClusterGroups(ctx context.Context, id int64, group
 			continue
 		}
 
+		// Get the cluster group.
+		clusterGroup, err := cluster.GetClusterGroup(ctx, c.Tx(), oldGroup)
+		if err != nil {
+			return err
+		}
+
+		memberInstances, err := c.GetClusterGroupMemberInstances(ctx, clusterGroup, nodeInfo.Name)
+		if err != nil {
+			return err
+		}
+
+		if len(memberInstances) > 0 {
+			return fmt.Errorf("Cluster group member is currently in use")
+		}
+
 		// Remove node from group.
 		err = c.RemoveNodeFromClusterGroup(ctx, oldGroup, nodeInfo.Name)
 		if err != nil {
@@ -822,14 +860,14 @@ SELECT coalesce(nodes_failure_domains.name,'default')
 // GetNodesFailureDomains returns a map associating each node address with its
 // failure domain code.
 func (c *ClusterTx) GetNodesFailureDomains(ctx context.Context) (map[string]uint64, error) {
-	sql := "SELECT address, coalesce(failure_domain_id, 0) FROM nodes"
+	stmt := "SELECT address, coalesce(failure_domain_id, 0) FROM nodes"
 	type failureDomain struct {
 		Address         string
 		FailureDomainID int64
 	}
 
 	rows := []failureDomain{}
-	err := query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	err := query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		fd := failureDomain{}
 		err := scan(&fd.Address, &fd.FailureDomainID)
 		if err != nil {
@@ -856,7 +894,7 @@ func (c *ClusterTx) GetNodesFailureDomains(ctx context.Context) (map[string]uint
 // GetFailureDomainsNames return a map associating failure domain IDs to their
 // names.
 func (c *ClusterTx) GetFailureDomainsNames(ctx context.Context) (map[uint64]string, error) {
-	sql := "SELECT id, name FROM nodes_failure_domains"
+	stmt := "SELECT id, name FROM nodes_failure_domains"
 
 	type failureDomain struct {
 		ID   int64
@@ -864,7 +902,7 @@ func (c *ClusterTx) GetFailureDomainsNames(ctx context.Context) (map[uint64]stri
 	}
 
 	rows := []failureDomain{}
-	err := query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	err := query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		fd := failureDomain{}
 		err := scan(&fd.ID, &fd.Name)
 		if err != nil {
@@ -888,6 +926,25 @@ func (c *ClusterTx) GetFailureDomainsNames(ctx context.Context) (map[uint64]stri
 	}
 
 	return domains, nil
+}
+
+// RemoveNodeByName removes the node with the given name.
+func (c *ClusterTx) RemoveNodeByName(name string) error {
+	result, err := c.tx.Exec("DELETE FROM nodes WHERE name=?", name)
+	if err != nil {
+		return err
+	}
+
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if n != 1 {
+		return fmt.Errorf("query deleted %d rows instead of 1", n)
+	}
+
+	return nil
 }
 
 // RemoveNode removes the node with the given id.
@@ -943,7 +1000,8 @@ func (c *ClusterTx) NodeIsEmpty(ctx context.Context, id int64) (string, error) {
 
 	if len(instances) > 0 {
 		message := fmt.Sprintf(
-			"Node still has the following instances: %s", strings.Join(instances, ", "))
+			"Node still has the following instances: %s", strings.Join(instances, ", "),
+		)
 		return message, nil
 	}
 
@@ -954,8 +1012,8 @@ func (c *ClusterTx) NodeIsEmpty(ctx context.Context, id int64) (string, error) {
 	}
 
 	images := []image{}
-	sql := `SELECT fingerprint, node_id FROM images JOIN images_nodes ON images.id=images_nodes.image_id`
-	err = query.Scan(ctx, c.tx, sql, func(scan func(dest ...any) error) error {
+	stmt := `SELECT fingerprint, node_id FROM images JOIN images_nodes ON images.id=images_nodes.image_id`
+	err = query.Scan(ctx, c.tx, stmt, func(scan func(dest ...any) error) error {
 		img := image{}
 		err := scan(&img.fingerprint, &img.nodeID)
 		if err != nil {
@@ -988,7 +1046,8 @@ func (c *ClusterTx) NodeIsEmpty(ctx context.Context, id int64) (string, error) {
 
 	if len(fingerprints) > 0 {
 		message := fmt.Sprintf(
-			"Node still has the following images: %s", strings.Join(fingerprints, ", "))
+			"Node still has the following images: %s", strings.Join(fingerprints, ", "),
+		)
 		return message, nil
 	}
 
@@ -998,20 +1057,21 @@ func (c *ClusterTx) NodeIsEmpty(ctx context.Context, id int64) (string, error) {
 		drivers[i] = fmt.Sprintf("'%s'", entry)
 	}
 
-	sql = `
+	stmt = `
 SELECT storage_volumes.name
   FROM storage_volumes
   JOIN storage_pools ON storage_volumes.storage_pool_id=storage_pools.id
   WHERE storage_volumes.node_id=? AND storage_volumes.type=? AND storage_pools.driver NOT IN (%s)
 `
-	volumes, err := query.SelectStrings(ctx, c.tx, fmt.Sprintf(sql, strings.Join(drivers, ", ")), id, StoragePoolVolumeTypeCustom)
+	volumes, err := query.SelectStrings(ctx, c.tx, fmt.Sprintf(stmt, strings.Join(drivers, ", ")), id, StoragePoolVolumeTypeCustom)
 	if err != nil {
 		return "", fmt.Errorf("Failed to get custom volumes for node %d: %w", id, err)
 	}
 
 	if len(volumes) > 0 {
 		message := fmt.Sprintf(
-			"Node still has the following custom volumes: %s", strings.Join(volumes, ", "))
+			"Node still has the following custom volumes: %s", strings.Join(volumes, ", "),
+		)
 		return message, nil
 	}
 
@@ -1170,10 +1230,10 @@ func (c *ClusterTx) GetCandidateMembers(ctx context.Context, allMembers []NodeIn
 
 // SetNodeVersion updates the schema and API version of the node with the
 // given id. This is used only in tests.
-func (c *ClusterTx) SetNodeVersion(id int64, version [2]int) error {
+func (c *ClusterTx) SetNodeVersion(id int64, ver [2]int) error {
 	stmt := "UPDATE nodes SET schema=?, api_extensions=? WHERE id=?"
 
-	result, err := c.tx.Exec(stmt, version[0], version[1], id)
+	result, err := c.tx.Exec(stmt, ver[0], ver[1], id)
 	if err != nil {
 		return fmt.Errorf("Failed to update nodes table: %w", err)
 	}
@@ -1190,8 +1250,46 @@ func (c *ClusterTx) SetNodeVersion(id int64, version [2]int) error {
 	return nil
 }
 
-func nodeIsOffline(threshold time.Duration, heartbeat time.Time) bool {
-	offlineTime := time.Now().UTC().Add(-threshold)
+// heartbeatRefTime returns the time that member heartbeats should be compared against.
+// Only the leader records heartbeats so they all go stale when it's lost. The latest one
+// is then used so that healthy members aren't seen as offline until the next leader's first round.
+func (c *ClusterTx) heartbeatRefTime(ctx context.Context, threshold time.Duration) (time.Time, error) {
+	refTime := time.Now()
+
+	var latest time.Time
+	err := query.Scan(ctx, c.tx, "SELECT heartbeat FROM nodes", func(scan func(dest ...any) error) error {
+		var heartbeat time.Time
+
+		err := scan(&heartbeat)
+		if err != nil {
+			return err
+		}
+
+		if heartbeat.After(latest) {
+			latest = heartbeat
+		}
+
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("Failed to fetch heartbeats: %w", err)
+	}
+
+	if nodeIsOffline(threshold, latest, refTime) {
+		return latest, nil
+	}
+
+	return refTime, nil
+}
+
+// nodeIsOffline reports whether heartbeat is older than threshold relative to
+// refTime. If refTime is the zero value, time.Now() is used as the reference.
+func nodeIsOffline(threshold time.Duration, heartbeat time.Time, refTime time.Time) bool {
+	if refTime.IsZero() {
+		refTime = time.Now()
+	}
+
+	offlineTime := refTime.UTC().Add(-threshold)
 
 	return heartbeat.Before(offlineTime) || heartbeat.Equal(offlineTime)
 }
@@ -1211,7 +1309,7 @@ func (c *Cluster) LocalNodeIsEvacuated() bool {
 			return nil
 		}
 
-		isEvacuated = node.State == ClusterMemberStateEvacuated
+		isEvacuated = slices.Contains([]int{ClusterMemberStateEvacuated, ClusterMemberStateEvacuating, ClusterMemberStateRestoring}, node.State)
 		return nil
 	})
 	if err != nil {

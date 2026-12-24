@@ -6,14 +6,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lxc/incus/v6/internal/server/db"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Instance represents the backup relevant subset of an instance.
@@ -30,13 +30,14 @@ type InstanceBackup struct {
 
 	instance     Instance
 	instanceOnly bool
+	rootOnly     bool
 }
 
 // NewInstanceBackup instantiates a new InstanceBackup struct.
-func NewInstanceBackup(state *state.State, inst Instance, ID int, name string, creationDate time.Time, expiryDate time.Time, instanceOnly bool, optimizedStorage bool) *InstanceBackup {
+func NewInstanceBackup(s *state.State, inst Instance, ID int, name string, creationDate time.Time, expiryDate time.Time, instanceOnly bool, rootOnly bool, optimizedStorage bool) *InstanceBackup {
 	return &InstanceBackup{
 		CommonBackup: CommonBackup{
-			state:            state,
+			state:            s,
 			id:               ID,
 			name:             name,
 			creationDate:     creationDate,
@@ -45,12 +46,18 @@ func NewInstanceBackup(state *state.State, inst Instance, ID int, name string, c
 		},
 		instance:     inst,
 		instanceOnly: instanceOnly,
+		rootOnly:     rootOnly,
 	}
 }
 
-// InstanceOnly returns whether only the instance itself is to be backed up.
+// InstanceOnly returns whether only the instance itself is to be backed up (without snapshots).
 func (b *InstanceBackup) InstanceOnly() bool {
 	return b.instanceOnly
+}
+
+// RootOnly returns whether only the instance itself is to be backed up (without dependent volumes).
+func (b *InstanceBackup) RootOnly() bool {
+	return b.rootOnly
 }
 
 // Instance returns the instance to be backed up.
@@ -96,7 +103,7 @@ func (b *InstanceBackup) Rename(newName string) error {
 
 	// Rename the database record.
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.RenameInstanceBackup(ctx, b.name, newName)
+		return tx.RenameInstanceBackup(ctx, b.id, newName)
 	})
 	if err != nil {
 		return err
@@ -132,7 +139,7 @@ func (b *InstanceBackup) Delete() error {
 
 	// Remove the database record.
 	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.DeleteInstanceBackup(ctx, b.name)
+		return tx.DeleteInstanceBackup(ctx, b.id)
 	})
 	if err != nil {
 		return err
@@ -152,10 +159,4 @@ func (b *InstanceBackup) Render() *api.InstanceBackup {
 		InstanceOnly:     b.instanceOnly,
 		OptimizedStorage: b.optimizedStorage,
 	}
-}
-
-// Upload pushes the backup to external storage.
-func (b *InstanceBackup) Upload(req *api.BackupTarget) error {
-	backupPath := internalUtil.VarPath("backups", "instances", project.Instance(b.instance.Project().Name, b.name))
-	return b.upload(backupPath, req)
 }

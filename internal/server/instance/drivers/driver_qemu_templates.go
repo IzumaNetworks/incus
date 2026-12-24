@@ -3,49 +3,49 @@ package drivers
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
-	"github.com/lxc/incus/v6/internal/server/instance/drivers/cfg"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/resources"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/cfg"
+	"github.com/lxc/incus/v7/shared/osarch"
 )
 
-func writeHeader(sb *strings.Builder, comment string, name string) {
+func writeHeader(sb *strings.Builder, comment string, name string) error {
+	// The config format has no escaping, so a line break would let a value inject arbitrary entries.
+	if strings.ContainsAny(comment, "\r\n") || strings.ContainsAny(name, "\r\n") {
+		return fmt.Errorf("Invalid QEMU config section %q: Line breaks aren't allowed", name)
+	}
+
 	if comment != "" {
 		fmt.Fprintf(sb, "# %s\n", comment)
 	}
 
 	fmt.Fprintf(sb, "[%s]\n", name)
+
+	return nil
 }
 
-func writeEntry(sb *strings.Builder, key string, value string) {
+func writeEntry(sb *strings.Builder, key string, value string) error {
+	// Quoted values have no escaping, so a quote or line break would let a value inject arbitrary entries.
+	if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\"\r\n") {
+		return fmt.Errorf("Invalid QEMU config value for %q: Quotes and line breaks aren't allowed", key)
+	}
+
 	if value != "" {
 		fmt.Fprintf(sb, "%s = \"%s\"\n", key, value)
 	}
+
+	return nil
 }
 
-func qemuStringifyCfg(conf ...cfg.Section) *strings.Builder {
+func qemuStringifyCfg(conf ...cfg.Section) (*strings.Builder, error) {
 	sb := &strings.Builder{}
 
 	for _, section := range conf {
-		writeHeader(sb, section.Comment, section.Name)
-
-		for key, value := range section.Entries {
-			writeEntry(sb, key, value)
+		err := writeHeader(sb, section.Comment, section.Name)
+		if err != nil {
+			return nil, err
 		}
-
-		sb.WriteString("\n")
-	}
-
-	return sb
-}
-
-// qemuStringifyCfgPredictably is only there to ensure tests reproducibility.
-func qemuStringifyCfgPredictably(conf ...cfg.Section) *strings.Builder {
-	sb := &strings.Builder{}
-
-	for _, section := range conf {
-		writeHeader(sb, section.Comment, section.Name)
 
 		keys := make([]string, 0, len(section.Entries))
 		for key := range section.Entries {
@@ -54,13 +54,16 @@ func qemuStringifyCfgPredictably(conf ...cfg.Section) *strings.Builder {
 
 		sort.Strings(keys)
 		for _, key := range keys {
-			writeEntry(sb, key, section.Entries[key])
+			err := writeEntry(sb, key, section.Entries[key])
+			if err != nil {
+				return nil, fmt.Errorf("Failed writing QEMU config section %q: %w", section.Name, err)
+			}
 		}
 
 		sb.WriteString("\n")
 	}
 
-	return sb
+	return sb, nil
 }
 
 func qemuMachineType(architecture int) string {
@@ -69,7 +72,7 @@ func qemuMachineType(architecture int) string {
 	switch architecture {
 	case osarch.ARCH_64BIT_INTEL_X86:
 		machineType = "q35"
-	case osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN:
+	case osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN, osarch.ARCH_64BIT_LOONGARCH:
 		machineType = "virt"
 	case osarch.ARCH_64BIT_POWERPC_LITTLE_ENDIAN:
 		machineType = "pseries"
@@ -78,6 +81,25 @@ func qemuMachineType(architecture int) string {
 	}
 
 	return machineType
+}
+
+// qemuDefaultRAMObject returns QEMU's default RAM object name for the architecture.
+// Reusing that name for an explicit main memory backend preserves migration compatibility.
+func qemuDefaultRAMObject(architecture int) string {
+	switch architecture {
+	case osarch.ARCH_64BIT_INTEL_X86:
+		return "pc.ram"
+	case osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN:
+		return "mach-virt.ram"
+	case osarch.ARCH_64BIT_LOONGARCH:
+		return "loongarch.ram"
+	case osarch.ARCH_64BIT_POWERPC_LITTLE_ENDIAN:
+		return "ppc_spapr.ram"
+	case osarch.ARCH_64BIT_S390_BIG_ENDIAN:
+		return "s390.ram"
+	}
+
+	return ""
 }
 
 type qemuBaseOpts struct {
@@ -119,6 +141,11 @@ func qemuBase(opts *qemuBaseOpts) []cfg.Section {
 		sections[0].Entries["kernel-irqchip"] = "split"
 	}
 
+	// On non-x86_64, the main RAM is an explicit shared memory backend.
+	if opts.architecture != osarch.ARCH_64BIT_INTEL_X86 {
+		sections[0].Entries["memory-backend"] = qemuDefaultRAMObject(opts.architecture)
+	}
+
 	if opts.architecture == osarch.ARCH_64BIT_INTEL_X86 {
 		sections = append(sections, []cfg.Section{{
 			Name: "global",
@@ -142,7 +169,22 @@ func qemuBase(opts *qemuBaseOpts) []cfg.Section {
 		cfg.Section{
 			Name:    "boot-opts",
 			Entries: map[string]string{"strict": "on"},
-		})
+		},
+	)
+}
+
+func qemuSandbox() []cfg.Section {
+	return []cfg.Section{{
+		Name:    "sandbox",
+		Comment: "Syscall filtering",
+		Entries: map[string]string{
+			"enable":            "on",
+			"obsolete":          "deny",
+			"elevateprivileges": "allow",
+			"spawn":             "allow",
+			"resourcecontrol":   "deny",
+		},
+	}}
 }
 
 type qemuMemoryOpts struct {
@@ -188,11 +230,12 @@ type qemuDevEntriesOpts struct {
 func qemuDeviceEntries(opts *qemuDevEntriesOpts) map[string]string {
 	entries := make(map[string]string)
 
-	if opts.dev.busName == "pci" || opts.dev.busName == "pcie" {
+	switch opts.dev.busName {
+	case "pci", "pcie":
 		entries["driver"] = opts.pciName
 		entries["bus"] = opts.dev.devBus
 		entries["addr"] = opts.dev.devAddr
-	} else if opts.dev.busName == "ccw" {
+	case "ccw":
 		entries["driver"] = opts.ccwName
 	}
 
@@ -207,6 +250,8 @@ type qemuSerialOpts struct {
 	dev              qemuDevOpts
 	charDevName      string
 	ringbufSizeBytes int
+	spice            bool
+	multiPort        bool
 }
 
 func qemuSerial(opts *qemuSerialOpts) []cfg.Section {
@@ -216,11 +261,13 @@ func qemuSerial(opts *qemuSerialOpts) []cfg.Section {
 		ccwName: "virtio-serial-ccw",
 	}
 
-	return []cfg.Section{{
+	serialBus := cfg.Section{
 		Name:    `device "dev-qemu_serial"`,
 		Comment: "Virtual serial bus",
 		Entries: qemuDeviceEntries(&entriesOpts),
-	}, {
+	}
+
+	ringBuf := cfg.Section{
 		// Ring buffer used by the incus agent to report (write) its status to. Incus server will read
 		// its content via QMP using "ringbuf-read" command.
 		Name:    fmt.Sprintf(`chardev "%s"`, opts.charDevName),
@@ -229,16 +276,27 @@ func qemuSerial(opts *qemuSerialOpts) []cfg.Section {
 			"backend": "ringbuf",
 			"size":    fmt.Sprintf("%dB", opts.ringbufSizeBytes),
 		},
-	}, {
+	}
+
+	serialPort := cfg.Section{
 		// QEMU serial device connected to the above ring buffer.
 		Name: `device "qemu_serial"`,
 		Entries: map[string]string{
-			"driver":  "virtserialport",
-			"name":    "org.linuxcontainers.incus",
 			"chardev": opts.charDevName,
 			"bus":     "dev-qemu_serial.0",
 		},
-	}, {
+	}
+
+	sections := []cfg.Section{serialBus, ringBuf, serialPort}
+	if !opts.multiPort {
+		serialBus.Entries["max_ports"] = "1"
+		serialPort.Entries["driver"] = "virtconsole"
+		return sections
+	}
+
+	serialPort.Entries["driver"] = "virtserialport"
+	serialPort.Entries["name"] = "org.linuxcontainers.incus"
+	sections = append(sections, cfg.Section{
 		// Legacy QEMU serial device, not connected to any ring buffer. Its purpose is to
 		// create a symlink in /dev/virtio-ports/, triggering a udev rule to start incus-agent.
 		// This is necessary for backward compatibility with virtual machines lacking the
@@ -249,37 +307,43 @@ func qemuSerial(opts *qemuSerialOpts) []cfg.Section {
 			"name":   "org.linuxcontainers.lxd",
 			"bus":    "dev-qemu_serial.0",
 		},
-	}, {
-		Name:    `chardev "qemu_spice-chardev"`,
-		Comment: "Spice agent",
-		Entries: map[string]string{
-			"backend": "spicevmc",
-			"name":    "vdagent",
-		},
-	}, {
-		Name: `device "qemu_spice"`,
-		Entries: map[string]string{
-			"driver":  "virtserialport",
-			"name":    "com.redhat.spice.0",
-			"chardev": "qemu_spice-chardev",
-			"bus":     "dev-qemu_serial.0",
-		},
-	}, {
-		Name:    `chardev "qemu_spicedir-chardev"`,
-		Comment: "Spice folder",
-		Entries: map[string]string{
-			"backend": "spiceport",
-			"name":    "org.spice-space.webdav.0",
-		},
-	}, {
-		Name: `device "qemu_spicedir"`,
-		Entries: map[string]string{
-			"driver":  "virtserialport",
-			"name":    "org.spice-space.webdav.0",
-			"chardev": "qemu_spicedir-chardev",
-			"bus":     "dev-qemu_serial.0",
-		},
-	}}
+	})
+
+	if opts.spice {
+		sections = append(sections, []cfg.Section{{
+			Name:    `chardev "qemu_spice-chardev"`,
+			Comment: "Spice agent",
+			Entries: map[string]string{
+				"backend": "spicevmc",
+				"name":    "vdagent",
+			},
+		}, {
+			Name: `device "qemu_spice"`,
+			Entries: map[string]string{
+				"driver":  "virtserialport",
+				"name":    "com.redhat.spice.0",
+				"chardev": "qemu_spice-chardev",
+				"bus":     "dev-qemu_serial.0",
+			},
+		}, {
+			Name:    `chardev "qemu_spicedir-chardev"`,
+			Comment: "Spice folder",
+			Entries: map[string]string{
+				"backend": "spiceport",
+				"name":    "org.spice-space.webdav.0",
+			},
+		}, {
+			Name: `device "qemu_spicedir"`,
+			Entries: map[string]string{
+				"driver":  "virtserialport",
+				"name":    "org.spice-space.webdav.0",
+				"chardev": "qemu_spicedir-chardev",
+				"bus":     "dev-qemu_serial.0",
+			},
+		}}...)
+	}
+
+	return sections
 }
 
 type qemuPCIeOpts struct {
@@ -307,17 +371,48 @@ func qemuPCIe(opts *qemuPCIeOpts) []cfg.Section {
 	}}
 }
 
-func qemuSCSI(opts *qemuDevOpts) []cfg.Section {
-	entriesOpts := qemuDevEntriesOpts{
+// qemuIOThreadCount is the number of iothreads the virtio disks run through.
+const qemuIOThreadCount = 1
+
+// qemuIOThreadPrefix is the object name prefix of the iothreads.
+const qemuIOThreadPrefix = "qemu_iothread"
+
+// qemuIOThreadName returns the object name of an iothread.
+func qemuIOThreadName(index int) string {
+	return fmt.Sprintf("%s%d", qemuIOThreadPrefix, index)
+}
+
+func qemuIOThreads(count int) []cfg.Section {
+	sections := make([]cfg.Section, 0, count)
+	for i := range count {
+		sections = append(sections, cfg.Section{
+			Name:    fmt.Sprintf(`object "%s"`, qemuIOThreadName(i)),
+			Comment: "Disk I/O thread",
+			Entries: map[string]string{
+				"qom-type": "iothread",
+			},
+		})
+	}
+
+	return sections
+}
+
+func qemuSCSI(opts *qemuDevOpts, numQueues int, ioThread string) []cfg.Section {
+	entries := qemuDeviceEntries(&qemuDevEntriesOpts{
 		dev:     *opts,
 		pciName: "virtio-scsi-pci",
 		ccwName: "virtio-scsi-ccw",
+	})
+	entries["num_queues"] = fmt.Sprintf("%d", numQueues)
+
+	if ioThread != "" {
+		entries["iothread"] = ioThread
 	}
 
 	return []cfg.Section{{
 		Name:    `device "qemu_scsi"`,
 		Comment: "SCSI controller",
-		Entries: qemuDeviceEntries(&entriesOpts),
+		Entries: entries,
 	}}
 }
 
@@ -328,10 +423,14 @@ func qemuBalloon(opts *qemuDevOpts) []cfg.Section {
 		ccwName: "virtio-balloon-ccw",
 	}
 
+	// Let the guest hand freed memory back to the host.
+	entries := qemuDeviceEntries(&entriesOpts)
+	entries["free-page-reporting"] = "on"
+
 	return []cfg.Section{{
 		Name:    `device "qemu_balloon"`,
 		Comment: "Balloon driver",
-		Entries: qemuDeviceEntries(&entriesOpts),
+		Entries: entries,
 	}}
 }
 
@@ -440,14 +539,25 @@ func qemuVsock(opts *qemuVsockOpts) []cfg.Section {
 }
 
 type qemuGpuOpts struct {
-	dev          qemuDevOpts
-	architecture int
+	dev           qemuDevOpts
+	architecture  int
+	virtioVGA     bool
+	nativeContext bool
+	hostmem       string
 }
 
 func qemuGPU(opts *qemuGpuOpts) []cfg.Section {
 	var pciName string
 
-	if opts.architecture == osarch.ARCH_64BIT_INTEL_X86 {
+	if opts.nativeContext {
+		// DRM native context forwards the guest's native GPU driver context to the
+		// host, so the default emulated GPU must be a GL-capable virtio-gpu device.
+		if opts.architecture == osarch.ARCH_64BIT_INTEL_X86 {
+			pciName = "virtio-vga-gl"
+		} else {
+			pciName = "virtio-gpu-gl-pci"
+		}
+	} else if opts.architecture == osarch.ARCH_64BIT_INTEL_X86 && opts.virtioVGA {
 		pciName = "virtio-vga"
 	} else {
 		pciName = "virtio-gpu-pci"
@@ -459,10 +569,22 @@ func qemuGPU(opts *qemuGpuOpts) []cfg.Section {
 		ccwName: "virtio-gpu-ccw",
 	}
 
+	entries := qemuDeviceEntries(&entriesOpts)
+
+	if opts.nativeContext {
+		// blob=on lets the guest map host GPU buffers directly (required for native
+		// context), drm_native_context=on turns the feature on, and hostmem reserves
+		// the host-visible blob window exposed through the device's PCI BAR. The size
+		// is set from the device's blob.size option, resolved to a byte count.
+		entries["blob"] = "on"
+		entries["drm_native_context"] = "on"
+		entries["hostmem"] = opts.hostmem
+	}
+
 	return []cfg.Section{{
 		Name:    `device "qemu_gpu"`,
 		Comment: "GPU",
-		Entries: qemuDeviceEntries(&entriesOpts),
+		Entries: entries,
 	}}
 }
 
@@ -502,19 +624,19 @@ type qemuNumaEntry struct {
 }
 
 type qemuCPUOpts struct {
-	architecture        string
-	cpuCount            int
-	cpuRequested        int
-	cpuSockets          int
-	cpuCores            int
-	cpuThreads          int
-	cpuNumaNodes        []uint64
-	cpuNumaMapping      []qemuNumaEntry
-	cpuNumaHostNodes    []uint64
-	hugepages           string
-	memory              int64
-	memoryHostNodes     []int64
-	qemuMemObjectFormat string
+	architecture     int
+	cpuCount         int
+	cpuMaxCpus       int
+	cpuSockets       int
+	cpuCores         int
+	cpuThreads       int
+	cpuNumaNodes     []uint64
+	cpuNumaMapping   []qemuNumaEntry
+	cpuNumaHostNodes []uint64
+	hugepages        string
+	memory           int64
+	memoryHostNodes  []int64
+	sharedMemory     bool
 }
 
 func qemuCPUNumaHostNode(opts *qemuCPUOpts, index int) []cfg.Section {
@@ -525,8 +647,16 @@ func qemuCPUNumaHostNode(opts *qemuCPUOpts, index int) []cfg.Section {
 		entries["mem-path"] = opts.hugepages
 		entries["prealloc"] = "on"
 		entries["discard-data"] = "on"
-	} else {
+	} else if opts.sharedMemory {
+		// Shared memory for vhost-user devices (virtiofsd), can't use transparent huge pages by default.
 		entries["qom-type"] = "memory-backend-memfd"
+	} else {
+		entries["qom-type"] = "memory-backend-ram"
+	}
+
+	// Shared memory is needed for vhost-user devices to map the guest memory.
+	if opts.hugepages != "" || opts.sharedMemory {
+		entries["share"] = "on"
 	}
 
 	entries["size"] = fmt.Sprintf("%dM", opts.memory)
@@ -551,23 +681,8 @@ func qemuCPU(opts *qemuCPUOpts, pinning bool) []cfg.Section {
 		entries["sockets"] = fmt.Sprintf("%d", opts.cpuSockets)
 		entries["cores"] = fmt.Sprintf("%d", opts.cpuCores)
 		entries["threads"] = fmt.Sprintf("%d", opts.cpuThreads)
-	} else {
-		cpu, err := resources.GetCPU()
-		if err != nil {
-			return nil
-		}
-
-		// Cap the max number of CPUs to 64 unless directly assigned more.
-		maxCpus := 64
-		if int(cpu.Total) < maxCpus {
-			maxCpus = int(cpu.Total)
-		} else if opts.cpuRequested > maxCpus {
-			maxCpus = opts.cpuRequested
-		} else if opts.cpuCount > maxCpus {
-			maxCpus = opts.cpuCount
-		}
-
-		entries["maxcpus"] = fmt.Sprintf("%d", maxCpus)
+	} else if opts.cpuMaxCpus > 0 {
+		entries["maxcpus"] = fmt.Sprintf("%d", opts.cpuMaxCpus)
 	}
 
 	sections := []cfg.Section{{
@@ -576,29 +691,34 @@ func qemuCPU(opts *qemuCPUOpts, pinning bool) []cfg.Section {
 		Entries: entries,
 	}}
 
-	if opts.architecture != "x86_64" {
-		return sections
+	if opts.architecture != osarch.ARCH_64BIT_INTEL_X86 {
+		// Define the main RAM as an explicit memory backend attached through the machine's memory-backend property.
+		ramObject := qemuCPUNumaHostNode(opts, 0)[0]
+		ramObject.Name = fmt.Sprintf("object %q", qemuDefaultRAMObject(opts.architecture))
+
+		// If NUMA memory restrictions are set, apply them.
+		if len(opts.memoryHostNodes) > 0 {
+			ramObject.Entries["policy"] = "bind"
+
+			for index, element := range opts.memoryHostNodes {
+				hostNodesKey := fmt.Sprintf("host-nodes.%d", index)
+				ramObject.Entries[hostNodesKey] = fmt.Sprintf("%d", element)
+			}
+		}
+
+		return append(sections, ramObject)
 	}
 
 	if len(opts.cpuNumaHostNodes) == 0 {
 		// Add one mem and one numa sections with index 0.
 		numaHostNode := qemuCPUNumaHostNode(opts, 0)
 
-		// Unconditionally append "share = "on" to the [object "mem0"] section
-		numaHostNode[0].Entries["share"] = "on"
-
 		// If NUMA memory restrictions are set, apply them.
 		if len(opts.memoryHostNodes) > 0 {
 			numaHostNode[0].Entries["policy"] = "bind"
 
 			for index, element := range opts.memoryHostNodes {
-				var hostNodesKey string
-				if opts.qemuMemObjectFormat == "indexed" {
-					hostNodesKey = fmt.Sprintf("host-nodes.%d", index)
-				} else {
-					hostNodesKey = "host-nodes"
-				}
-
+				hostNodesKey := fmt.Sprintf("host-nodes.%d", index)
 				numaHostNode[0].Entries[hostNodesKey] = fmt.Sprintf("%d", element)
 			}
 		}
@@ -610,20 +730,7 @@ func qemuCPU(opts *qemuCPUOpts, pinning bool) []cfg.Section {
 		numaHostNode := qemuCPUNumaHostNode(opts, index)
 
 		numaHostNode[0].Entries["policy"] = "bind"
-
-		if opts.hugepages != "" {
-			// append share = "on" only if hugepages is set
-			numaHostNode[0].Entries["share"] = "on"
-		}
-
-		var hostNodesKey string
-		if opts.qemuMemObjectFormat == "indexed" {
-			hostNodesKey = "host-nodes.0"
-		} else {
-			hostNodesKey = "host-nodes"
-		}
-
-		numaHostNode[0].Entries[hostNodesKey] = fmt.Sprintf("%d", element)
+		numaHostNode[0].Entries["host-nodes.0"] = fmt.Sprintf("%d", element)
 		sections = append(sections, numaHostNode...)
 	}
 
@@ -657,12 +764,6 @@ func qemuControlSocket(opts *qemuControlSocketOpts) []cfg.Section {
 			"server":  "on",
 			"wait":    "off",
 		},
-	}, {
-		Name: "mon",
-		Entries: map[string]string{
-			"chardev": "monitor",
-			"mode":    "control",
-		},
 	}}
 }
 
@@ -678,12 +779,12 @@ func qemuConsole() []cfg.Section {
 }
 
 type qemuDriveFirmwareOpts struct {
-	roPath    string
-	nvramPath string
+	roPath   string
+	nvramFDs []int
 }
 
 func qemuDriveFirmware(opts *qemuDriveFirmwareOpts) []cfg.Section {
-	return []cfg.Section{{
+	sections := []cfg.Section{{
 		Name:    "drive",
 		Comment: "Firmware (read only)",
 		Entries: map[string]string{
@@ -693,16 +794,35 @@ func qemuDriveFirmware(opts *qemuDriveFirmwareOpts) []cfg.Section {
 			"unit":     "0",
 			"readonly": "on",
 		},
-	}, {
-		Name:    "drive",
-		Comment: "Firmware settings (writable)",
-		Entries: map[string]string{
-			"file":   opts.nvramPath,
-			"if":     "pflash",
-			"format": "raw",
-			"unit":   "1",
-		},
 	}}
+
+	// Unified firmware images (e.g. AMD SEV) carry their own variable store and have no writable drive.
+	if len(opts.nvramFDs) > 0 {
+		// The file is passed as an fdset so QEMU duplicates a descriptor rather than re-opening the path.
+		for _, fd := range opts.nvramFDs {
+			sections = append(sections, cfg.Section{
+				Name:    "add-fd",
+				Comment: "Firmware settings file descriptor",
+				Entries: map[string]string{
+					"fd":  strconv.Itoa(fd),
+					"set": "0",
+				},
+			})
+		}
+
+		sections = append(sections, cfg.Section{
+			Name:    "drive",
+			Comment: "Firmware settings (writable)",
+			Entries: map[string]string{
+				"file":   "/dev/fdset/0",
+				"if":     "pflash",
+				"format": "raw",
+				"unit":   "1",
+			},
+		})
+	}
+
+	return sections
 }
 
 type qemuHostDriveOpts struct {
@@ -724,7 +844,8 @@ func qemuHostDrive(opts *qemuHostDriveOpts) []cfg.Section {
 	var entries map[string]string
 	deviceOpts := qemuDevEntriesOpts{dev: opts.dev}
 
-	if opts.protocol == "9p" {
+	switch opts.protocol {
+	case "9p":
 		var readonly string
 		if opts.readonly {
 			readonly = "on"
@@ -749,7 +870,7 @@ func qemuHostDrive(opts *qemuHostDriveOpts) []cfg.Section {
 		entries = qemuDeviceEntries(&deviceOpts)
 		entries["mount_tag"] = opts.mountTag
 		entries["fsdev"] = opts.name
-	} else if opts.protocol == "virtio-fs" {
+	case "virtio-fs":
 		driveSection = cfg.Section{
 			Name:    fmt.Sprintf(`chardev "%s"`, opts.name),
 			Comment: opts.comment,
@@ -764,7 +885,7 @@ func qemuHostDrive(opts *qemuHostDriveOpts) []cfg.Section {
 		entries = qemuDeviceEntries(&deviceOpts)
 		entries["tag"] = opts.mountTag
 		entries["chardev"] = opts.name
-	} else {
+	default:
 		return []cfg.Section{}
 	}
 
@@ -827,6 +948,7 @@ type qemuPCIPhysicalOpts struct {
 	dev         qemuDevOpts
 	devName     string
 	pciSlotName string
+	firmware    bool
 }
 
 func qemuPCIPhysical(opts *qemuPCIPhysicalOpts) []cfg.Section {
@@ -838,6 +960,10 @@ func qemuPCIPhysical(opts *qemuPCIPhysicalOpts) []cfg.Section {
 
 	entries := qemuDeviceEntries(&deviceOpts)
 	entries["host"] = opts.pciSlotName
+
+	if !opts.firmware {
+		entries["rombar"] = "0"
+	}
 
 	return []cfg.Section{{
 		Name:    fmt.Sprintf(`device "%s%s"`, qemuDeviceIDPrefix, opts.devName),
@@ -852,6 +978,7 @@ type qemuGPUDevPhysicalOpts struct {
 	pciSlotName string
 	vgpu        string
 	vga         bool
+	clique      string
 }
 
 func qemuGPUDevPhysical(opts *qemuGPUDevPhysicalOpts) []cfg.Section {
@@ -874,6 +1001,10 @@ func qemuGPUDevPhysical(opts *qemuGPUDevPhysicalOpts) []cfg.Section {
 		entries["x-vga"] = "on"
 	}
 
+	if opts.clique != "" {
+		entries["x-nv-gpudirect-clique"] = opts.clique
+	}
+
 	return []cfg.Section{{
 		Name:    fmt.Sprintf(`device "%s%s"`, qemuDeviceIDPrefix, opts.devName),
 		Comment: fmt.Sprintf(`GPU card ("%s" device)`, opts.devName),
@@ -886,6 +1017,7 @@ type qemuUSBOpts struct {
 	devAddr       string
 	multifunction bool
 	ports         int
+	spice         bool
 }
 
 func qemuUSB(opts *qemuUSBOpts) []cfg.Section {
@@ -908,41 +1040,53 @@ func qemuUSB(opts *qemuUSBOpts) []cfg.Section {
 		Entries: entries,
 	}}
 
-	for i := 1; i <= 3; i++ {
-		chardev := fmt.Sprintf("qemu_spice-usb-chardev%d", i)
-		sections = append(sections, []cfg.Section{{
-			Name: fmt.Sprintf(`chardev "%s"`, chardev),
-			Entries: map[string]string{
-				"backend": "spicevmc",
-				"name":    "usbredir",
-			},
-		}, {
-			Name: fmt.Sprintf(`device "qemu_spice-usb%d"`, i),
-			Entries: map[string]string{
-				"driver":  "usb-redir",
-				"chardev": chardev,
-			},
-		}}...)
+	if opts.spice {
+		for i := 1; i <= 3; i++ {
+			chardev := fmt.Sprintf("qemu_spice-usb-chardev%d", i)
+			sections = append(sections, []cfg.Section{{
+				Name: fmt.Sprintf(`chardev "%s"`, chardev),
+				Entries: map[string]string{
+					"backend": "spicevmc",
+					"name":    "usbredir",
+				},
+			}, {
+				Name: fmt.Sprintf(`device "qemu_spice-usb%d"`, i),
+				Entries: map[string]string{
+					"driver":  "usb-redir",
+					"chardev": chardev,
+				},
+			}}...)
+		}
 	}
 
 	return sections
 }
 
-func qemuAudio(opts *qemuDevOpts) []cfg.Section {
+type qemuAudioOpts struct {
+	dev   qemuDevOpts
+	spice bool
+}
+
+func qemuAudio(opts *qemuAudioOpts) []cfg.Section {
 	entries := qemuDeviceEntries(&qemuDevEntriesOpts{
-		dev:     *opts,
+		dev:     opts.dev,
 		pciName: "virtio-sound-pci",
 	})
 
-	entries["audiodev"] = "qemu_spice-audiodev"
+	audioDriver := "none"
+	if opts.spice {
+		audioDriver = "spice"
+	}
+
+	entries["audiodev"] = "qemu_sound-audiodev"
 	return []cfg.Section{{
-		Name:    `audiodev "qemu_spice-audiodev"`,
+		Name:    `audiodev "qemu_sound-audiodev"`,
 		Comment: "Sound device",
 		Entries: map[string]string{
-			"driver": "spice",
+			"driver": audioDriver,
 		},
 	}, {
-		Name:    `device "qemu_spice-audio"`,
+		Name:    `device "qemu_sound"`,
 		Entries: entries,
 	}}
 }
@@ -989,6 +1133,33 @@ func qemuVmgen(opts *qemuVmgenIDOpts) []cfg.Section {
 		Entries: map[string]string{
 			"driver": "vmgenid",
 			"guid":   opts.guid,
+		},
+	}}
+}
+
+type qemuFWCfgOpts struct {
+	pxe bool
+}
+
+func qemuFWCfg(opts *qemuFWCfgOpts) []cfg.Section {
+	pxe := "no"
+	if opts.pxe {
+		pxe = "yes"
+	}
+
+	return []cfg.Section{{
+		Name:    "fw_cfg",
+		Comment: "PXEv4 configuration",
+		Entries: map[string]string{
+			"name":   "opt/org.tianocore/IPv4PXESupport",
+			"string": pxe,
+		},
+	}, {
+		Name:    "fw_cfg",
+		Comment: "PXEv6 configuration",
+		Entries: map[string]string{
+			"name":   "opt/org.tianocore/IPv6PXESupport",
+			"string": pxe,
 		},
 	}}
 }

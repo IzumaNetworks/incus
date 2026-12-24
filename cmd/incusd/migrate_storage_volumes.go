@@ -10,18 +10,17 @@ import (
 	"strings"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
-	"github.com/lxc/incus/v6/internal/migration"
-	localMigration "github.com/lxc/incus/v6/internal/server/migration"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/project"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v7/internal/migration"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 func newStorageMigrationSource(volumeOnly bool, pushTarget *api.StorageVolumePostTarget) (*migrationSourceWs, error) {
@@ -69,10 +68,10 @@ func newStorageMigrationSource(volumeOnly bool, pushTarget *api.StorageVolumePos
 	return &ret, nil
 }
 
-func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, poolName string, volName string, migrateOp *operations.Operation) error {
+func (s *migrationSourceWs) DoStorage(st *state.State, projectName string, poolName string, volName string, migrateOp *operations.Operation) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "pool": poolName, "volume": volName, "push": s.pushOperationURL != ""})
 
-	ctx, cancel := context.WithTimeout(state.ShutdownCtx, time.Second*30)
+	ctx, cancel := context.WithTimeout(st.ShutdownCtx, time.Second*30)
 	defer cancel()
 
 	l.Info("Waiting for migration connections on source")
@@ -91,7 +90,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 
 	var poolMigrationTypes []localMigration.Type
 
-	pool, err := storagePools.LoadByName(state, poolName)
+	pool, err := storagePools.LoadByName(st, poolName)
 	if err != nil {
 		return err
 	}
@@ -123,7 +122,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 				return err
 			}
 
-			volSize, err = storageDrivers.BlockDiskSizeBytes(volDiskPath)
+			volSize, err = storageDrivers.VolumeBlockSizeBytes(vol, volDiskPath)
 			if err != nil {
 				return err
 			}
@@ -168,7 +167,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 			}
 
 			srcConfig.VolumeSnapshots[i].Config["size"] = fmt.Sprintf("%d", snapSize)
-			offerHeader.Snapshots = append(offerHeader.Snapshots, volumeSnapshotToProtobuf(srcConfig.VolumeSnapshots[i]))
+			offerHeader.Snapshots = append(offerHeader.Snapshots, localMigration.VolumeSnapshotToProtobuf(srcConfig.VolumeSnapshots[i]))
 		}
 	}
 
@@ -182,7 +181,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 
 	// Receive response from target.
 	respHeader := &migration.MigrationHeader{}
-	err = s.recv(respHeader)
+	err = s.recv(respHeader, true)
 	if err != nil {
 		logger.Errorf("Failed to receive storage volume migration header")
 		s.sendControl(err)
@@ -210,7 +209,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
 		volSourceArgs.Refresh = true
-		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
+		volSourceArgs.Snapshots = localMigration.RequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
 		allSnapshots := volSourceArgs.Info.Config.VolumeSnapshots
 
 		// Ensure that only the requested snapshots are included in the migration index header.
@@ -222,7 +221,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 		}
 	}
 
-	fsConn, err := s.conns[api.SecretNameFilesystem].WebsocketIO(state.ShutdownCtx)
+	fsConn, err := s.conns[api.SecretNameFilesystem].WebsocketIO(st.ShutdownCtx)
 	if err != nil {
 		return err
 	}
@@ -234,7 +233,7 @@ func (s *migrationSourceWs) DoStorage(state *state.State, projectName string, po
 	}
 
 	msg := migration.MigrationControl{}
-	err = s.recv(&msg)
+	err = s.recv(&msg, false)
 	if err != nil {
 		logger.Errorf("Failed to receive storage volume migration control message")
 		return err
@@ -287,10 +286,10 @@ func newStorageMigrationSink(args *migrationSinkArgs) (*migrationSink, error) {
 	return &sink, nil
 }
 
-func (c *migrationSink) DoStorage(state *state.State, projectName string, poolName string, req *api.StorageVolumesPost, op *operations.Operation) error {
+func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName string, req *api.StorageVolumesPost, op *operations.Operation) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "pool": poolName, "volume": req.Name, "push": c.push})
 
-	ctx, cancel := context.WithTimeout(state.ShutdownCtx, time.Second*30)
+	ctx, cancel := context.WithTimeout(st.ShutdownCtx, time.Second*30)
 	defer cancel()
 
 	l.Info("Waiting for migration connections on target")
@@ -311,7 +310,7 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 	}
 
 	offerHeader := &migration.MigrationHeader{}
-	err := c.recv(offerHeader)
+	err := c.recv(offerHeader, true)
 	if err != nil {
 		logger.Errorf("Failed to receive storage volume migration header")
 		c.sendControl(err)
@@ -321,7 +320,7 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 	// The function that will be executed to receive the sender's migration data.
 	var myTarget func(conn io.ReadWriteCloser, op *operations.Operation, args migrationSinkArgs) error
 
-	pool, err := storagePools.LoadByName(state, poolName)
+	pool, err := storagePools.LoadByName(st, poolName)
 	if err != nil {
 		return err
 	}
@@ -394,6 +393,19 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 	}
 
 	if c.refresh {
+		// Reject a refresh that would change the content type before deleting any target snapshots.
+		dbVol, err := storagePools.VolumeDBGet(pool, projectName, req.Name, storageDrivers.VolumeTypeCustom)
+		if err != nil && !response.IsNotFoundError(err) {
+			c.sendControl(err)
+			return err
+		}
+
+		if dbVol != nil && dbVol.ContentType != req.ContentType {
+			err := fmt.Errorf("Volume of content type %q cannot be refreshed from a volume of content type %q", dbVol.ContentType, req.ContentType)
+			c.sendControl(err)
+			return err
+		}
+
 		// Get the remote snapshots on the source.
 		sourceSnapshots := offerHeader.GetSnapshots()
 		sourceSnapshotComparable := make([]storagePools.ComparableSnapshot, 0, len(sourceSnapshots))
@@ -476,7 +488,7 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 				RefreshExcludeOlder: c.refreshExcludeOlder,
 			}
 
-			fsConn, err := c.conns[api.SecretNameFilesystem].WebsocketIO(state.ShutdownCtx)
+			fsConn, err := c.conns[api.SecretNameFilesystem].WebsocketIO(st.ShutdownCtx)
 			if err != nil {
 				fsTransfer <- err
 				return
@@ -525,31 +537,10 @@ func (c *migrationSink) DoStorage(state *state.State, projectName string, poolNa
 				return errors.New(msg.GetMessage())
 			}
 
-			// The source can only tell us it failed (e.g. if
-			// checkpointing failed). We have to tell the source
-			// whether or not the restore was successful.
-			logger.Warn("Unknown message from migration source", logger.Ctx{"message": msg.GetMessage()})
+			// The source can only tell us it failed, anything else ends the migration.
+			c.disconnect()
+
+			return errors.New("Unexpected message from migration source")
 		}
-	}
-}
-
-func volumeSnapshotToProtobuf(vol *api.StorageVolumeSnapshot) *migration.Snapshot {
-	config := []*migration.Config{}
-	for k, v := range vol.Config {
-		kCopy := string(k)
-		vCopy := string(v)
-		config = append(config, &migration.Config{Key: &kCopy, Value: &vCopy})
-	}
-
-	return &migration.Snapshot{
-		Name:         &vol.Name,
-		LocalConfig:  config,
-		Profiles:     []string{},
-		Ephemeral:    proto.Bool(false),
-		LocalDevices: []*migration.Device{},
-		Architecture: proto.Int32(0),
-		Stateful:     proto.Bool(false),
-		CreationDate: proto.Int64(vol.CreatedAt.UnixNano()),
-		ExpiryDate:   proto.Int64(vol.CreatedAt.UnixNano()),
 	}
 }

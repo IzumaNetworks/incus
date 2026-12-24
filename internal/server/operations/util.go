@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"strconv"
 
-	"github.com/lxc/incus/v6/shared/units"
+	"github.com/lxc/incus/v7/shared/units"
 )
 
 func parseMetadata(metadata any) (map[string]any, error) {
@@ -24,7 +24,7 @@ func parseMetadata(metadata any) (map[string]any, error) {
 
 			newMetadata[k.String()] = s.MapIndex(k).Interface()
 		}
-	} else if s.Kind() == reflect.Ptr && !s.Elem().IsValid() {
+	} else if s.Kind() == reflect.Pointer && !s.Elem().IsValid() {
 		return nil, nil
 	} else {
 		return nil, errors.New("Invalid metadata provided (type isn't a map)")
@@ -58,7 +58,9 @@ func SetProgressMetadata(metadata map[string]any, stage, displayPrefix string, p
 		}
 	} else if processed > 0 {
 		metadata[stage+"_progress"] = fmt.Sprintf("%s: %s (%s/s)", displayPrefix, units.GetByteSizeString(processed, 2), units.GetByteSizeString(speed, 2))
-	} else {
+	} else if speed > 0 {
 		metadata[stage+"_progress"] = fmt.Sprintf("%s: %s/s", displayPrefix, units.GetByteSizeString(speed, 2))
+	} else {
+		metadata[stage+"_progress"] = displayPrefix
 	}
 }

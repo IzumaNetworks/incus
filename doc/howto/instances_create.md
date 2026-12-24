@@ -56,11 +56,10 @@ To launch a system container with a Debian 12 image from the `images` server usi
 
 ### Launch an application container
 
-To launch an application (OCI) container, you first need to add an image registry:
+To launch an application (OCI) container, you first need to add an OCI compliant image registry.
+See {ref}`images-remote` for instructions.
 
-    incus remote add oci-docker https://docker.io --protocol=oci
-
-And then can launch a container from one of its images:
+Then you can launch a container from one of its images:
 
     incus launch oci-docker:hello-world --ephemeral --console
 
@@ -107,18 +106,29 @@ To launch a container with this instance type, enter the following command:
 
     incus launch images:debian/12 my-instance --type t2.micro
 
-The list of supported clouds and instance types can be found at [`https://github.com/dustinkirkland/instance-type`](https://github.com/dustinkirkland/instance-type).
+The list of supported clouds and instance types can be found at [`https://images.linuxcontainers.org/meta/instance-types/`](https://images.linuxcontainers.org/meta/instance-types/).
 
 ### Launch a VM that boots from an ISO
 
 ```{note}
-When creating a Windows virtual machine, make sure to set the `image.os` property to something starting with `Windows`.
-Doing so will tell Incus to expect Windows to be running inside of the virtual machine and to tweak behavior accordingly.
+When creating a FreeBSD, macOS, NetBSD, or Windows virtual machine, make sure to set the `image.os` property to something starting with `FreeBSD`, `macOS`, `NetBSD`, or `Windows` respectively.
+Doing so will tell Incus to expect the correct OS to be running inside of the virtual machine and to tweak behavior accordingly.
 
 This notably will cause:
- - Some unsupported virtual devices to be disabled
- - The {abbr}`RTC (Real Time Clock)` clock to be based on system local time rather than UTC
- - IOMMU handling to switch to an Intel IOMMU controller
+ - On FreeBSD:
+
+   - Memory hotplug to be disabled
+
+ - On NetBSD:
+
+   - Memory hotplug to be disabled
+   - Multiport VirtIO serial and SPICE to be disabled
+
+ - On Windows:
+
+   - Some unsupported virtual devices to be disabled
+   - The {abbr}`RTC (Real Time Clock)` clock to be based on system local time rather than UTC
+   - IOMMU handling to switch to an Intel IOMMU controller
 ```
 
 To launch a VM that boots from an ISO, you must first create a VM.
@@ -173,13 +183,19 @@ The virtual machine images from the [images](https://images.linuxcontainers.org)
 For other virtual machines, you may want to manually install the agent.
 
 ```{note}
-The Incus Agent is currently available only on Linux and Windows virtual machines.
+The Incus Agent is currently available only on Linux, FreeBSD, macOS, NetBSD, and Windows virtual machines.
 ```
 
 Incus provides the agent primarily through a remote `9p` file system with mount name `config`.
 Alternatively, it is possible to get the agent files through a virtual CD-ROM drive by adding a `disk` device to the instance and using `agent:config` as the `source` property.
 
     incus config device add INSTANCE-NAME agent disk source=agent:config
+
+```{note}
+The agent CD-ROM drive must remain attached to the VM as it is accessed on every boot to refresh the agent and to get the needed credentials to interact with Incus.
+```
+
+#### On Linux
 
 To install the agent on a Linux system with `9p`, you'll need to get access to the virtual machine and run the following commands:
 
@@ -201,10 +217,86 @@ The first line will mount the remote file system on the mount point `/mnt`.
 The subsequent commands will run the installation script `install.sh` to install and run the Incus Agent.
 ```
 
+#### On FreeBSD
+
+For FreeBSD systems, the agent can manually be installed using a `9p` mount by running the following commands **as root** (running `kldload virtio_p9fs` beforehand may be necessary if this module is not loaded):
+
+    mount -t p9fs config /mnt
+    cd /mnt
+    ./install.sh
+
+```{warning}
+Due to how the FreeBSD kernel works, non-interactive commands run in interactive mode with `incus exec` may see their output cut before the end. Non-interactive commands should thus be run with `-T`/`--force-noninteractive`.
+```
+
+#### On macOS
+
+For macOS systems, the agent can manually be installed using a `9p` mount by opening a terminal **as root** and running the following commands:
+
+    mount_9p config
+    cd /Volumes/config
+    ./install.sh
+
+```{warning}
+Apple's Transparency, Consent, Control daemon requires you to allow full disk access to `sh` for the agent to be automatically started.
+This reduces the overall security of the system, by relaxing some of Apple's additional security restrictions.
+This does not in any way bypass UNIX permissions, however, if you are not comfortable with that, you will need to manually run `incus-agent` each time.
+```
+
+#### On NetBSD
+
+For NetBSD systems, the agent can manually be installed using a `9p` mount by running the following commands **as root**:
+
+    mount_9p -cu "/dev/$(dmesg | grep -o 'vio9p.*: tagged as config' | cut -d: -f1 | head -n1)" /mnt
+    cd /mnt
+    ./install.sh
+
+#### On Windows
+
 For Windows systems, the virtual CD-ROM drive must be used.
-The agent can manually be started by opening a terminal and running (assuming `d:\` is the CD-ROM):
+The agent can be installed as a service by running the `install.ps1` file from the CD-ROM drive (by either executing the file from the explorer or terminal).
+To automatically let the agent update itself, leave the CD-ROM available to the virtual machine
+
+```{note}
+To install: The agent as a service, local administrator privileges are required.
+
+To update: When rebooting the virtual machine, the CD-ROM will be mounted again with the newest version and the service will automatically update itself using the files in the CD-ROM drive.
+```
+
+Otherwise, the agent can manually be started by opening a terminal and running (assuming `d:\` is the CD-ROM):
 
     d:\
     .\incus-agent.exe
 
-To have it persist and run automatically, a system service can be manually defined to start it up.
+### Configure the Incus Agent
+By default the Incus Agent will have all features enabled.
+
+In some environments, VM owners may want to turn off specific features.
+
+This can be done through a `incus-agent.yml` file which is located at:
+
+- `/etc/incus-agent.yml` on Linux and NetBSD
+- `/usr/local/etc/incus-agent.yml` on FreeBSD and macOS
+- `C:\Program Files\Incus-Agent\incus-agent.yml` on Windows
+
+If the file is missing or is empty, all features will be enabled.
+If the file contains a `features` map, then all features will be disabled unless specifically enabled.
+
+The supported features are:
+
+- `guestapi` controls whether the agent exposes the `/dev/incus` API within the guest
+- `exec` controls whether commands can be executed through the agent
+- `files` controls whether the files transfer API is available
+- `mounts` controls whether to setup the file system mounts for shared disk devices
+- `port-forward` controls whether TCP connections can be forwarded to ports inside of the guest
+- `metrics` controls access to detailed OpenMetrics data
+- `state` controls access to basic OS state information (OS version, network interface details, ...)
+
+An example YAML file would be:
+
+```
+features:
+  guestapi: true
+  metrics: true
+  state: true
+```

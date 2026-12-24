@@ -5,57 +5,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
-	"github.com/lxc/incus/v6/internal/i18n"
-	"github.com/lxc/incus/v6/internal/instance"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/termios"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/cmd/incus/color"
+	u "github.com/lxc/incus/v7/cmd/incus/usage"
+	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/shared/api"
+	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/termios"
 )
 
 type cmdSnapshot struct {
 	global *cmdGlobal
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshot) Command() *cobra.Command {
+func (c *cmdSnapshot) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("snapshot")
+	cmd.Use = cli.U("snapshot")
 	cmd.Short = i18n.G("Manage instance snapshots")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Manage instance snapshots`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Manage instance snapshots`))
 
 	// Create.
 	snapshotCreateCmd := cmdSnapshotCreate{global: c.global, snapshot: c}
-	cmd.AddCommand(snapshotCreateCmd.Command())
+	cmd.AddCommand(snapshotCreateCmd.command())
 
 	// Delete.
 	snapshotDeleteCmd := cmdSnapshotDelete{global: c.global, snapshot: c}
-	cmd.AddCommand(snapshotDeleteCmd.Command())
+	cmd.AddCommand(snapshotDeleteCmd.command())
 
 	// List.
-	snapshotListCmd := cmdSnapshotList{global: c.global, snapshot: c}
-	cmd.AddCommand(snapshotListCmd.Command())
+	snapshotListCmd := cmdSnapshotList{global: c.global, snapshot: c, lister: &listable[api.InstanceSnapshot]{global: c.global}}
+	cmd.AddCommand(snapshotListCmd.command())
 
 	// Rename.
 	snapshotRenameCmd := cmdSnapshotRename{global: c.global, snapshot: c}
-	cmd.AddCommand(snapshotRenameCmd.Command())
+	cmd.AddCommand(snapshotRenameCmd.command())
 
 	// Restore.
 	snapshotRestoreCmd := cmdSnapshotRestore{global: c.global, snapshot: c}
-	cmd.AddCommand(snapshotRestoreCmd.Command())
+	cmd.AddCommand(snapshotRestoreCmd.command())
 
 	// Show.
 	snapshotShowCmd := cmdSnapshotShow{global: c.global, snapshot: c}
-	cmd.AddCommand(snapshotShowCmd.Command())
+	cmd.AddCommand(snapshotShowCmd.command())
 
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
@@ -74,29 +76,31 @@ type cmdSnapshotCreate struct {
 	flagReuse    bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshotCreate) Command() *cobra.Command {
+var cmdSnapshotCreateUsage = u.Usage{u.Instance.Remote(), u.NewName(u.Snapshot).Optional()}
+
+func (c *cmdSnapshotCreate) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("create", i18n.G("[<remote>:]<instance> [<snapshot name>]"))
+	cmd.Use = cli.U("create", cmdSnapshotCreateUsage...)
 	cmd.Aliases = []string{"add"}
 	cmd.Short = i18n.G("Create instance snapshot")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Create instance snapshots
 
 When --stateful is used, attempt to checkpoint the instance's
-running state, including process memory state, TCP connections, ...`))
+running state, including process memory state, TCP connections, ...`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(`incus snapshot create u1 snap0
 	Create a snapshot of "u1" called "snap0".
 
 incus snapshot create u1 snap0 < config.yaml
 	Create a snapshot of "u1" called "snap0" with the configuration from "config.yaml".`))
 
-	cmd.Flags().BoolVar(&c.flagStateful, "stateful", false, i18n.G("Whether or not to snapshot the instance's running state"))
-	cmd.Flags().StringVar(&c.flagExpiry, "expiry", "", i18n.G("Expiry date or time span for the new snapshot"))
-	cmd.Flags().BoolVar(&c.flagNoExpiry, "no-expiry", false, i18n.G("Ignore any configured auto-expiry for the instance"))
-	cmd.Flags().BoolVar(&c.flagReuse, "reuse", false, i18n.G("If the snapshot name already exists, delete and create a new one"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagStateful, "stateful", i18n.G("Whether or not to snapshot the instance's running state"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagExpiry, "expiry", "", "", i18n.G("Expiry for the new snapshot (either a time span like `1d 3H` or a date in `2006/01/02 15:04 MST` format)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagNoExpiry, "no-expiry", i18n.G("Ignore any configured auto-expiry for the instance"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagReuse, "reuse", i18n.G("If the snapshot name already exists, delete and create a new one"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -109,65 +113,39 @@ incus snapshot create u1 snap0 < config.yaml
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdSnapshotCreate) Run(cmd *cobra.Command, args []string) error {
-	var stdinData api.InstanceSnapshotPut
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 2)
-	if exit {
+func (c *cmdSnapshotCreate) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdSnapshotCreateUsage, cmd, args)
+	if err != nil {
 		return err
 	}
+
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
+	hasSnapName := !parsed[1].Skipped
+	snapName := parsed[1].String
 
 	if c.flagNoExpiry && c.flagExpiry != "" {
 		return errors.New(i18n.G("Can't use both --no-expiry and --expiry"))
 	}
 
 	// If stdin isn't a terminal, read text from it
+	var stdinData api.InstanceSnapshotPut
 	if !termios.IsTerminal(getStdinFd()) {
-		contents, err := io.ReadAll(os.Stdin)
+		loader, err := yaml.NewLoader(os.Stdin)
 		if err != nil {
 			return err
 		}
 
-		err = yaml.Unmarshal(contents, &stdinData)
-		if err != nil {
+		err = loader.Load(&stdinData)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
 
-	var snapname string
-	if len(args) < 2 {
-		snapname = ""
-	} else {
-		snapname = args[1]
-	}
-
-	remote, name, err := conf.ParseRemote(args[0])
-	if err != nil {
-		return err
-	}
-
-	if instance.IsSnapshot(name) {
-		if snapname != "" {
-			return fmt.Errorf(i18n.G("Invalid instance name: %s"), name)
-		}
-
-		fields := strings.SplitN(name, instance.SnapshotDelimiter, 2)
-		name = fields[0]
-		snapname = fields[1]
-	}
-
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
-
-	if c.flagReuse && snapname != "" {
-		snap, _, _ := d.GetInstanceSnapshot(name, snapname)
+	if c.flagReuse && hasSnapName {
+		snap, _, _ := d.GetInstanceSnapshot(instanceName, snapName)
 		if snap != nil {
-			op, err := d.DeleteInstanceSnapshot(name, snapname)
+			op, err := d.DeleteInstanceSnapshot(instanceName, snapName)
 			if err != nil {
 				return err
 			}
@@ -180,7 +158,7 @@ func (c *cmdSnapshotCreate) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	req := api.InstanceSnapshotsPost{
-		Name:     snapname,
+		Name:     snapName,
 		Stateful: c.flagStateful,
 	}
 
@@ -206,12 +184,33 @@ func (c *cmdSnapshotCreate) Run(cmd *cobra.Command, args []string) error {
 		req.ExpiresAt = &stdinData.ExpiresAt
 	}
 
-	op, err := d.CreateInstanceSnapshot(name, req)
+	op, err := d.CreateInstanceSnapshot(instanceName, req)
 	if err != nil {
 		return err
 	}
 
-	return op.Wait()
+	err = op.Wait()
+	if err != nil {
+		return err
+	}
+
+	opInfo := op.Get()
+
+	snapshots, ok := opInfo.Resources["instances_snapshots"]
+	if !ok || len(snapshots) == 0 {
+		return errors.New(i18n.G("Didn't get name of new instance snapshot from the server"))
+	}
+
+	if len(snapshots) == 1 && !hasSnapName {
+		uri, err := url.Parse(snapshots[0])
+		if err != nil {
+			return err
+		}
+
+		fmt.Printf(i18n.G("Instance snapshot name is: %s")+"\n", path.Base(uri.Path))
+	}
+
+	return nil
 }
 
 // Delete.
@@ -222,18 +221,18 @@ type cmdSnapshotDelete struct {
 	flagInteractive bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshotDelete) Command() *cobra.Command {
+var cmdSnapshotDeleteUsage = u.Usage{u.Instance.Remote(), u.Snapshot}
+
+func (c *cmdSnapshotDelete) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("delete", i18n.G("[<remote>:]<instance> <snapshot name>"))
+	cmd.Use = cli.U("delete", cmdSnapshotDeleteUsage...)
 	cmd.Aliases = []string{"rm", "remove"}
 	cmd.Short = i18n.G("Delete instance snapshots")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Delete instance snapshots`))
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Delete instance snapshots`))
 
-	cmd.Flags().BoolVarP(&c.flagInteractive, "interactive", "i", false, i18n.G("Require user confirmation"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagInteractive, "interactive|i", i18n.G("Require user confirmation"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -246,29 +245,25 @@ func (c *cmdSnapshotDelete) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdSnapshotDelete) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdSnapshotDelete) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdSnapshotDeleteUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
+	snapName := parsed[1].String
+
 	// Process with deletion.
 	if c.flagInteractive {
-		err := c.promptDelete(resources[0].name, args[1])
+		err := c.promptDelete(parsed[0], snapName)
 		if err != nil {
 			return err
 		}
 	}
 
-	err = c.doDelete(resources[0].server, resources[0].name, args[1])
+	err = c.doDelete(d, instanceName, snapName)
 	if err != nil {
 		return err
 	}
@@ -276,9 +271,9 @@ func (c *cmdSnapshotDelete) Run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func (c *cmdSnapshotDelete) promptDelete(instName string, name string) error {
+func (c *cmdSnapshotDelete) promptDelete(p *u.Parsed, name string) error {
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Printf(i18n.G("Remove snapshot %s from %s (yes/no): "), name, instName)
+	fmt.Printf(i18n.G("Remove snapshot %s from %s (yes/no): "), name, formatRemote(c.global.conf, p))
 	input, _ := reader.ReadString('\n')
 	input = strings.TrimSuffix(input, "\n")
 
@@ -306,51 +301,26 @@ func (c *cmdSnapshotDelete) doDelete(d incus.InstanceServer, instName string, na
 type cmdSnapshotList struct {
 	global   *cmdGlobal
 	snapshot *cmdSnapshot
-
-	flagFormat  string
-	flagColumns string
+	lister   *listable[api.InstanceSnapshot]
 }
 
-type snapshotColumn struct {
-	Name string
-	Data func(api.InstanceSnapshot) string
-}
+var cmdSnapshotListUsage = u.Usage{u.Instance.Remote()}
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshotList) Command() *cobra.Command {
+func (c *cmdSnapshotList) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("list", i18n.G("[<remote>:]<instance>"))
+	cmd.Use = cli.U("list", cmdSnapshotListUsage...)
 	cmd.Aliases = []string{"ls"}
 	cmd.Short = i18n.G("List instance snapshots")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`List instance snapshots
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G("List instance snapshots"))
 
-Default column layout: nTEs
+	c.lister.init(cmd, "nTEs", map[rune]listColumn[api.InstanceSnapshot]{
+		'n': {i18n.G("NAME"), i18n.G("Name"), c.nameColumnData},
+		'T': {i18n.G("TAKEN"), i18n.G("Creation date"), c.takenAtColumnData},
+		'E': {i18n.G("EXPIRES"), i18n.G("Expiration date"), c.expiresAtColumnData},
+		's': {i18n.G("STATEFUL"), i18n.G("Whether the snapshot is stateful"), c.statefulColumnData},
+	})
 
-== Columns ==
-The -c option takes a comma separated list of arguments that control
-which network zone attributes to output when displaying in table or csv
-format.
-
-Column arguments are either pre-defined shorthand chars (see below),
-or (extended) config keys.
-
-Commas between consecutive shorthand chars are optional.
-
-Pre-defined column shorthand chars:
-  n - Name
-  T - Taken At
-  E - Expires At
-  s - Stateful`))
-
-	cmd.Flags().StringVarP(&c.flagFormat, "format", "f", c.global.defaultListFormat(), i18n.G(`Format (csv|json|table|yaml|compact|markdown), use suffix ",noheader" to disable headers and ",header" to enable it if missing, e.g. csv,header`)+"``")
-	cmd.Flags().StringVarP(&c.flagColumns, "columns", "c", defaultSnapshotColumns, i18n.G("Columns")+"``")
-
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		return cli.ValidateFlagFormatForListOutput(cmd.Flag("format").Value.String())
-	}
-
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -361,37 +331,6 @@ Pre-defined column shorthand chars:
 	}
 
 	return cmd
-}
-
-const defaultSnapshotColumns = "nTEs"
-
-func (c *cmdSnapshotList) parseColumns() ([]snapshotColumn, error) {
-	columnsShorthandMap := map[rune]snapshotColumn{
-		'n': {i18n.G("NAME"), c.nameColumnData},
-		'T': {i18n.G("TAKEN AT"), c.takenAtColumnData},
-		'E': {i18n.G("EXPIRES AT"), c.expiresAtColumnData},
-		's': {i18n.G("STATEFUL"), c.statefulColumnData},
-	}
-
-	columnList := strings.Split(c.flagColumns, ",")
-	columns := []snapshotColumn{}
-
-	for _, columnEntry := range columnList {
-		if columnEntry == "" {
-			return nil, fmt.Errorf(i18n.G("Empty column entry (redundant, leading or trailing command) in '%s'"), c.flagColumns)
-		}
-
-		for _, columnRune := range columnEntry {
-			column, ok := columnsShorthandMap[columnRune]
-			if !ok {
-				return nil, fmt.Errorf(i18n.G("Unknown column shorthand char '%c' in '%s'"), columnRune, columnEntry)
-			}
-
-			columns = append(columns, column)
-		}
-	}
-
-	return columns, nil
 }
 
 func (c *cmdSnapshotList) nameColumnData(snapshot api.InstanceSnapshot) string {
@@ -415,61 +354,24 @@ func (c *cmdSnapshotList) expiresAtColumnData(snapshot api.InstanceSnapshot) str
 }
 
 func (c *cmdSnapshotList) statefulColumnData(snapshot api.InstanceSnapshot) string {
-	strStateful := "NO"
-	if snapshot.Stateful {
-		strStateful = "YES"
-	}
-
-	return strStateful
+	return yesNo(snapshot.Stateful)
 }
 
-// Run runs the actual command logic.
-func (c *cmdSnapshotList) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 1, 1)
-	if exit {
-		return err
-	}
-
-	remote, instanceName, err := conf.ParseRemote(args[0])
+func (c *cmdSnapshotList) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdSnapshotListUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
 
 	snapshots, err := d.GetInstanceSnapshots(instanceName)
 	if err != nil {
 		return err
 	}
 
-	// Parse column flags.
-	columns, err := c.parseColumns()
-	if err != nil {
-		return err
-	}
-
-	data := [][]string{}
-	for _, snap := range snapshots {
-		line := []string{}
-		for _, column := range columns {
-			line = append(line, column.Data(snap))
-		}
-
-		data = append(data, line)
-	}
-
-	header := []string{}
-	for _, column := range columns {
-		header = append(header, column.Name)
-	}
-
-	return cli.RenderTable(os.Stdout, c.flagFormat, header, data, snapshots)
+	return c.lister.run(snapshots)
 }
 
 // Rename.
@@ -478,15 +380,15 @@ type cmdSnapshotRename struct {
 	snapshot *cmdSnapshot
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshotRename) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("rename", i18n.G("[<remote>:]<instance> <old snapshot name> <new snapshot name>"))
-	cmd.Short = i18n.G("Rename instance snapshots")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Rename instance snapshots`))
+var cmdSnapshotRenameUsage = u.Usage{u.Instance.Remote(), u.Snapshot, u.NewName(u.Snapshot)}
 
-	cmd.RunE = c.Run
+func (c *cmdSnapshotRename) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("rename", cmdSnapshotRenameUsage...)
+	cmd.Short = i18n.G("Rename instance snapshots")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Rename instance snapshots`))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -503,29 +405,19 @@ func (c *cmdSnapshotRename) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdSnapshotRename) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 3, 3)
-	if exit {
-		return err
-	}
-
-	// Check the remotes
-	remote, instanceName, err := conf.ParseRemote(args[0])
+func (c *cmdSnapshotRename) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdSnapshotRenameUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
+	snapName := parsed[1].String
+	newSnapName := parsed[2].String
 
 	// Snapshot rename
-	op, err := d.RenameInstanceSnapshot(instanceName, args[1], api.InstanceSnapshotPost{Name: args[2]})
+	op, err := d.RenameInstanceSnapshot(instanceName, snapName, api.InstanceSnapshotPost{Name: newSnapName})
 	if err != nil {
 		return err
 	}
@@ -539,24 +431,30 @@ type cmdSnapshotRestore struct {
 	snapshot *cmdSnapshot
 
 	flagStateful bool
+	flagDiskOnly bool
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshotRestore) Command() *cobra.Command {
+var cmdSnapshotRestoreUsage = u.Usage{u.Instance.Remote(), u.Snapshot}
+
+func (c *cmdSnapshotRestore) command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("restore", i18n.G("[<remote>:]<instance> <snapshot name>"))
+	cmd.Use = cli.U("restore", cmdSnapshotRestoreUsage...)
 	cmd.Short = i18n.G("Restore instance snapshots")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Restore instance from snapshots
 
-If --stateful is passed, then the running state will be restored too.`))
+If --stateful is passed, then the running state will be restored too.
+If --diskonly is passed, then only the disk will be restored.`,
+	))
 	cmd.Example = cli.FormatSection("", i18n.G(
 		`incus snapshot restore u1 snap0
-    Restore instance u1 to snapshot snap0`))
+    Restore instance u1 to snapshot snap0`,
+	))
 
-	cmd.Flags().BoolVar(&c.flagStateful, "stateful", false, i18n.G("Whether or not to restore the instance's running state from snapshot (if available)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagStateful, "stateful", i18n.G("Whether or not to restore the instance's running state from snapshot (if available)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagDiskOnly, "diskonly", i18n.G("Whether or not to restore the instance's disk only"))
 
-	cmd.RunE = c.Run
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -573,40 +471,24 @@ If --stateful is passed, then the running state will be restored too.`))
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdSnapshotRestore) Run(cmd *cobra.Command, args []string) error {
-	conf := c.global.conf
-
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Connect to the daemon.
-	remote, name, err := conf.ParseRemote(args[0])
+func (c *cmdSnapshotRestore) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdSnapshotRestoreUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	d, err := conf.GetInstanceServer(remote)
-	if err != nil {
-		return err
-	}
-
-	// Setup the snapshot restore
-	snapname := args[1]
-	if !instance.IsSnapshot(snapname) {
-		snapname = fmt.Sprintf("%s/%s", name, snapname)
-	}
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
+	snapName := parsed[1].String
 
 	req := api.InstancePut{
-		Restore:  snapname,
+		Restore:  instanceName + "/" + snapName,
 		Stateful: c.flagStateful,
+		DiskOnly: c.flagDiskOnly,
 	}
 
 	// Restore the snapshot
-	op, err := d.UpdateInstance(name, req, "")
+	op, err := d.UpdateInstance(instanceName, req, "")
 	if err != nil {
 		return err
 	}
@@ -620,15 +502,17 @@ type cmdSnapshotShow struct {
 	snapshot *cmdSnapshot
 }
 
-// Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
-func (c *cmdSnapshotShow) Command() *cobra.Command {
-	cmd := &cobra.Command{}
-	cmd.Use = usage("show", i18n.G("[<remote>:]<instance> <snapshot>"))
-	cmd.Short = i18n.G("Show instance snapshot configuration")
-	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
-		`Show instance snapshot configuration`))
+var cmdSnapshotShowUsage = u.Usage{u.Instance.Remote(), u.Snapshot}
 
-	cmd.RunE = c.Run
+func (c *cmdSnapshotShow) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("show", cmdSnapshotShowUsage...)
+	cmd.Short = i18n.G("Show instance snapshot configuration")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
+		`Show instance snapshot configuration`,
+	))
+
+	cmd.RunE = c.run
 
 	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -645,29 +529,23 @@ func (c *cmdSnapshotShow) Command() *cobra.Command {
 	return cmd
 }
 
-// Run runs the actual command logic.
-func (c *cmdSnapshotShow) Run(cmd *cobra.Command, args []string) error {
-	// Quick checks.
-	exit, err := c.global.checkArgs(cmd, args, 2, 2)
-	if exit {
-		return err
-	}
-
-	// Parse remote
-	resources, err := c.global.parseServers(args[0])
+func (c *cmdSnapshotShow) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdSnapshotShowUsage, cmd, args)
 	if err != nil {
 		return err
 	}
 
-	resource := resources[0]
+	d := parsed[0].RemoteServer
+	instanceName := parsed[0].RemoteObject.String
+	snapName := parsed[1].String
 
 	// Snapshot
-	snap, _, err := resource.server.GetInstanceSnapshot(resource.name, args[1])
+	snap, _, err := d.GetInstanceSnapshot(instanceName, snapName)
 	if err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&snap)
+	data, err := yaml.Dump(&snap, yaml.WithV2Defaults())
 	if err != nil {
 		return err
 	}

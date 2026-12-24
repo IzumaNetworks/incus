@@ -1,4 +1,7 @@
 test_storage_local_volume_handling() {
+    # shellcheck disable=2153
+    [ "${INCUS_BACKEND}" = "linstor" ] && echo "==> SKIP: Linstor can't currently handle copies with snapshots" && return
+
     ensure_import_testimage
 
     # shellcheck disable=2039,3043
@@ -99,8 +102,8 @@ test_storage_local_volume_handling() {
         incus storage volume copy "${pool}/vol1" "${pool}/vol1copy"
 
         # Ensure the target snapshots are there
-        incus storage volume snapshot show "${pool}" vol1copy/snap0
-        incus storage volume snapshot show "${pool}" vol1copy/snap1
+        incus storage volume snapshot show "${pool}" vol1copy snap0
+        incus storage volume snapshot show "${pool}" vol1copy snap1
 
         # Check snapshot volume config was copied
         incus storage volume get "${pool}" vol1copy user.foo | grep -Fx "postsnap1"
@@ -112,8 +115,8 @@ test_storage_local_volume_handling() {
         incus storage volume copy "${pool}/vol1" "${pool}1/vol1"
 
         # Ensure the target snapshots are there
-        incus storage volume snapshot show "${pool}1" vol1/snap0
-        incus storage volume snapshot show "${pool}1" vol1/snap1
+        incus storage volume snapshot show "${pool}1" vol1 snap0
+        incus storage volume snapshot show "${pool}1" vol1 snap1
 
         # Check snapshot volume config was copied
         incus storage volume get "${pool}1" vol1 user.foo | grep -Fx "postsnap1"
@@ -124,8 +127,8 @@ test_storage_local_volume_handling() {
         incus storage volume copy --volume-only "${pool}/vol1" "${pool}1/vol2"
 
         # Ensure the target snapshots are not there
-        ! incus storage volume snapshot show "${pool}1" vol2/snap0 || false
-        ! incus storage volume snapshot show "${pool}1" vol2/snap1 || false
+        ! incus storage volume snapshot show "${pool}1" vol2 snap0 || false
+        ! incus storage volume snapshot show "${pool}1" vol2 snap1 || false
 
         # Check snapshot volume config was copied
         incus storage volume get "${pool}1" vol2 user.foo | grep -Fx "postsnap1"
@@ -147,6 +150,16 @@ test_storage_local_volume_handling() {
         incus storage volume show "${pool}1" vol1 --project "${project}"
         incus storage volume move "${pool}1/vol1" "${pool}1/vol1" --project "${project}" --target-project default
         incus storage volume show "${pool}1" vol1 --project default
+
+        # Refresh a block volume with snapshots into another project on another pool
+        incus storage volume create "${pool}" vol5 --type=block size=4194304
+        incus storage volume snapshot create "${pool}" vol5
+        incus storage volume copy "${pool}/vol5" "${pool}1/vol5" --target-project "${project}"
+        incus storage volume snapshot create "${pool}" vol5
+        incus storage volume copy --refresh "${pool}/vol5" "${pool}1/vol5" --target-project "${project}"
+        incus storage volume snapshot show "${pool}1" vol5 snap1 --project "${project}"
+        incus storage volume delete "${pool}1" vol5 --project "${project}"
+        incus storage volume delete "${pool}" vol5
 
         incus project delete "${project}"
         incus storage volume delete "${pool}1" vol1
@@ -174,7 +187,7 @@ test_storage_local_volume_handling() {
                     # Copy volume with snapshots
                     incus storage volume copy "${source_pool}/vol1" "${target_pool}/vol1"
                     # Ensure the target snapshot is there
-                    incus storage volume snapshot show "${target_pool}" vol1/snap0
+                    incus storage volume snapshot show "${target_pool}" vol1 snap0
                     # Copy volume only
                     incus storage volume copy --volume-only "${source_pool}/vol1" "${target_pool}/vol2"
                     # Copy snapshot to volume
@@ -209,7 +222,7 @@ test_storage_local_volume_handling() {
                     # create custom block volume with a snapshot
                     incus storage volume create "${source_pool}" vol2 --type=block size=4194304
                     incus storage volume snapshot create "${source_pool}" vol2
-                    incus storage volume snapshot show "${source_pool}" vol2/snap0 | grep -q 'content_type: block'
+                    incus storage volume snapshot show "${source_pool}" vol2 snap0 | grep -q 'content_type: block'
 
                     # restore snapshot
                     incus storage volume snapshot restore "${source_pool}" vol2 snap0
@@ -218,18 +231,18 @@ test_storage_local_volume_handling() {
                     # copy with snapshots
                     incus storage volume copy "${source_pool}/vol2" "${target_pool}/vol2"
                     incus storage volume show "${target_pool}" vol2 | grep -q 'content_type: block'
-                    incus storage volume snapshot show "${target_pool}" vol2/snap0 | grep -q 'content_type: block'
+                    incus storage volume snapshot show "${target_pool}" vol2 snap0 | grep -q 'content_type: block'
 
                     # copy without snapshots
                     incus storage volume copy "${source_pool}/vol2" "${target_pool}/vol3" --volume-only
                     incus storage volume show "${target_pool}" vol3 | grep -q 'content_type: block'
-                    ! incus storage volume snapshot show "${target_pool}" vol3/snap0 | grep -q 'content_type: block' || false
+                    ! incus storage volume snapshot show "${target_pool}" vol3 snap0 | grep -q 'content_type: block' || false
 
                     # move images
                     incus storage volume move "${source_pool}/vol2" "${target_pool}/vol4"
                     ! incus storage volume show "${source_pool}" vol2 | grep -q 'content_type: block' || false
                     incus storage volume show "${target_pool}" vol4 | grep -q 'content_type: block'
-                    incus storage volume snapshot show "${target_pool}" vol4/snap0 | grep -q 'content_type: block'
+                    incus storage volume snapshot show "${target_pool}" vol4 snap0 | grep -q 'content_type: block'
 
                     # check refreshing volumes
 

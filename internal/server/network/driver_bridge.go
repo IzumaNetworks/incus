@@ -18,31 +18,31 @@ import (
 
 	"github.com/mdlayher/netx/eui64"
 
-	incus "github.com/lxc/incus/v6/client"
-	"github.com/lxc/incus/v6/internal/server/apparmor"
-	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/cluster/request"
-	"github.com/lxc/incus/v6/internal/server/daemon"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/db/warningtype"
-	"github.com/lxc/incus/v6/internal/server/dnsmasq"
-	"github.com/lxc/incus/v6/internal/server/dnsmasq/dhcpalloc"
-	firewallDrivers "github.com/lxc/incus/v6/internal/server/firewall/drivers"
-	"github.com/lxc/incus/v6/internal/server/ip"
-	"github.com/lxc/incus/v6/internal/server/network/acl"
-	addressset "github.com/lxc/incus/v6/internal/server/network/address-set"
-	"github.com/lxc/incus/v6/internal/server/project"
-	localUtil "github.com/lxc/incus/v6/internal/server/util"
-	"github.com/lxc/incus/v6/internal/server/warnings"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/internal/version"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/subprocess"
-	"github.com/lxc/incus/v6/shared/util"
-	"github.com/lxc/incus/v6/shared/validate"
+	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/server/apparmor"
+	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/daemon"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
+	"github.com/lxc/incus/v7/internal/server/dnsmasq"
+	"github.com/lxc/incus/v7/internal/server/dnsmasq/dhcpalloc"
+	firewallDrivers "github.com/lxc/incus/v7/internal/server/firewall/drivers"
+	"github.com/lxc/incus/v7/internal/server/ip"
+	"github.com/lxc/incus/v7/internal/server/locking"
+	"github.com/lxc/incus/v7/internal/server/network/acl"
+	addressset "github.com/lxc/incus/v7/internal/server/network/address-set"
+	"github.com/lxc/incus/v7/internal/server/project"
+	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/server/warnings"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // Default MTU for bridge interface.
@@ -58,7 +58,7 @@ func (n *bridge) DBType() db.NetworkType {
 	return db.NetworkTypeBridge
 }
 
-// Config returns the network driver info.
+// Info returns the network driver info.
 func (n *bridge) Info() Info {
 	info := n.common.Info()
 	info.AddressForwards = true
@@ -179,6 +179,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//
 		// ---
 		//  type: string
+		//  scope: local
 		//  condition: BGP server
 		//  default: local address
 		//  shortdesc: Override the next-hop for advertised prefixes
@@ -188,10 +189,39 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//
 		// ---
 		//  type: string
+		//  scope: local
 		//  condition: BGP server
 		//  default: local address
 		//  shortdesc: Override the next-hop for advertised prefixes
 		"bgp.ipv6.nexthop": validate.Optional(validate.IsNetworkAddressV6),
+
+		// gendoc:generate(entity=network_bridge, group=common, key=bgp.communities)
+		//
+		// ---
+		//  type: string
+		//  scope: global
+		//  condition: BGP server
+		//  default: -
+		//  shortdesc: Comma-separated BGP communities to attach to advertised prefixes
+		"bgp.communities": validate.Optional(validate.IsListOf(validate.IsBGPCommunity)),
+
+		// gendoc:generate(entity=network_bridge, group=common, key=bgp.ipv4.instances)
+		//
+		// ---
+		//  type: bool
+		//  condition: BGP server
+		//  default: `false`
+		//  shortdesc: Whether to advertise a /32 route for the IPv4 address of each running instance
+		"bgp.ipv4.instances": validate.Optional(validate.IsBool),
+
+		// gendoc:generate(entity=network_bridge, group=common, key=bgp.ipv6.instances)
+		//
+		// ---
+		//  type: bool
+		//  condition: BGP server
+		//  default: `false`
+		//  shortdesc: Whether to advertise a /128 route for the IPv6 address of each running instance
+		"bgp.ipv6.instances": validate.Optional(validate.IsBool),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=bridge.driver)
 		//
@@ -229,6 +259,15 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//  shortdesc: Bridge MTU (default varies if tunnel in use)
 		"bridge.mtu": validate.Optional(validate.IsNetworkMTU),
 
+		// gendoc:generate(entity=network_bridge, group=common, key=bridge.multicast_snooping)
+		//
+		// ---
+		//  type: bool
+		//  condition: native bridge
+		//  default: `true`
+		//  shortdesc: Whether to enable multicast snooping on the bridge
+		"bridge.multicast_snooping": validate.Optional(validate.IsBool),
+
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv4.address)
 		//
 		// ---
@@ -241,7 +280,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 				return nil
 			}
 
-			return validate.IsNetworkAddressCIDRV4(value)
+			return validate.IsNetworkAddressCIDRV4(value, false)
 		}),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv4.firewall)
@@ -268,7 +307,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//  type: string
 		//  condition: IPv4 address
 		//  default: `before`
-		//  shortdesc: Whether to add the required NAT rules before or after any pre-existing rules
+		//  shortdesc: Whether to add the required NAT rules before or after any pre-existing rules (no effect with the `nftables` firewall driver)
 		"ipv4.nat.order": validate.Optional(validate.IsOneOf("before", "after")),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv4.nat.address)
@@ -295,8 +334,14 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//  type: string
 		//  condition: IPv4 DHCP
 		//  default: IPv4 address
-		//  shortdesc: Address of the gateway for the subnet
-		"ipv4.dhcp.gateway": validate.Optional(validate.IsNetworkAddressV4),
+		//  shortdesc: Address of the gateway for the subnet (use `none` to turn off gateway announcement)
+		"ipv4.dhcp.gateway": validate.Optional(func(value string) error {
+			if value == "none" {
+				return nil
+			}
+
+			return validate.IsNetworkAddressV4(value)
+		}),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv4.dhcp.expiry)
 		//
@@ -364,7 +409,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 				return nil
 			}
 
-			return validate.Or(validate.IsNetworkAddressCIDRV6, validate.IsNetworkV6)(value)
+			return validate.Or(func(value string) error { return validate.IsNetworkAddressCIDRV6(value, false) }, validate.IsNetworkV6)(value)
 		}),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv6.firewall)
@@ -391,7 +436,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//  type: string
 		//  condition: IPv6 address
 		//  default: `before`
-		//  shortdesc: Whether to add the required NAT rules before or after any pre-existing rules
+		//  shortdesc: Whether to add the required NAT rules before or after any pre-existing rules (no effect with the `nftables` firewall driver)
 		"ipv6.nat.order": validate.Optional(validate.IsOneOf("before", "after")),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv6.nat.address)
@@ -439,6 +484,15 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		//  shortdesc: Comma-separated list of IPv6 ranges to use for DHCP (FIRST-LAST format)
 		"ipv6.dhcp.ranges": validate.Optional(validate.IsListOf(validate.IsNetworkRangeV6)),
 
+		// gendoc:generate(entity=network_bridge, group=common, key=ipv6.ra)
+		//
+		// ---
+		//  type: bool
+		//  condition: IPv6 address
+		//  default: `true`
+		//  shortdesc: Whether to send IPv6 router advertisements
+		"ipv6.ra": validate.Optional(validate.IsBool),
+
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv6.routes)
 		//
 		// ---
@@ -476,13 +530,22 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		"dns.nameservers": validate.Optional(validate.IsListOf(validate.IsNetworkAddress)),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=dns.domain)
-		//
+		// Set to `none` to not advertise a domain and resolve instance names without one.
 		// ---
 		//  type: string
 		//  condition: -
 		//  default: `incus`
 		//  shortdesc: Domain to advertise to DHCP clients and use for DNS resolution
 		"dns.domain": validate.IsAny,
+
+		// gendoc:generate(entity=network_bridge, group=common, key=dns.include_hosts)
+		//
+		// ---
+		//  type: bool
+		//  condition: -
+		//  default: `true`
+		//  shortdesc: Whether to serve records from the host's `/etc/hosts` file
+		"dns.include_hosts": validate.Optional(validate.IsBool),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=dns.mode)
 		//
@@ -494,7 +557,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		"dns.mode": validate.Optional(validate.IsOneOf("dynamic", "managed", "none")),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=dns.search)
-		//
+		// Set to `none` to not advertise a search list.
 		// ---
 		//  type: string
 		//  condition: -
@@ -685,6 +748,14 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 	// defaultdesc: -
 	// shortdesc: Peer address (IPv4 or IPv6) for use by `ovn` downstream networks
 
+	// gendoc:generate(entity=network_bridge, group=bgp, key=bgp.peers.NAME.interface)
+	//
+	// ---
+	// type: string
+	// condition: BGP server
+	// defaultdesc: -
+	// shortdesc: Interface name for BGP unnumbered peering (alternative to the peer address)
+
 	// gendoc:generate(entity=network_bridge, group=bgp, key=bgp.peers.NAME.asn)
 	//
 	// ---
@@ -749,12 +820,12 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 			}
 
 			ipv6 := config["ipv6.address"]
-			if ipv6 != "" && ipv6 != "none" && mtu < 1280 {
+			if !util.IsNoneOrEmpty(ipv6) && mtu < 1280 {
 				return errors.New("The minimum MTU for an IPv6 network is 1280")
 			}
 
 			ipv4 := config["ipv4.address"]
-			if ipv4 != "" && ipv4 != "none" && mtu < 68 {
+			if !util.IsNoneOrEmpty(ipv4) && mtu < 68 {
 				return errors.New("The minimum MTU for an IPv4 network is 68")
 			}
 		}
@@ -838,9 +909,23 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 
 	// Check Security ACLs are supported and exist.
 	if config["security.acls"] != "" {
-		err = acl.Exists(n.state, n.Project(), util.SplitNTrimSpace(config["security.acls"], ",", -1, true)...)
+		aclNames := util.SplitNTrimSpace(config["security.acls"], ",", -1, true)
+
+		err = acl.Exists(n.state, n.Project(), aclNames...)
 		if err != nil {
 			return err
+		}
+
+		err = acl.ValidateFirewallACLs(n.state, n.Project(), aclNames...)
+		if err != nil {
+			return err
+		}
+
+		for _, direction := range []string{"ingress", "egress"} {
+			err = acl.ValidateFirewallAction(config[fmt.Sprintf("security.acls.default.%s.action", direction)])
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -876,7 +961,7 @@ func (n *bridge) Delete(clientType request.ClientType) error {
 
 	// Clean up extended external interfaces.
 	if n.config["bridge.external_interfaces"] != "" {
-		for _, entry := range strings.Split(n.config["bridge.external_interfaces"], ",") {
+		for entry := range strings.SplitSeq(n.config["bridge.external_interfaces"], ",") {
 			entry = strings.TrimSpace(entry)
 			entryParts := strings.Split(entry, "/")
 
@@ -899,7 +984,7 @@ func (n *bridge) Delete(clientType request.ClientType) error {
 		return err
 	}
 
-	return n.common.delete(clientType)
+	return n.delete(clientType)
 }
 
 // Rename renames a network.
@@ -919,7 +1004,7 @@ func (n *bridge) Rename(newName string) error {
 	}
 
 	// Rename common steps.
-	err := n.common.rename(newName)
+	err := n.rename(newName)
 	if err != nil {
 		return err
 	}
@@ -962,6 +1047,14 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 		return nil
 	}
 
+	// Concurrent setups would race on stopping and starting dnsmasq.
+	unlock, err := locking.Lock(context.TODO(), fmt.Sprintf("network.bridge.%s", n.name))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	n.logger.Debug("Setting up network")
 
 	reverter := revert.New()
@@ -974,8 +1067,6 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			return err
 		}
 	}
-
-	var err error
 
 	// Build up the bridge interface's settings.
 	bridge := ip.Bridge{
@@ -1037,7 +1128,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			return fmt.Errorf("Failed generating stable random bridge MAC: %w", err)
 		}
 
-		randomHwaddr := randomHwaddr(r)
+		randomHwaddr := n.randomHwaddr(r)
 		bridge.Address, err = net.ParseMAC(randomHwaddr)
 		if err != nil {
 			return fmt.Errorf("Failed parsing MAC address %q: %w", randomHwaddr, err)
@@ -1160,12 +1251,22 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 		}
 	}
 
-	// Enable VLAN filtering for Linux bridges.
+	// Settings for regular Linux bridges.
 	if n.config["bridge.driver"] != "openvswitch" {
-		// Enable filtering.
+		// Enable VLAN filtering for Linux bridges.
 		err = BridgeVLANFilterSetStatus(n.name, "1")
 		if err != nil {
 			n.logger.Warn(fmt.Sprintf("Failed enabling VLAN filtering: %v", err))
+		}
+
+		// Apply multicast snooping setting.
+		err = BridgeMulticastSnoopingSetStatus(n.name, util.IsTrueOrEmpty(n.config["bridge.multicast_snooping"]))
+		if err != nil {
+			if n.config["bridge.multicast_snooping"] != "" {
+				return err
+			}
+
+			n.logger.Warn(fmt.Sprintf("Failed setting multicast snooping: %v", err))
 		}
 	}
 
@@ -1177,7 +1278,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 	// Add any listed existing external interface.
 	if n.config["bridge.external_interfaces"] != "" {
-		for _, entry := range strings.Split(n.config["bridge.external_interfaces"], ",") {
+		for entry := range strings.SplitSeq(n.config["bridge.external_interfaces"], ",") {
 			entry = strings.TrimSpace(entry)
 
 			// Test for extended configuration of external interface.
@@ -1219,8 +1320,24 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 					return fmt.Errorf("Failed to get link info for external interface %q", entry)
 				}
 
-				if linkInfo.Kind != "vlan" || linkInfo.Parent != ifParent || linkInfo.VlanID != vlanID || (linkInfo.Master != "" && linkInfo.Master != n.name) {
-					return fmt.Errorf("External interface %q already in use", entry)
+				if n.config["bridge.driver"] != "openvswitch" {
+					if linkInfo.Kind != "vlan" || linkInfo.Parent != ifParent || linkInfo.VlanID != vlanID || (linkInfo.Master != "" && linkInfo.Master != n.name) {
+						return fmt.Errorf("External interface %q already in use", entry)
+					}
+				} else {
+					vswitch, err := n.state.OVS()
+					if err != nil {
+						return err
+					}
+
+					ports, err := vswitch.GetBridgePorts(context.TODO(), n.name)
+					if err != nil {
+						return err
+					}
+
+					if linkInfo.Kind != "vlan" || linkInfo.Parent != ifParent || linkInfo.VlanID != vlanID || (linkInfo.Master != "" && !slices.Contains(ports, entry)) {
+						return fmt.Errorf("External interface %q already in use", entry)
+					}
 				}
 			}
 
@@ -1228,8 +1345,8 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			addrs, err := iface.Addrs()
 			if err == nil {
 				for _, addr := range addrs {
-					ip, _, err := net.ParseCIDR(addr.String())
-					if ip != nil && err == nil && ip.IsGlobalUnicast() {
+					ipAddress, _, err := net.ParseCIDR(addr.String())
+					if ipAddress != nil && err == nil && ipAddress.IsGlobalUnicast() {
 						unused = false
 						break
 					}
@@ -1347,30 +1464,10 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 		fmt.Sprintf("--interface=%s", n.name),
 	}
 
-	dnsmasqVersion, err := dnsmasq.GetVersion()
-	if err != nil {
-		return err
-	}
-
-	// --dhcp-rapid-commit option is only supported on >2.79.
-	minVer, _ := version.NewDottedVersion("2.79")
-	if dnsmasqVersion.Compare(minVer) > 0 {
-		dnsmasqCmd = append(dnsmasqCmd, "--dhcp-rapid-commit")
-	}
-
-	// --no-negcache option is only supported on >2.47.
-	minVer, _ = version.NewDottedVersion("2.47")
-	if dnsmasqVersion.Compare(minVer) > 0 {
-		dnsmasqCmd = append(dnsmasqCmd, "--no-negcache")
-	}
+	dnsmasqCmd = append(dnsmasqCmd, "--dhcp-rapid-commit", "--no-negcache")
 
 	if !daemon.Debug {
-		// --quiet options are only supported on >2.67.
-		minVer, _ := version.NewDottedVersion("2.67")
-
-		if dnsmasqVersion.Compare(minVer) > 0 {
-			dnsmasqCmd = append(dnsmasqCmd, []string{"--quiet-dhcp", "--quiet-dhcp6", "--quiet-ra"}...)
-		}
+		dnsmasqCmd = append(dnsmasqCmd, "--quiet-dhcp", "--quiet-dhcp6", "--quiet-ra")
 	}
 
 	var dnsIPv4 []string
@@ -1398,7 +1495,11 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 				dnsmasqCmd = append(dnsmasqCmd, []string{"--dhcp-no-override", "--dhcp-authoritative", fmt.Sprintf("--dhcp-leasefile=%s", internalUtil.VarPath("networks", n.name, "dnsmasq.leases")), fmt.Sprintf("--dhcp-hostsfile=%s", internalUtil.VarPath("networks", n.name, "dnsmasq.hosts"))}...)
 			}
 
-			if n.config["ipv4.dhcp.gateway"] != "" {
+			switch n.config["ipv4.dhcp.gateway"] {
+			case "":
+			case "none":
+				dnsmasqCmd = append(dnsmasqCmd, "--dhcp-option=3")
+			default:
 				dnsmasqCmd = append(dnsmasqCmd, fmt.Sprintf("--dhcp-option-force=3,%s", n.config["ipv4.dhcp.gateway"]))
 			}
 
@@ -1415,7 +1516,10 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			}
 
 			dnsSearch := n.config["dns.search"]
-			if dnsSearch != "" {
+			if dnsSearch == "none" {
+				// An empty value stops dnsmasq from sending the option.
+				dnsmasqCmd = append(dnsmasqCmd, "--dhcp-option-force=119")
+			} else if dnsSearch != "" {
 				dnsmasqCmd = append(dnsmasqCmd, fmt.Sprintf("--dhcp-option-force=119,%s", strings.Trim(dnsSearch, " ")))
 			}
 
@@ -1429,7 +1533,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			}
 
 			if n.config["ipv4.dhcp.ranges"] != "" {
-				for _, dhcpRange := range strings.Split(n.config["ipv4.dhcp.ranges"], ",") {
+				for dhcpRange := range strings.SplitSeq(n.config["ipv4.dhcp.ranges"], ",") {
 					dhcpRange = strings.TrimSpace(dhcpRange)
 					dnsmasqCmd = append(dnsmasqCmd, []string{"--dhcp-range", fmt.Sprintf("%s,%s", strings.ReplaceAll(dhcpRange, "-", ","), expiry)}...)
 				}
@@ -1473,7 +1577,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 		// Add additional routes.
 		if n.config["ipv4.routes"] != "" {
-			for _, route := range strings.Split(n.config["ipv4.routes"], ",") {
+			for route := range strings.SplitSeq(n.config["ipv4.routes"], ",") {
 				route, err := ip.ParseIPNet(strings.TrimSpace(route))
 				if err != nil {
 					return err
@@ -1559,20 +1663,24 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			n.logger.Warn("IPv6 networks with a prefix larger than 64 aren't properly supported by dnsmasq")
 
 			err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpsertWarningLocalNode(ctx, n.project, dbCluster.TypeNetwork, int(n.id), warningtype.LargerIPv6PrefixThanSupported, "")
+				return tx.UpsertWarning(ctx, n.state.ServerName, n.project, dbCluster.TypeNetwork, int(n.id), warningtype.LargerIPv6PrefixThanSupported, "")
 			})
 			if err != nil {
 				n.logger.Warn("Failed to create warning", logger.Ctx{"err": err})
 			}
 		} else {
-			err = warnings.ResolveWarningsByLocalNodeAndProjectAndTypeAndEntity(n.state.DB.Cluster, n.project, warningtype.LargerIPv6PrefixThanSupported, dbCluster.TypeNetwork, int(n.id))
+			err = warnings.ResolveWarningsByNodeAndProjectAndTypeAndEntity(n.state.DB.Cluster, n.state.ServerName, n.project, warningtype.LargerIPv6PrefixThanSupported, dbCluster.TypeNetwork, int(n.id))
 			if err != nil {
 				n.logger.Warn("Failed to resolve warning", logger.Ctx{"err": err})
 			}
 		}
 
 		// Update the dnsmasq config.
-		dnsmasqCmd = append(dnsmasqCmd, []string{fmt.Sprintf("--listen-address=%s", ipAddress.String()), "--enable-ra"}...)
+		dnsmasqCmd = append(dnsmasqCmd, fmt.Sprintf("--listen-address=%s", ipAddress.String()))
+		if util.IsTrueOrEmpty(n.config["ipv6.ra"]) {
+			dnsmasqCmd = append(dnsmasqCmd, "--enable-ra")
+		}
+
 		if n.DHCPv6Subnet() != nil {
 			if n.hasIPv6Firewall() {
 				fwOpts.FeaturesV6.ICMPDHCPDNSAccess = true
@@ -1590,17 +1698,17 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 			if util.IsTrue(n.config["ipv6.dhcp.stateful"]) {
 				if n.config["ipv6.dhcp.ranges"] != "" {
-					for _, dhcpRange := range strings.Split(n.config["ipv6.dhcp.ranges"], ",") {
+					for dhcpRange := range strings.SplitSeq(n.config["ipv6.dhcp.ranges"], ",") {
 						dhcpRange = strings.TrimSpace(dhcpRange)
 						dnsmasqCmd = append(dnsmasqCmd, []string{"--dhcp-range", fmt.Sprintf("%s,%d,%s", strings.ReplaceAll(dhcpRange, "-", ","), subnetSize, expiry)}...)
 					}
 				} else {
 					dnsmasqCmd = append(dnsmasqCmd, []string{"--dhcp-range", fmt.Sprintf("%s,%s,%d,%s", dhcpalloc.GetIP(subnet, 2), dhcpalloc.GetIP(subnet, -1), subnetSize, expiry)}...)
 				}
-			} else {
+			} else if util.IsTrueOrEmpty(n.config["ipv6.ra"]) {
 				dnsmasqCmd = append(dnsmasqCmd, []string{"--dhcp-range", fmt.Sprintf("::,constructor:%s,ra-stateless,ra-names", n.name)}...)
 			}
-		} else {
+		} else if util.IsTrueOrEmpty(n.config["ipv6.ra"]) {
 			dnsmasqCmd = append(dnsmasqCmd, []string{"--dhcp-range", fmt.Sprintf("::,constructor:%s,ra-only", n.name)}...)
 		}
 
@@ -1612,6 +1720,20 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			}
 		} else {
 			dnsmasqCmd = append(dnsmasqCmd, fmt.Sprintf("--dhcp-option-force=option6:dns-server,[%s]", ipAddress.String()))
+		}
+
+		dnsSearch := n.config["dns.search"]
+		if dnsSearch == "none" {
+			// An empty value stops dnsmasq from sending the option.
+			dnsmasqCmd = append(dnsmasqCmd, "--dhcp-option-force=option6:domain-search")
+		} else if dnsSearch != "" {
+			dnsmasqCmd = append(dnsmasqCmd, fmt.Sprintf("--dhcp-option-force=option6:domain-search,%s", strings.ReplaceAll(dnsSearch, " ", "")))
+		}
+
+		// Disable receiving router advertisements from guests.
+		err = localUtil.SysctlSet(fmt.Sprintf("net/ipv6/conf/%s/accept_ra", n.name), "0")
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 
 		// Allow forwarding.
@@ -1691,7 +1813,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 		// Add additional routes.
 		if n.config["ipv6.routes"] != "" {
-			for _, route := range strings.Split(n.config["ipv6.routes"], ",") {
+			for route := range strings.SplitSeq(n.config["ipv6.routes"], ",") {
 				route, err := ip.ParseIPNet(route)
 				if err != nil {
 					return err
@@ -1717,7 +1839,6 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 	// Configure tunnels.
 	for _, tunnel := range tunnels {
-
 		getConfig := func(key string) string {
 			return n.config[fmt.Sprintf("tunnel.%s.%s", tunnel, key)]
 		}
@@ -1742,8 +1863,10 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 			err := gretap.Add()
 			if err != nil {
-				return err
+				return fmt.Errorf("Failed creating tunnel interface %q: %w", tunName, err)
 			}
+
+			reverter.Add(func() { _ = gretap.Delete() })
 		} else if tunProtocol == "vxlan" {
 			tunGroup := net.ParseIP(getConfig("group"))
 			tunInterface := getConfig("interface")
@@ -1807,26 +1930,28 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 			err := vxlan.Add()
 			if err != nil {
-				return err
+				return fmt.Errorf("Failed creating tunnel interface %q: %w", tunName, err)
 			}
+
+			reverter.Add(func() { _ = vxlan.Delete() })
 		}
 
 		// Bridge it and bring up.
 		err = AttachInterface(n.state, n.name, tunName)
 		if err != nil {
-			return err
+			return fmt.Errorf("Failed attaching tunnel interface %q: %w", tunName, err)
 		}
 
 		tunLink := &ip.Link{Name: tunName}
 		err = tunLink.SetMTU(bridge.MTU)
 		if err != nil {
-			return err
+			return fmt.Errorf("Failed setting MTU %d on tunnel interface %q: %w", bridge.MTU, tunName, err)
 		}
 
 		// Bring up tunnel interface.
 		err = tunLink.SetUp()
 		if err != nil {
-			return err
+			return fmt.Errorf("Failed bringing up tunnel interface %q: %w", tunName, err)
 		}
 
 		// Bring up network interface.
@@ -1856,10 +1981,20 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			dnsDomain = "incus"
 		}
 
-		if n.config["dns.mode"] != "none" {
+		if n.config["dns.mode"] != "none" && dnsDomain != "none" {
 			dnsmasqCmd = append(dnsmasqCmd, "-s", dnsDomain)
 			dnsmasqCmd = append(dnsmasqCmd, "--interface-name", fmt.Sprintf("_gateway.%s,%s", dnsDomain, n.name))
 			dnsmasqCmd = append(dnsmasqCmd, "-S", fmt.Sprintf("/%s/", dnsDomain))
+		}
+
+		// Only use the generated names in managed mode, ignoring those supplied by DHCP clients.
+		if n.config["dns.mode"] == "" || n.config["dns.mode"] == "managed" {
+			dnsmasqCmd = append(dnsmasqCmd, "--dhcp-ignore-names")
+		}
+
+		// Don't serve the host's /etc/hosts entries.
+		if util.IsFalse(n.config["dns.include_hosts"]) {
+			dnsmasqCmd = append(dnsmasqCmd, "--no-hosts")
 		}
 
 		// Create a config file to contain additional config (and to prevent dnsmasq from reading /etc/dnsmasq.conf)
@@ -1910,7 +2045,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 		if n.config["raw.dnsmasq"] == "" {
 			p.SetApparmor(apparmor.DnsmasqProfileName(n))
 
-			err = warnings.ResolveWarningsByLocalNodeAndProjectAndTypeAndEntity(n.state.DB.Cluster, n.project, warningtype.AppArmorDisabledDueToRawDnsmasq, dbCluster.TypeNetwork, int(n.id))
+			err = warnings.ResolveWarningsByNodeAndProjectAndTypeAndEntity(n.state.DB.Cluster, n.state.ServerName, n.project, warningtype.AppArmorDisabledDueToRawDnsmasq, dbCluster.TypeNetwork, int(n.id))
 			if err != nil {
 				n.logger.Warn("Failed to resolve warning", logger.Ctx{"err": err})
 			}
@@ -1918,7 +2053,7 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			n.logger.Warn("Skipping AppArmor for dnsmasq due to raw.dnsmasq being set", logger.Ctx{"name": n.name})
 
 			err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpsertWarningLocalNode(ctx, n.project, dbCluster.TypeNetwork, int(n.id), warningtype.AppArmorDisabledDueToRawDnsmasq, "")
+				return tx.UpsertWarning(ctx, n.state.ServerName, n.project, dbCluster.TypeNetwork, int(n.id), warningtype.AppArmorDisabledDueToRawDnsmasq, "")
 			})
 			if err != nil {
 				n.logger.Warn("Failed to create warning", logger.Ctx{"err": err})
@@ -2111,7 +2246,7 @@ func (n *bridge) Update(newNetwork api.NetworkPut, targetNode string, clientType
 		return fmt.Errorf("Failed generating auto config: %w", err)
 	}
 
-	dbUpdateNeeded, changedKeys, oldNetwork, err := n.common.configChanged(newNetwork)
+	dbUpdateNeeded, changedKeys, oldNetwork, err := n.configChanged(newNetwork)
 	if err != nil {
 		return err
 	}
@@ -2124,7 +2259,7 @@ func (n *bridge) Update(newNetwork api.NetworkPut, targetNode string, clientType
 	// pending, then don't apply the new settings to the node, just to the database record (ready for the
 	// actual global create request to be initiated).
 	if n.Status() == api.NetworkStatusPending || n.LocalStatus() == api.NetworkStatusPending {
-		return n.common.update(newNetwork, targetNode, clientType)
+		return n.update(newNetwork, targetNode, clientType, cluster.NotifyAll)
 	}
 
 	reverter := revert.New()
@@ -2135,7 +2270,7 @@ func (n *bridge) Update(newNetwork api.NetworkPut, targetNode string, clientType
 		// Define a function which reverts everything.
 		reverter.Add(func() {
 			// Reset changes to all nodes and database.
-			_ = n.common.update(oldNetwork, targetNode, clientType)
+			_ = n.update(oldNetwork, targetNode, clientType, cluster.NotifyAll)
 
 			// Reset any change that was made to local bridge.
 			_ = n.setup(newNetwork.Config)
@@ -2152,12 +2287,12 @@ func (n *bridge) Update(newNetwork api.NetworkPut, targetNode string, clientType
 		// Detach any external interfaces should no longer be attached.
 		if slices.Contains(changedKeys, "bridge.external_interfaces") && n.isRunning() {
 			devices := []string{}
-			for _, dev := range strings.Split(newNetwork.Config["bridge.external_interfaces"], ",") {
+			for dev := range strings.SplitSeq(newNetwork.Config["bridge.external_interfaces"], ",") {
 				dev = strings.TrimSpace(dev)
 				devices = append(devices, dev)
 			}
 
-			for _, dev := range strings.Split(oldNetwork.Config["bridge.external_interfaces"], ",") {
+			for dev := range strings.SplitSeq(oldNetwork.Config["bridge.external_interfaces"], ",") {
 				dev = strings.TrimSpace(dev)
 				if dev == "" {
 					continue
@@ -2192,7 +2327,7 @@ func (n *bridge) Update(newNetwork api.NetworkPut, targetNode string, clientType
 	}
 
 	// Apply changes to all nodes and database.
-	err = n.common.update(newNetwork, targetNode, clientType)
+	err = n.update(newNetwork, targetNode, clientType, cluster.NotifyAll)
 	if err != nil {
 		return err
 	}
@@ -2206,6 +2341,16 @@ func (n *bridge) Update(newNetwork api.NetworkPut, targetNode string, clientType
 	}
 
 	reverter.Success()
+
+	// Notify dependent networks (those using this network as their uplink) of the changes.
+	// Do this after the network has been successfully updated so that a failure to notify a dependent network
+	// doesn't prevent the network itself from being updated.
+	if clientType == request.ClientTypeNormal && len(changedKeys) > 0 {
+		n.notifyDependentNetworks(changedKeys)
+	}
+
+	// Notify the DNS peers of the zone change.
+	DNSNotifyZones(n.state, n.config)
 
 	return nil
 }
@@ -2470,10 +2615,6 @@ func (n *bridge) bridgedNICExternalRoutes(bridgeProjectNetworks map[string][]*ap
 			// Get the instance's effective network project name.
 			instNetworkProject := project.NetworkProjectFromRecord(&p)
 
-			if instNetworkProject != api.ProjectDefaultName {
-				return nil // Managed bridge networks can only exist in default project.
-			}
-
 			devices := db.ExpandInstanceDevices(inst.Devices, inst.Profiles)
 
 			// Iterate through each of the instance's devices, looking for bridged NICs that are linked to
@@ -2483,8 +2624,19 @@ func (n *bridge) bridgedNICExternalRoutes(bridgeProjectNetworks map[string][]*ap
 					continue
 				}
 
+				// Get the effective network project of the NIC (accounts for shared networks).
+				devNetworkProject := instNetworkProject
+				if devConfig["network"] != "" {
+					devNetworkProject = project.NetworkProjectForNameFromRecord(&p, devConfig["network"])
+				}
+
+				// Managed bridge networks can only exist in the default project.
+				if devNetworkProject != api.ProjectDefaultName {
+					continue
+				}
+
 				// Check whether the NIC device references one of the networks supplied.
-				if !NICUsesNetwork(devConfig, bridgeProjectNetworks[instNetworkProject]...) {
+				if !NICUsesNetwork(devConfig, bridgeProjectNetworks[devNetworkProject]...) {
 					continue
 				}
 
@@ -2500,7 +2652,7 @@ func (n *bridge) bridgedNICExternalRoutes(bridgeProjectNetworks map[string][]*ap
 
 						externalRoutes = append(externalRoutes, externalSubnetUsage{
 							subnet:          *ipNet,
-							networkProject:  instNetworkProject,
+							networkProject:  devNetworkProject,
 							networkName:     devConfig["network"],
 							instanceProject: inst.Project,
 							instanceName:    inst.Name,
@@ -2792,7 +2944,8 @@ func (n *bridge) ForwardCreate(forward api.NetworkForwardsPost, clientType reque
 	}
 
 	// Check if hairpin mode needs to be enabled on active NIC bridge ports.
-	if n.config["bridge.driver"] != "openvswitch" {
+	// IncusOS doesn't load br_netfilter as it breaks routed proxy traffic, so skip the hairpin handling there.
+	if n.config["bridge.driver"] != "openvswitch" && n.state.OS.IncusOS == nil {
 		brNetfilterEnabled := false
 		for _, ipVersion := range []uint{4, 6} {
 			if BridgeNetfilterEnabled(ipVersion) == nil {
@@ -2836,8 +2989,8 @@ func (n *bridge) ForwardCreate(forward api.NetworkForwardsPost, clientType reque
 
 				err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 					return tx.InstanceList(ctx, func(inst db.InstanceArgs, p api.Project) error {
-						// Get the instance's effective network project name.
-						instNetworkProject := project.NetworkProjectFromRecord(&p)
+						// Get the effective network project name for this network name.
+						instNetworkProject := project.NetworkProjectForNameFromRecord(&p, n.Name())
 
 						if instNetworkProject != api.ProjectDefaultName {
 							return nil // Managed bridge networks can only exist in default project.
@@ -3192,7 +3345,8 @@ func (n *bridge) forwardSetupFirewall() error {
 		fwForwards = append(fwForwards, n.forwardConvertToFirewallForwards(listenAddressNet.IP, net.ParseIP(forward.Config["target_address"]), portMaps)...)
 	}
 
-	if len(forwards) > 0 {
+	// IncusOS doesn't load br_netfilter as it breaks routed proxy traffic, so skip the warning there.
+	if len(forwards) > 0 && n.state.OS.IncusOS == nil {
 		// Check if br_netfilter is enabled to, and warn if not.
 		brNetfilterWarning := false
 		for ipVersion := range ipVersions {
@@ -3202,7 +3356,7 @@ func (n *bridge) forwardSetupFirewall() error {
 				msg := fmt.Sprintf("IPv%d bridge netfilter not enabled. Instances using the bridge will not be able to connect to the forward listen IPs", ipVersion)
 				n.logger.Warn(msg, logger.Ctx{"err": err})
 				err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-					return tx.UpsertWarningLocalNode(ctx, n.project, dbCluster.TypeNetwork, int(n.id), warningtype.ProxyBridgeNetfilterNotEnabled, fmt.Sprintf("%s: %v", msg, err))
+					return tx.UpsertWarning(ctx, n.state.ServerName, n.project, dbCluster.TypeNetwork, int(n.id), warningtype.ProxyBridgeNetfilterNotEnabled, fmt.Sprintf("%s: %v", msg, err))
 				})
 				if err != nil {
 					n.logger.Warn("Failed to create warning", logger.Ctx{"err": err})
@@ -3211,7 +3365,7 @@ func (n *bridge) forwardSetupFirewall() error {
 		}
 
 		if !brNetfilterWarning {
-			err = warnings.ResolveWarningsByLocalNodeAndProjectAndTypeAndEntity(n.state.DB.Cluster, n.project, warningtype.ProxyBridgeNetfilterNotEnabled, dbCluster.TypeNetwork, int(n.id))
+			err = warnings.ResolveWarningsByNodeAndProjectAndTypeAndEntity(n.state.DB.Cluster, n.state.ServerName, n.project, warningtype.ProxyBridgeNetfilterNotEnabled, dbCluster.TypeNetwork, int(n.id))
 			if err != nil {
 				n.logger.Warn("Failed to resolve warning", logger.Ctx{"err": err})
 			}
@@ -3239,11 +3393,11 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 		if projectName == n.project {
 			// Add our own gateway IPs.
 			for _, addr := range []string{n.config["ipv4.address"], n.config["ipv6.address"]} {
-				ip, _, _ := net.ParseCIDR(addr)
-				if ip != nil {
+				ipAddress, _, _ := net.ParseCIDR(addr)
+				if ipAddress != nil {
 					leases = append(leases, api.NetworkLease{
 						Hostname: fmt.Sprintf("%s.gw", n.Name()),
-						Address:  ip.String(),
+						Address:  ipAddress.String(),
 						Type:     "gateway",
 					})
 				}
@@ -3296,7 +3450,7 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 			}
 
 			// Add the lease.
-			nicIP4 := net.ParseIP(nicConfig["ipv4.address"])
+			nicIP4 := net.ParseIP(nicAddressIP(nicConfig["ipv4.address"]))
 			if nicIP4 != nil {
 				leases = append(leases, api.NetworkLease{
 					Hostname: inst.Name,
@@ -3307,7 +3461,7 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 				})
 			}
 
-			nicIP6 := net.ParseIP(nicConfig["ipv6.address"])
+			nicIP6 := net.ParseIP(nicAddressIP(nicConfig["ipv6.address"]))
 			if nicIP6 != nil {
 				leases = append(leases, api.NetworkLease{
 					Hostname: inst.Name,
@@ -3351,14 +3505,15 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 		return nil, err
 	}
 
-	for _, lease := range strings.Split(string(content), "\n") {
+	for lease := range strings.SplitSeq(string(content), "\n") {
 		fields := strings.Fields(lease)
 		if len(fields) >= 5 {
 			// Parse the MAC.
 			mac := GetMACSlice(fields[1])
 			macStr := strings.Join(mac, ":")
 
-			if len(macStr) < 17 && fields[4] != "" {
+			// A short hardware address may be a DHCPv6 IAID, the MAC then ends the DUID.
+			if len(macStr) < 17 && len(fields[4]) >= 17 {
 				macStr = fields[4][len(fields[4])-17:]
 			}
 
@@ -3399,9 +3554,9 @@ func (n *bridge) Leases(projectName string, clientType request.ClientType) ([]ap
 		}
 	}
 
-	// Collect leases from other servers.
+	// Collect leases from the online members.
 	if clientType == request.ClientTypeNormal {
-		notifier, err := cluster.NewNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), cluster.NotifyAll)
+		notifier, err := cluster.NewNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), cluster.NotifyAlive)
 		if err != nil {
 			return nil, err
 		}
@@ -3442,7 +3597,7 @@ func (n *bridge) UsesDNSMasq() bool {
 	}
 
 	// Start dnsmassq if IPv6 is used (needed for SLAAC or DHCPv6).
-	if !util.IsNoneOrEmpty(n.config["ipv6.address"]) {
+	if !util.IsNoneOrEmpty(n.config["ipv6.address"]) && (util.IsTrueOrEmpty(n.config["ipv6.dhcp"]) || util.IsTrueOrEmpty(n.config["ipv6.routing"])) {
 		ipAddress, _, err := net.ParseCIDR(n.config["ipv6.address"])
 		if err != nil {
 			return true
@@ -3471,7 +3626,7 @@ func (n *bridge) deleteChildren() error {
 
 	var externalInterfaces []string
 	if n.config["bridge.external_interfaces"] != "" {
-		for _, entry := range strings.Split(n.config["bridge.external_interfaces"], ",") {
+		for entry := range strings.SplitSeq(n.config["bridge.external_interfaces"], ",") {
 			entry = strings.Split(strings.TrimSpace(entry), "/")[0]
 			externalInterfaces = append(externalInterfaces, entry)
 		}
@@ -3490,7 +3645,13 @@ func (n *bridge) deleteChildren() error {
 			continue
 		}
 
-		if l.Master != n.name || slices.Contains(externalInterfaces, iface.Name) || !slices.Contains(kinds, l.Kind) {
+		if slices.Contains(externalInterfaces, iface.Name) || !slices.Contains(kinds, l.Kind) {
+			continue
+		}
+
+		// Also remove detached devices left behind by a failed start.
+		orphan := l.Master == "" && strings.HasPrefix(iface.Name, n.name+"-")
+		if l.Master != n.name && !orphan {
 			continue
 		}
 

@@ -11,24 +11,24 @@ import (
 	"path/filepath"
 	"time"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/lxc/incus/v6/internal/instancewriter"
-	"github.com/lxc/incus/v6/internal/server/apparmor"
-	"github.com/lxc/incus/v6/internal/server/db"
-	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
-	"github.com/lxc/incus/v6/internal/server/lifecycle"
-	"github.com/lxc/incus/v6/internal/server/operations"
-	"github.com/lxc/incus/v6/internal/server/state"
-	storagePools "github.com/lxc/incus/v6/internal/server/storage"
-	internalUtil "github.com/lxc/incus/v6/internal/util"
-	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/ioprogress"
-	"github.com/lxc/incus/v6/shared/logger"
-	"github.com/lxc/incus/v6/shared/osarch"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/instancewriter"
+	"github.com/lxc/incus/v7/internal/server/apparmor"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/ioprogress"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // A k7d instance is whole in its Incus volume: the root disk (root.img) plus the boot files
@@ -75,7 +75,7 @@ func (d *k7d) Snapshot(name string, expiry time.Time, stateful bool) error {
 }
 
 // Restore restores the instance's disk, boot files and configuration from a snapshot.
-func (d *k7d) Restore(source instance.Instance, stateful bool) error {
+func (d *k7d) Restore(source instance.Instance, stateful bool, diskOnly bool) error {
 	if stateful || source.IsStateful() {
 		return errK7dStateful("Snapshot restore")
 	}
@@ -136,24 +136,26 @@ func (d *k7d) Restore(source instance.Instance, stateful bool) error {
 		return err
 	}
 
-	// The snapshot's configuration may name the VM of the boot it was taken in.
-	config := maps.Clone(source.LocalConfig())
-	clearBootKeys(config)
+	if !diskOnly {
+		// The snapshot's configuration may name the VM of the boot it was taken in.
+		config := maps.Clone(source.LocalConfig())
+		clearBootKeys(config)
 
-	err = d.Update(db.InstanceArgs{
-		Architecture: source.Architecture(),
-		Config:       config,
-		Description:  source.Description(),
-		Devices:      source.LocalDevices(),
-		Ephemeral:    source.IsEphemeral(),
-		Profiles:     source.Profiles(),
-		Project:      source.Project().Name,
-		Type:         source.Type(),
-		Snapshot:     source.IsSnapshot(),
-	}, false)
-	if err != nil {
-		op.Done(err)
-		return err
+		err = d.Update(db.InstanceArgs{
+			Architecture: source.Architecture(),
+			Config:       config,
+			Description:  source.Description(),
+			Devices:      source.LocalDevices(),
+			Ephemeral:    source.IsEphemeral(),
+			Profiles:     source.Profiles(),
+			Project:      source.Project().Name,
+			Type:         source.Type(),
+			Snapshot:     source.IsSnapshot(),
+		}, false)
+		if err != nil {
+			op.Done(err)
+			return err
+		}
 	}
 
 	if wasRunning {

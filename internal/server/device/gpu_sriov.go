@@ -6,14 +6,14 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/lxc/incus/v6/internal/linux"
-	deviceConfig "github.com/lxc/incus/v6/internal/server/device/config"
-	pcidev "github.com/lxc/incus/v6/internal/server/device/pci"
-	"github.com/lxc/incus/v6/internal/server/instance"
-	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v6/shared/resources"
-	"github.com/lxc/incus/v6/shared/revert"
-	"github.com/lxc/incus/v6/shared/util"
+	"github.com/lxc/incus/v7/internal/linux"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/shared/resources"
+	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // sriovMu is used to lock concurrent GPU allocations.
@@ -24,7 +24,7 @@ type gpuSRIOV struct {
 }
 
 // validateConfig checks the supplied config for correctness.
-func (d *gpuSRIOV) validateConfig(instConf instance.ConfigReader) error {
+func (d *gpuSRIOV) validateConfig(instConf instance.ConfigReader, partialValidation bool) error {
 	if !instanceSupported(instConf.Type(), instancetype.VM) {
 		return ErrUnsupportedDevType
 	}
@@ -153,67 +153,9 @@ func (d *gpuSRIOV) getVF() (string, int, error) {
 	}
 
 	// If NUMA restricted, build up a list of nodes.
-	var numaNodeSet []int64
-	var numaNodeSetFallback []int64
-
-	numaNodes := d.inst.ExpandedConfig()["limits.cpu.nodes"]
-	if numaNodes != "" {
-		if numaNodes == "balanced" {
-			numaNodes = d.inst.ExpandedConfig()["volatile.cpu.nodes"]
-		}
-
-		// Parse the NUMA restriction.
-		numaNodeSet, err = resources.ParseNumaNodeSet(numaNodes)
-		if err != nil {
-			return "", -1, err
-		}
-
-		// List all the CPUs.
-		cpus, err := resources.GetCPU()
-		if err != nil {
-			return "", -1, err
-		}
-
-		// Get list of socket IDs from the list of NUMA nodes.
-		numaSockets := make([]uint64, 0, len(cpus.Sockets))
-
-		for _, cpuSocket := range cpus.Sockets {
-			if slices.Contains(numaSockets, cpuSocket.Socket) {
-				continue
-			}
-
-			for _, cpuCore := range cpuSocket.Cores {
-				found := false
-				for _, cpuThread := range cpuCore.Threads {
-					if slices.Contains(numaNodeSet, int64(cpuThread.NUMANode)) {
-						numaSockets = append(numaSockets, cpuSocket.Socket)
-						found = true
-						break
-					}
-				}
-
-				if found {
-					break
-				}
-			}
-		}
-
-		// Get the list of NUMA nodes from the socket list.
-		numaNodeSetFallback = []int64{}
-
-		for _, cpuSocket := range cpus.Sockets {
-			if !slices.Contains(numaSockets, cpuSocket.Socket) {
-				continue
-			}
-
-			for _, cpuCore := range cpuSocket.Cores {
-				for _, cpuThread := range cpuCore.Threads {
-					if !slices.Contains(numaNodeSetFallback, int64(cpuThread.NUMANode)) {
-						numaNodeSetFallback = append(numaNodeSetFallback, int64(cpuThread.NUMANode))
-					}
-				}
-			}
-		}
+	numaNodeSet, numaNodeSetFallback, err := getNumaNodeSet(d.inst.ExpandedConfig())
+	if err != nil {
+		return "", -1, err
 	}
 
 	// Locate a suitable VF from the least loaded suitable card.
