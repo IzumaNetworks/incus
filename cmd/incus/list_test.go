@@ -85,7 +85,7 @@ func TestShouldShow(t *testing.T) {
 // Used by TestColumns and TestInvalidColumns.
 const (
 	alphanum  = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	shorthand = "46abcdDefFlmMnNpPRsStuUL"
+	shorthand = "46abcdDefFlmMnNpPRsStuUvL"
 )
 
 var columns = map[rune]listColumn[instanceWithRemote]{}

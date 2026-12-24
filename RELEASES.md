@@ -1,5 +1,11 @@
 # Releases
 
+## 2026-12-24 — See which hypervisor runs each virtual machine
+
+**New**
+
+- `incus list` shows a VMM column next to TYPE, so you can tell k7d virtual machines from QEMU ones at a glance. Scripts that read the default CSV output see the same fields as before; add `-c v` to include the column.
+
 ## 2026-12-07 — Fork a running group of virtual machines
 
 **New**

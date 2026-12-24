@@ -10,6 +10,17 @@ Enter the following command to list all instances:
 
     incus list
 
+The `TYPE` column shows whether an instance is a container or a virtual machine.
+For a virtual machine, the `VMM` column shows its virtual machine monitor, `qemu` or `k7d`; it's empty for containers.
+
+To choose the columns, pass their shorthand characters to `-c`.
+For example, show the name, type and virtual machine monitor:
+
+    incus list -c ntv
+
+The default CSV layout leaves out the `VMM` column, so scripts that parse it see the same fields.
+Add `v` to `-c` to include it.
+
 You can filter the instances that are displayed, for example, by type, status or the cluster member where the instance is located:
 
     incus list type=container

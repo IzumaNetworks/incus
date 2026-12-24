@@ -89,7 +89,7 @@ incus list -c ns,user.comment:comment
   List instances with their running state and user comment.`,
 	))
 
-	c.lister.init(cmd, "ns46tS", map[rune]listColumn[instanceWithRemote]{
+	c.lister.init(cmd, defaultTableColumns, map[rune]listColumn[instanceWithRemote]{
 		'4': {i18n.G("IPV4"), i18n.G("IPv4 address"), c.ip4ColumnData},
 		'6': {i18n.G("IPV6"), i18n.G("IPv6 address"), c.ip6ColumnData},
 		'a': {i18n.G("ARCHITECTURE"), i18n.G("Architecture"), c.architectureColumnData},
@@ -113,8 +113,11 @@ incus list -c ns,user.comment:comment
 		't': {i18n.G("TYPE"), i18n.G("Type"), c.typeColumnData},
 		'u': {i18n.G("CPU USAGE"), i18n.G("CPU usage (in seconds)"), c.cpuUsageSecondsColumnData},
 		'U': {i18n.G("STARTED"), i18n.G("Start date"), c.startedColumnData},
+		'v': {i18n.G("VMM"), i18n.G("VM driver (virtual machine monitor)"), c.vmmColumnData},
 		'L': {i18n.G("LOCATION"), i18n.G("Location (cluster member)"), c.locationColumnData},
 	}, projectToggle, remoteToggle, locationToggle)
+
+	cmd.Long = cmd.Long + "\n  " + i18n.G("The v column is part of the default table layout but not of the default CSV layout; request it with -c.")
 
 	c.lister.addHook(instanceListHook, i18n.G(`Custom columns can be defined with "[config:|devices:]<key>[:<name>][:<width>]":
     <key>:   Extended configuration or device key to display (if [config:|devices:] is omitted, it defaults to config:)
@@ -129,6 +132,10 @@ incus list -c ns,user.comment:comment
 			}
 
 			return c.lister.adjustDefaultColumns("nsacPt")
+		}
+
+		if listFormatName(c.lister.flagFormat) == cli.TableFormatCSV {
+			return c.lister.adjustDefaultColumns(defaultCSVColumns)
 		}
 
 		return nil
@@ -154,6 +161,13 @@ incus list -c ns,user.comment:comment
 }
 
 const (
+	// defaultTableColumns is the default layout of the human-readable formats.
+	defaultTableColumns = "ns46tvS"
+
+	// defaultCSVColumns is the default CSV layout. It omits the VMM column so
+	// scripts that parse the default CSV keep their field count.
+	defaultCSVColumns = "ns46tS"
+
 	configColumnType = "config"
 	deviceColumnType = "devices"
 	fullColumns      = "46DmMNpSuU"
@@ -720,6 +734,31 @@ func (c *cmdList) typeColumnData(cInfo instanceWithRemote) string {
 	}
 
 	return ret
+}
+
+// listFormatName returns the format name without its options, such as "csv" for "csv,noheader".
+func listFormatName(format string) string {
+	name, _, _ := strings.Cut(format, ",")
+	return name
+}
+
+// vmmColumnData returns the virtual machine monitor of a VM: its vm.driver,
+// or qemu when unset. Containers have none.
+func (c *cmdList) vmmColumnData(cInfo instanceWithRemote) string {
+	if cInfo.Type != string(api.InstanceTypeVM) {
+		return ""
+	}
+
+	driver := cInfo.ExpandedConfig["vm.driver"]
+	if driver == "" {
+		driver = cInfo.Config["vm.driver"]
+	}
+
+	if driver == "" {
+		driver = "qemu"
+	}
+
+	return driver
 }
 
 func (c *cmdList) numberSnapshotsColumnData(cInfo instanceWithRemote) string {
