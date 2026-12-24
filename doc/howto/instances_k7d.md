@@ -84,6 +84,21 @@ Set CPU, memory and root disk size the same way as for any VM, in the instance c
 
 `vm.driver` can't be changed after the instance is created, can't be set in a profile and can't be set on a container.
 
+`incus list` shows the driver in its `VMM` column, after `TYPE`.
+A k7d VM reads `VIRTUAL-MACHINE` and `k7d`, a QEMU VM `VIRTUAL-MACHINE` and `qemu`.
+To show only the name, state, type, driver and cluster member:
+
+```
+$ incus list -c nstvL
+┌─────────┬─────────┬─────────────────┬─────┬──────────┐
+│  NAME   │  STATE  │      TYPE       │ VMM │ LOCATION │
+├─────────┼─────────┼─────────────────┼─────┼──────────┤
+│ server  │ RUNNING │ VIRTUAL-MACHINE │ k7d │ member1  │
+├─────────┼─────────┼─────────────────┼─────┼──────────┤
+│ worker1 │ RUNNING │ VIRTUAL-MACHINE │ k7d │ member1  │
+└─────────┴─────────┴─────────────────┴─────┴──────────┘
+```
+
 For a VM outside a prepared group, everyday commands work as for any VM: `incus list`, `incus info`, `incus exec`, `incus file`, `incus pause`, `incus resume`, `incus stop`, `incus start`, `incus restart`, `incus rename` and `incus delete`.
 
 ## Networking

@@ -2,6 +2,17 @@
 
 All notable changes to this fork are recorded here, following [Keep a Changelog](https://keepachangelog.com).
 
+## [cricket] - 2026-12-24
+
+### Added
+
+- `incus list` shows a `VMM` column (shorthand `v`) after `TYPE` in the default table, compact and markdown layouts: `vm.driver` from the expanded config, `qemu` when unset, empty for containers.
+
+### Changed
+
+- The default CSV layout stays `ns46tS`, and `--fast`, JSON and YAML output are unchanged; `-c v` adds the column.
+- The instance listing and k7d guides document the column, and sample `incus list` output includes it.
+
 ## [brookite] - 2026-12-07
 
 ### Added
